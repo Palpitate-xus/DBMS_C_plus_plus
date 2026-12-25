@@ -1,3 +1,4 @@
+#include "process/AdvisoryFunctions.h"
 #include "expression/CatalogVector.h"
 #include "expression/BitwiseOperator.h"
 #include "expression/ArrayConstructorTarget.h"
@@ -530,6 +531,8 @@ std::string inferAstResultType(
             name == "xml_is_well_formed_document" ||
             name == "xml_is_document") return "boolean";
         if (name == "xmlconcat" || name == "xmlcomment") return "xml";
+        if (const auto* function = dbms::advisoryFunction(name))
+            return function->returnsBoolean() ? "boolean" : "void";
         if (name == "pg_notify") return "void";
         if (name == "gen_random_uuid" || name == "uuidv4" ||
             name == "uuidv7") return "uuid";

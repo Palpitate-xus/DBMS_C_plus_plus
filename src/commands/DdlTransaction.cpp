@@ -4,6 +4,7 @@
 
 #include "commands/DdlTransaction.h"
 #include "common/DbError.h"
+#include "process/AdvisoryLockManager.h"
 #include "common/NotificationManager.h"
 #include "catalog/CatalogService.h"
 #include "catalog/systables.h"
@@ -109,6 +110,10 @@ DdlTransaction::~DdlTransaction() {
             std::cerr << "DDL rollback secondary error: unknown exception" << std::endl;
         }
     }
+    // A statement trigger can acquire a transaction lock during implicit DDL.
+    // Explicit transactions retain their locks until the outer commit/abort.
+    if (startedByUs_ && session_ && session_->advisoryOwnerId)
+        advisoryLockManager().releaseTransaction(session_->advisoryOwnerId);
 }
 
 bool DdlTransaction::enableSnapshotRollback() {

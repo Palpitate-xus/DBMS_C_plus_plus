@@ -1,3 +1,4 @@
+#include "process/AdvisoryFunctions.h"
 #include "expression/CatalogVector.h"
 #include "expression/TimestampTruncation.h"
 #include "expression/TimestampSessionCast.h"
@@ -8211,6 +8212,14 @@ struct SqlIndexDefinitionFunction {
         return ExprValue("text", definition ? std::move(*definition) : std::string{}, !definition);
     }
 };
+struct SqlAdvisoryFunction {
+    const AdvisoryFunction* function;
+
+    ExprValue operator()(const std::vector<ExprValue>& args) const {
+        return invokeAdvisory(*function, args, g_engine);
+    }
+};
+
 struct SqlSessionSettingFunction {
     bool write;
 
@@ -8257,6 +8266,7 @@ struct ContextBuiltin {
     }
 };
 bool ownsScalarSignatures(const std::string& name,const ScalarFunction* callback) {
+    if (advisoryFunction(name)) return callback && callback->target<SqlAdvisoryFunction>();
     if (isWalPositionFunction(name)) return callback && callback->target<SqlWalPositionFunction>();
     if (name == "pg_wal_lsn_diff") return callback && callback->target<SqlWalLsnDiffFunction>();
     if (isSessionSettingFunction(name))
@@ -8397,6 +8407,16 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
             {{"inet"}, "pg_catalog.text"}, {{"boolean"}, "pg_catalog.text"}, {{"bpchar"}, "pg_catalog.text"},
             {{"name"}, "pg_catalog.text"}, {{"\"char\""}, "pg_catalog.text"}, {{"xml"}, "pg_catalog.text"}};
         return *signatures;
+    }
+    if (const auto* function = advisoryFunction(name)) {
+        static const auto* const noKey = new const std::vector<ScalarSignature>{
+            {{}, "void", 'v'}};
+        static const auto* const lock = new const std::vector<ScalarSignature>{
+            {{"bigint"}, "void", 'v'}, {{"integer", "integer"}, "void", 'v'}};
+        static const auto* const test = new const std::vector<ScalarSignature>{
+            {{"bigint"}, "boolean", 'v'}, {{"integer", "integer"}, "boolean", 'v'}};
+        if (!function->takesKey()) return *noKey;
+        return function->returnsBoolean() ? *test : *lock;
     }
     if (isWalPositionFunction(name)) {
         static const auto* const signatures = new const std::vector<ScalarSignature>{{{}, "pg_catalog.pg_lsn"}};
@@ -10455,6 +10475,8 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             intrinsic.sqlValue=keyword->kind;
             intrinsic.funcName=keyword->kind==sql_value_detail::Kind::CurrentCatalog?"current_catalog":name;
             result=evalSqlValue(&intrinsic,ctx);
+        } else if (const auto* advisory = it->second.target<SqlAdvisoryFunction>()) {
+            result = invokeAdvisory(*advisory->function, args, sqlValueEngine_ ? *sqlValueEngine_ : g_engine);
         } else if (const auto* setting = it->second.target<SqlSessionSettingFunction>()) {
             auto* owner = sqlValueEngine_ ? sqlValueEngine_ : &g_engine;
             result = setting->invoke(args, *owner);
@@ -16730,6 +16752,10 @@ void ExprEvaluator::registerStatelessBuiltins() {
     volatility_["pg_get_constraintdef"] = 's';
     functions_["pg_get_indexdef"] = SqlIndexDefinitionFunction{};
     volatility_["pg_get_indexdef"] = 's';
+    for (const auto& function : advisoryFunctions) {
+        functions_[std::string(function.name)] = SqlAdvisoryFunction{&function};
+        volatility_[std::string(function.name)] = 'v';
+    }
     functions_["current_setting"] = SqlSessionSettingFunction{false};
     functions_["pg_current_wal_lsn"] = SqlWalPositionFunction{};
     functions_["pg_current_wal_insert_lsn"] = SqlWalPositionFunction{};

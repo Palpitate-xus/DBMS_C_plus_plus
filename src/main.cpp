@@ -134,6 +134,7 @@
 #include "process/RuntimeStats.h"
 #include "process/OutputCapture.h"
 #include "process/AdvisoryLockManager.h"
+#include "process/AdvisoryFunctions.h"
 #include "process/MaintenanceJobManager.h"
 #include "access/IndexFileUtil.h"
 #include <atomic>
@@ -1704,7 +1705,7 @@ static bool isScalarFunc(const string& name) {
                                          "is_null", "is_not_null",
                                          "isdistinct", "isnotdistinct",
                                          "current_user", "session_user"};
-    return scalars.find(name) != scalars.end();
+    return dbms::advisoryFunction(name) || scalars.find(name) != scalars.end();
 }
 
 static vector<string> splitSelectColumns(const string& s) {
@@ -2742,248 +2743,7 @@ static bool publishMaintenanceJobs(
     return false;
 }
 
-static uint64_t advisoryOwner(Session& session) {
-    if (session.advisoryOwnerId != 0) return session.advisoryOwnerId;
-    if (session.pid != 0) session.advisoryOwnerId = session.pid;
-    else {
-        static std::atomic<uint64_t> nextOwner{UINT64_C(1) << 63};
-        session.advisoryOwnerId = nextOwner.fetch_add(1);
-    }
-    return session.advisoryOwnerId;
-}
-
-struct ParsedAdvisoryCall {
-    std::string name;
-    std::string outputName;
-    std::vector<std::string> arguments;
-};
-
-static bool parseAdvisoryCall(
-    const std::string& sql, ParsedAdvisoryCall& call,
-    bool& recognized, std::string& error, std::string& sqlstate) {
-    recognized = false;
-    if (sql.compare(0, 6, "select") != 0 ||
-        (sql.size() > 6 &&
-         !std::isspace(static_cast<unsigned char>(sql[6])))) {
-        return false;
-    }
-    const std::string expression = trim(sql.substr(6));
-    const size_t left = expression.find('(');
-    if (left == std::string::npos) return false;
-    call.name = trim(expression.substr(0, left));
-    if (call.name.rfind("pg_catalog.", 0) == 0)
-        call.name = call.name.substr(11);
-    static const std::set<std::string> functions = {
-        "pg_advisory_lock", "pg_advisory_lock_shared",
-        "pg_try_advisory_lock", "pg_try_advisory_lock_shared",
-        "pg_advisory_xact_lock", "pg_advisory_xact_lock_shared",
-        "pg_try_advisory_xact_lock", "pg_try_advisory_xact_lock_shared",
-        "pg_advisory_unlock", "pg_advisory_unlock_shared",
-        "pg_advisory_unlock_all",
-    };
-    if (functions.count(call.name) == 0) return false;
-    recognized = true;
-
-    size_t right = left + 1;
-    int depth = 1;
-    for (; right < expression.size() && depth != 0; ++right) {
-        if (expression[right] == '(') ++depth;
-        else if (expression[right] == ')') --depth;
-    }
-    if (depth != 0) {
-        error = "unterminated advisory lock function call";
-        sqlstate = "42601";
-        return false;
-    }
-    std::string trailing = trim(expression.substr(right));
-    call.outputName = call.name;
-    if (!trailing.empty()) {
-        if (trailing.rfind("as ", 0) == 0)
-            trailing = trim(trailing.substr(3));
-        bool validAlias = !trailing.empty();
-        if (validAlias && trailing.front() == '"') {
-            validAlias = trailing.size() >= 2 && trailing.back() == '"';
-            if (validAlias) {
-                call.outputName = trailing.substr(1, trailing.size() - 2);
-            }
-        } else {
-            if (validAlias &&
-                !std::isalpha(static_cast<unsigned char>(trailing.front())) &&
-                trailing.front() != '_') {
-                validAlias = false;
-            }
-            for (const char c : trailing) {
-                if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
-                    validAlias = false;
-                    break;
-                }
-            }
-            if (validAlias) call.outputName = trailing;
-        }
-        if (!validAlias) {
-            error = "unexpected input after advisory lock function call";
-            sqlstate = "42601";
-            return false;
-        }
-    }
-
-    const std::string inside =
-        expression.substr(left + 1, right - left - 2);
-    call.arguments.clear();
-    if (!trim(inside).empty()) {
-        size_t start = 0;
-        while (start <= inside.size()) {
-            const size_t comma = inside.find(',', start);
-            const std::string argument = trim(
-                inside.substr(start, comma - start));
-            if (argument.empty()) {
-                error = "empty advisory lock argument";
-                sqlstate = "42601";
-                return false;
-            }
-            call.arguments.push_back(argument);
-            if (comma == std::string::npos) break;
-            start = comma + 1;
-        }
-    }
-    const size_t expectedMinimum =
-        call.name == "pg_advisory_unlock_all" ? 0 : 1;
-    const size_t expectedMaximum =
-        call.name == "pg_advisory_unlock_all" ? 0 : 2;
-    if (call.arguments.size() < expectedMinimum ||
-        call.arguments.size() > expectedMaximum) {
-        error = "advisory lock function has no matching overload";
-        sqlstate = "42883";
-        return false;
-    }
-    return true;
-}
-
-static bool parseAdvisoryInteger(
-    std::string input, bool int32Only, int64_t& value,
-    std::string& error, std::string& sqlstate) {
-    input = trim(input);
-    const size_t cast = input.find("::");
-    if (cast != std::string::npos) {
-        const std::string type = trim(input.substr(cast + 2));
-        if (type != "bigint" && type != "int8" && type != "integer" &&
-            type != "int4") {
-            error = "invalid advisory lock argument type";
-            sqlstate = "42883";
-            return false;
-        }
-        input = trim(input.substr(0, cast));
-    }
-    try {
-        size_t consumed = 0;
-        value = std::stoll(input, &consumed);
-        if (consumed != input.size()) throw std::invalid_argument("integer");
-    } catch (const std::out_of_range&) {
-        error = "advisory lock key is out of range";
-        sqlstate = "22003";
-        return false;
-    } catch (...) {
-        error = "invalid input syntax for advisory lock key";
-        sqlstate = "22P02";
-        return false;
-    }
-    if (int32Only &&
-        (value < std::numeric_limits<int32_t>::min() ||
-         value > std::numeric_limits<int32_t>::max())) {
-        error = "advisory lock key is out of range for integer";
-        sqlstate = "22003";
-        return false;
-    }
-    return true;
-}
-
-static bool handleAdvisoryFunction(
-    const std::string& sql, Session& session, bool& handled) {
-    ParsedAdvisoryCall call;
-    std::string error;
-    std::string sqlstate;
-    if (!parseAdvisoryCall(sql, call, handled, error, sqlstate)) {
-        if (handled) {
-            cout << "ERROR: " << error << " (SQLSTATE " << sqlstate << ')'
-                 << endl;
-            return true;
-        }
-        return false;
-    }
-    if (!checkDB(session)) return true;
-    const uint64_t owner = advisoryOwner(session);
-    auto& manager = dbms::advisoryLockManager();
-
-    const bool unlockAll = call.name == "pg_advisory_unlock_all";
-    const bool unlock = call.name == "pg_advisory_unlock" ||
-        call.name == "pg_advisory_unlock_shared";
-    const bool transaction = call.name.find("_xact_lock") !=
-        std::string::npos;
-    const bool tryLock = call.name.rfind("pg_try_", 0) == 0;
-    const bool shared = call.name.find("_shared") != std::string::npos;
-    const auto mode = shared ? dbms::AdvisoryLockMode::Shared
-                             : dbms::AdvisoryLockMode::Exclusive;
-
-    bool result = true;
-    bool resultIsNull = false;
-    std::string resultType = "void";
-    if (unlockAll) {
-        manager.releaseSession(owner);
-    } else {
-        bool hasNull = false;
-        int64_t first = 0;
-        int64_t second = 0;
-        for (const auto& argument : call.arguments) {
-            const std::string normalized = trim(argument);
-            const size_t cast = normalized.find("::");
-            if (trim(normalized.substr(0, cast)) == "null") hasNull = true;
-        }
-        if (hasNull) {
-            resultType = (unlock || tryLock) ? "boolean" : "void";
-            resultIsNull = true;
-        } else {
-            const bool pair = call.arguments.size() == 2;
-            if (!parseAdvisoryInteger(
-                    call.arguments[0], pair, first, error, sqlstate) ||
-                (pair && !parseAdvisoryInteger(
-                    call.arguments[1], true, second, error, sqlstate))) {
-                cout << "ERROR: " << error << " (SQLSTATE " << sqlstate
-                     << ')' << endl;
-                return true;
-            }
-            const dbms::AdvisoryLockKey key{
-                session.currentDB,
-                pair ? dbms::AdvisoryKeySpace::IntPair
-                     : dbms::AdvisoryKeySpace::BigInt,
-                first, second};
-            if (unlock) {
-                result = manager.unlockSession(key, owner, mode);
-                resultType = "boolean";
-            } else {
-                const bool implicitTransaction =
-                    transaction && !g_engine.inTransaction();
-                if (implicitTransaction) manager.beginTransaction(owner);
-                result = manager.acquire(
-                    key, owner,
-                    transaction ? dbms::AdvisoryLockScope::Transaction
-                                : dbms::AdvisoryLockScope::Session,
-                    mode, !tryLock);
-                if (implicitTransaction) manager.releaseTransaction(owner);
-                if (tryLock) resultType = "boolean";
-            }
-        }
-    }
-    const bool booleanResult = resultType == "boolean";
-    publishStructuredUtilityResult(
-        {call.outputName}, {resultType},
-        {{booleanResult ? (result ? "t" : "f") : std::string{}}},
-        {{resultIsNull}}, "SELECT 1");
-    cout << call.outputName << endl;
-    if (booleanResult) cout << (resultIsNull ? "NULL" : (result ? "t" : "f"));
-    else if (resultIsNull) cout << "NULL";
-    cout << endl;
-    return false;
-}
+using dbms::advisoryOwner;
 
 // ========================================================================
 // Cursor command handlers (extracted for Parser switch/case dispatch)
@@ -6937,7 +6697,7 @@ static bool requiresParsedValueBinding(const dbms::Stmt* root, ValueBindingSite 
                 dbms::isDegreeTrigScalarName(toLower(routine.name)) || toLower(routine.name)=="date_bin" ||
                 toLower(routine.name)=="date_trunc"))return true;
             if(!plannedMathOnly && !masksOnly && !windowOnly && dbms::CatalogManager::parseQualifiedName(call->funcName,routine,true) &&
-               (routine.name=="abs" || (toLower(routine.name)=="starts_with" || toLower(routine.name)=="ascii" || toLower(routine.name)=="chr" || dbms::isNumericScaleScalarName(toLower(routine.name)) || toLower(routine.name)=="gcd" || toLower(routine.name)=="lcm" || toLower(routine.name)=="factorial") || routine.name=="array_position" || routine.name=="array_positions" || (!constantScalarOnly &&
+               (dbms::advisoryFunction(routine.name) || routine.name=="abs" || (toLower(routine.name)=="starts_with" || toLower(routine.name)=="ascii" || toLower(routine.name)=="chr" || dbms::isNumericScaleScalarName(toLower(routine.name)) || toLower(routine.name)=="gcd" || toLower(routine.name)=="lcm" || toLower(routine.name)=="factorial") || routine.name=="array_position" || routine.name=="array_positions" || (!constantScalarOnly &&
                 (declaredScalars.count(routine.name) || dbms::isTrimScalarName(toLower(routine.name)) ||
                  toLower(routine.name)=="strpos" || isFixedFloat8ScalarName(routine.name) ||
                  isStringLengthScalarName(routine.name)))))
@@ -30258,13 +30018,6 @@ static bool executeInternal(const string& rawSql, Session& s,
         return handleLoadSharedLibrary(sql, s);
     }
 
-    // Advisory lock functions own a process-wide, per-session lock table and
-    // publish their native void/bool result types on the wire.
-    bool advisoryHandled = false;
-    const bool advisoryError =
-        handleAdvisoryFunction(sql, s, advisoryHandled);
-    if (advisoryHandled) return advisoryError;
-
     if (startsWithKeyword(sql, "select")) {
         bool handledSelectInto = false;
         const bool failedSelectInto =
@@ -30293,6 +30046,14 @@ static bool executeInternal(const string& rawSql, Session& s,
             throw dbms::DbError("42601", "a column alias must be an identifier");
         const auto* originalSelect = selectSyntax.isValid()
             ? dynamic_cast<const dbms::SelectStmt*>(selectSyntax.stmt.get()) : nullptr;
+        if (originalSelect) {
+            if (const auto result = dbms::simpleAdvisoryProjection(*originalSelect, s, g_engine)) {
+                publishStructuredUtilityResult({result->column}, {result->type}, {{result->value}},
+                                               {{result->isNull}}, "SELECT 1");
+                cout << result->column << endl << (result->isNull ? "NULL" : result->value) << endl;
+                return false;
+            }
+        }
         if (dbms::usesComposedGrouping(originalSelect)) {
             auto query = make_shared<dbms::PreparedQuery>(prepareWindowSourceQuery(s, effectiveRawSql));
             executePreparedReadReceiver(s, query);

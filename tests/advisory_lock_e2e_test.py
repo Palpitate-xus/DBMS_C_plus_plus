@@ -236,9 +236,12 @@ def main():
             assert time.monotonic() < deadline, "scoped backend did not disconnect"
             time.sleep(0.01)
 
-        # Integer-pair overflow is rejected before touching the lock table.
+        # A bigint has no matching pair overload. An explicit cast fails earlier.
         _, state, _, _, _, _ = query(
             second, "SELECT pg_try_advisory_lock(2147483648, 0);")
+        assert state == "42883", state
+        _, state, _, _, _, _ = query(
+            second, "SELECT pg_try_advisory_lock(2147483648::integer, 0);")
         assert state == "22003", state
         print("[ADVISORY LOCK E2E] passed")
     finally:

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Advisory function binding and effects, also runnable against PostgreSQL 18."""
+import socket
+from contextlib import closing
+
+from compat.numeric_type_review import Review
+from session_setting_functions_protocol_e2e_test import Wire
+
+
+def connect_peer(review):
+    if review.server is None:
+        host, port, user, database, password = review.runner._reference_connection_settings()
+        sock = socket.create_connection((host, port), timeout=15)
+        review.client.startup_reference(sock, user, database, password)
+    else:
+        sock = socket.create_connection(("127.0.0.1", review.server["port"]), timeout=15)
+        review.client.startup(sock, "alice", "info")
+    return sock
+
+
+def scalar(wire, call, value="", oid=2278, ready=b"I"):
+    wire.query(f"SELECT {call} AS result", rows=[(value,)], fields=[("result", oid)], ready=ready)
+
+
+def available(peer, key, expected):
+    # The peer probe must not leave a session lock behind.
+    scalar(peer, f"pg_try_advisory_xact_lock({key})", "t" if expected else "f", 16)
+
+
+def signatures(wire, peer):
+    for call, state in (
+        ("pg_try_advisory_lock(2147483648,0)", "42883"),
+        ("pg_advisory_lock(3::bigint,4)", "42883"),
+        ("pg_advisory_lock(2::text)", "42883"),
+        ("pg_advisory_lock(2147483648::integer)", "22003"),
+        ("pg_advisory_lock('bad')", "22P02"),
+        ("pg_advisory_unlock_all(3)", "42883"),
+        ("pg_try_advisory_xact_lock()", "42883"),
+    ):
+        wire.query("SELECT " + call, tag=None, state=state)
+    scalar(wire, "pg_advisory_lock(NULL)", None)
+    scalar(wire, "pg_try_advisory_lock(0, NULL::integer)", None, 16)
+    available(peer, "0,0", True)
+    wire.query("SELECT pg_advisory_lock(12) WHERE false", rows=[], tag="SELECT 0",
+               fields=[("pg_advisory_lock", 2278)])
+    available(peer, 12, True)
+    scalar(wire, "pg_catalog.pg_try_advisory_lock(10+2)", "t", 16)
+    available(peer, 12, False)
+    scalar(wire, "pg_advisory_unlock(12::smallint)", "t", 16)
+    available(peer, 12, True)
+    scalar(wire, "pg_advisory_lock('  8   ')")
+    scalar(wire, "pg_catalog.pg_advisory_unlock(8)", "t", 16)
+    wire.query("SELECT pg_try_advisory_xact_lock(90),pg_try_advisory_xact_lock_shared(5,7)",
+               rows=[("t", "t")], fields=[("pg_try_advisory_xact_lock", 16),
+                                          ("pg_try_advisory_xact_lock_shared", 16)])
+    available(peer, 90, True)
+    available(peer, "5,7", True)
+
+
+def effects(wire, peer):
+    for suffix in ("LIMIT 0", "OFFSET 1"):
+        wire.query("SELECT pg_advisory_lock(31) " + suffix, tag="SELECT 0",
+                   fields=[("pg_advisory_lock", 2278)])
+        available(peer, 31, suffix == "LIMIT 0")
+        if suffix == "OFFSET 1":
+            scalar(wire, "pg_advisory_unlock(31)", "t", 16)
+    scalar(wire, "CASE WHEN false THEN pg_try_advisory_lock(31) ELSE false END", "f", 16)
+    available(peer, 31, True)
+    wire.query("SELECT pg_try_advisory_lock(42) FROM (VALUES(1),(2)) AS t(x)",
+               rows=[("t",), ("t",)], tag="SELECT 2", fields=[("pg_try_advisory_lock", 16)])
+    for free in (False, True):
+        scalar(wire, "pg_advisory_unlock(42)", "t", 16)
+        available(peer, 42, free)
+    for key in ("9223372036854775807", "-9223372036854775808", "-2147483648,2147483647"):
+        scalar(wire, f"pg_advisory_lock({key})")
+        scalar(wire, f"pg_advisory_unlock({key})", "t", 16)
+    wire.query("CREATE TABLE bad_advisory (i int, x boolean GENERATED ALWAYS AS "
+               "(pg_try_advisory_lock(i)) STORED)", tag=None, state="42P17")
+    wire.command("CREATE FUNCTION public.pg_try_advisory_lock(integer) RETURNS integer "
+                 "LANGUAGE SQL AS $$ SELECT 77 $$", "CREATE FUNCTION")
+    scalar(wire, "pg_try_advisory_lock(9)", "77", 23)
+    available(peer, 9, True)
+    scalar(wire, "pg_catalog.pg_try_advisory_lock(9)", "t", 16)
+    available(peer, 9, False)
+    scalar(wire, "pg_advisory_unlock(9)", "t", 16)
+    wire.command("DROP FUNCTION public.pg_try_advisory_lock(integer)", "DROP FUNCTION")
+
+
+def describe(wire, peer):
+    messages = wire.exchange(wire.parse("SELECT pg_advisory_lock(32)") +
+                             wire.packet(b"D", b"S\0") + wire.packet(b"S"))
+    assert [kind for kind, _ in messages] == [b"1", b"t", b"T", b"Z"], messages
+    assert messages[-1] == (b"Z", b"I")
+    available(peer, 32, True)
+
+
+def routines(wire, peer):
+    wire.command("""CREATE FUNCTION take_key(k integer) RETURNS boolean LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_advisory_lock(k);
+            RETURN FOUND;
+        END $$""", "CREATE FUNCTION")
+    wire.command("""CREATE FUNCTION take_pair(k integer) RETURNS boolean LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock_shared(k, -1);
+            RETURN pg_try_advisory_lock_shared(k, 1);
+        END $$""", "CREATE FUNCTION")
+    wire.command("BEGIN", "BEGIN", b"T")
+    scalar(wire, "take_key(9811)", "t", 16, b"T")
+    wire.command("SAVEPOINT sp", "SAVEPOINT", b"T")
+    scalar(wire, "take_pair(9811)", "t", 16, b"T")
+    available(peer, "9811,-1", False)
+    available(peer, "9811,1", False)
+    wire.command("ROLLBACK TO SAVEPOINT sp", "ROLLBACK", b"T")
+    available(peer, "9811,-1", True)
+    available(peer, "9811,1", False)
+    wire.command("ROLLBACK", "ROLLBACK")
+    available(peer, 9811, False)
+    scalar(wire, "pg_advisory_unlock(9811)", "t", 16)
+    scalar(wire, "pg_advisory_unlock_shared(9811,1)", "t", 16)
+    available(peer, 9811, True)
+    available(peer, "9811,1", True)
+    scalar(wire, "take_pair(9811)", "t", 16)
+    available(peer, "9811,-1", True)
+    available(peer, "9811,1", False)
+    scalar(wire, "pg_advisory_unlock_all()")
+    available(peer, "9811,1", True)
+
+
+def wait_limits(review, wire, peer):
+    scalar(wire, "pg_advisory_lock_shared(9761)")
+    peer.command("SET lock_timeout = '60ms'", "SET")
+    peer.query("SELECT pg_advisory_lock(9761)", tag=None, state="55P03")
+    peer.command("RESET lock_timeout", "RESET")
+    peer.command("SET statement_timeout = '120ms'", "SET")
+    peer.query("SELECT pg_advisory_xact_lock(9761)", tag=None, state="57014")
+    peer.command("RESET statement_timeout", "RESET")
+    if review.server is not None:
+        rows, error, _, _, _ = review.runner.decode_wire_result(
+            wire.send_statements("SELECT * FROM pg_locks"))
+        assert error is None
+        assert [row for row in rows if row[0] == "advisory"] == [
+            ["advisory", "info", "bigint:9761", "ShareLock", "t"]], rows
+    scalar(wire, "pg_advisory_unlock_shared(9761)", "t", 16)
+    available(peer, 9761, True)
+
+
+def triggers(review, wire, peer):
+    wire.command("CREATE TABLE lock_target(id integer)", "CREATE TABLE")
+    wire.command("INSERT INTO lock_target VALUES (1)", "INSERT 0 1")
+    wire.command("""CREATE FUNCTION on_clear() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(9812);
+            RETURN NULL;
+        END $$""", "CREATE FUNCTION")
+    wire.command("CREATE TRIGGER lock_on_clear BEFORE TRUNCATE ON lock_target "
+                 "EXECUTE FUNCTION on_clear()", "CREATE TRIGGER")
+    wire.command("TRUNCATE lock_target", "TRUNCATE TABLE")
+    available(peer, 9812, True)
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("TRUNCATE lock_target", "TRUNCATE TABLE", b"T")
+    # A second session can block on this database's DDL lock before probing
+    # the key. Inspect the owner's lock table inside the transaction instead.
+    if review.server is None:
+        wire.query("SELECT mode FROM pg_locks WHERE locktype = 'advisory' "
+                   "AND pid = pg_backend_pid() AND objid = 9812 AND granted",
+                   rows=[("ExclusiveLock",)], ready=b"T")
+    else:
+        messages = wire.send_statements("SELECT * FROM pg_locks")
+        rows, error, _, _, _ = review.runner.decode_wire_result(messages)
+        assert error is None and messages[-1] == (b"Z", b"T")
+        assert [row for row in rows if row[0] == "advisory"] == [
+            ["advisory", "info", "bigint:9812", "ExclusiveLock", "t"]], rows
+    wire.command("COMMIT", "COMMIT")
+    available(peer, 9812, True)
+
+
+def recovery(review, wire):
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("INSERT INTO lock_target VALUES (2)", "INSERT 0 1", b"T")
+    scalar(wire, "take_key(9811)", "t", 16, b"T")
+    scalar(wire, "pg_advisory_xact_lock(9812)", ready=b"T")
+    review.runner.restart_ours_after_crash(review.server, review.client)
+    review.sock = review.server["sock"]
+    fresh = Wire(review.client, review.sock)
+    fresh.query("SELECT id FROM lock_target", tag="SELECT 0")
+    for key in (9811, 9812):
+        available(fresh, key, True)
+    scalar(fresh, "take_key(9811)", "t", 16)
+    scalar(fresh, "pg_advisory_unlock(9811)", "t", 16)
+
+
+def main():
+    review = Review("advisory_functions")
+    try:
+        with closing(connect_peer(review)) as sock:
+            peer = Wire(review.client, sock)
+            wire = Wire(review.client, review.sock)
+            for mode in (wire, Wire(review.client, review.sock, extended=True)):
+                signatures(mode, peer)
+                effects(mode, peer)
+            describe(wire, peer)
+            routines(wire, peer)
+            wait_limits(review, wire, peer)
+            triggers(review, wire, peer)
+        if review.server is not None:
+            recovery(review, wire)
+        print("advisory function checks passed")
+    finally:
+        review.close()
+
+
+if __name__ == "__main__":
+    main()

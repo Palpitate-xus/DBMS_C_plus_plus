@@ -1,3 +1,4 @@
+#include "process/AdvisoryFunctions.h"
 #include "commands/InheritedRelationNames.h"
 #include "commands/DomainCheck.h"
 #include "catalog/SystemAttributeDeclaration.h"
@@ -3035,7 +3036,7 @@ static bool generationUsesMutableBuiltin(const std::string& name) {
         "random", "set_config", "setseed", "setval", "statement_timestamp",
         "timeofday", "to_json", "to_jsonb", "transaction_timestamp", "version"
     };
-    return mutableBuiltins.count(name) != 0;
+    return dbms::advisoryFunction(name) || mutableBuiltins.count(name) != 0;
 }
 
 // Bind only the declaration. The table may not exist yet, and evaluating a

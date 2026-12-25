@@ -1,5 +1,8 @@
 #include "AdvisoryLockManager.h"
 
+#include "commands/TableManage.h"
+#include "common/DbError.h"
+#include "utils/Session.h"
 #include <algorithm>
 #include <chrono>
 #include <iterator>
@@ -33,8 +36,13 @@ bool AdvisoryLockManager::acquire(
     AdvisoryLockScope scope, AdvisoryLockMode mode, bool wait) {
     if (owner == 0 || scope == AdvisoryLockScope::Prepared) return false;
     std::unique_lock<std::mutex> lock(mutex_);
-    if (!wait && !compatibleLocked(key, owner, mode)) return false;
-    if (wait && !compatibleLocked(key, owner, mode)) {
+    if (!compatibleLocked(key, owner, mode)) {
+        if (!wait) return false;
+        using Clock = std::chrono::steady_clock;
+        const auto* session = currentSession();
+        const auto timeout = session ? session->timeouts.get(TimeoutParameter::Lock) : 0;
+        const auto deadline = timeout > 0 ? Clock::now() + std::chrono::milliseconds(timeout)
+                                          : Clock::time_point::max();
         const uint64_t waiterId = nextWaiterId_++;
         const auto now = std::chrono::system_clock::now();
         const uint64_t waitStartMillis = static_cast<uint64_t>(
@@ -42,11 +50,26 @@ bool AdvisoryLockManager::acquire(
                 now.time_since_epoch()).count());
         waiters_.push_back(
             Waiter{waiterId, key, owner, scope, mode, waitStartMillis});
-        changed_.wait(lock, [&] { return compatibleLocked(key, owner, mode); });
-        waiters_.erase(std::remove_if(
-            waiters_.begin(), waiters_.end(), [&](const Waiter& waiter) {
-                return waiter.id == waiterId;
-            }), waiters_.end());
+        const auto removeWaiter = [&] {
+            waiters_.erase(std::remove_if(
+                waiters_.begin(), waiters_.end(), [&](const Waiter& waiter) {
+                    return waiter.id == waiterId;
+                }), waiters_.end());
+        };
+        try {
+            // Cancellation sets a session flag without signalling changed_.
+            // Only contended locks need to poll it. Unlock still wakes us immediately.
+            do {
+                changed_.wait_until(lock, std::min(deadline, Clock::now() + std::chrono::milliseconds(10)));
+                checkForQueryInterrupt();
+                if (Clock::now() >= deadline)
+                    throw DbError("55P03", "canceling statement due to lock timeout");
+            } while (!compatibleLocked(key, owner, mode));
+        } catch (...) {
+            removeWaiter();
+            throw;
+        }
+        removeWaiter();
     }
     uint64_t sequence = 0;
     if (scope == AdvisoryLockScope::Transaction) {
@@ -78,6 +101,12 @@ bool AdvisoryLockManager::unlockSession(
 
 size_t AdvisoryLockManager::removeLocked(
     uint64_t owner, bool session, bool transaction) {
+    // Every transaction acquisition advances nextSequence. Ordinary statements
+    // therefore need no walk over locks held by other sessions.
+    if (transaction && !session) {
+        const auto state = transactions_.find(owner);
+        if (state == transactions_.end() || state->second.nextSequence == 1) return 0;
+    }
     size_t removed = 0;
     for (auto& [key, holders] : holders_) {
         (void)key;
@@ -104,8 +133,10 @@ void AdvisoryLockManager::pruneEmptyLocked() {
 size_t AdvisoryLockManager::releaseSession(uint64_t owner) {
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t removed = removeLocked(owner, true, false);
-    pruneEmptyLocked();
-    if (removed != 0) changed_.notify_all();
+    if (removed != 0) {
+        pruneEmptyLocked();
+        changed_.notify_all();
+    }
     return removed;
 }
 
@@ -113,8 +144,10 @@ size_t AdvisoryLockManager::releaseTransaction(uint64_t owner) {
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t removed = removeLocked(owner, false, true);
     transactions_.erase(owner);
-    pruneEmptyLocked();
-    if (removed != 0) changed_.notify_all();
+    if (removed != 0) {
+        pruneEmptyLocked();
+        changed_.notify_all();
+    }
     return removed;
 }
 
@@ -122,8 +155,10 @@ size_t AdvisoryLockManager::releaseAll(uint64_t owner) {
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t removed = removeLocked(owner, true, true);
     transactions_.erase(owner);
-    pruneEmptyLocked();
-    if (removed != 0) changed_.notify_all();
+    if (removed != 0) {
+        pruneEmptyLocked();
+        changed_.notify_all();
+    }
     return removed;
 }
 
@@ -131,8 +166,10 @@ void AdvisoryLockManager::beginTransaction(uint64_t owner) {
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t removed = removeLocked(owner, false, true);
     transactions_[owner] = TransactionState{};
-    pruneEmptyLocked();
-    if (removed != 0) changed_.notify_all();
+    if (removed != 0) {
+        pruneEmptyLocked();
+        changed_.notify_all();
+    }
 }
 
 void AdvisoryLockManager::savepoint(
@@ -181,8 +218,10 @@ void AdvisoryLockManager::rollbackToSavepoint(
     }
     transaction.savepoints.erase(
         savepoint.base(), transaction.savepoints.end());
-    pruneEmptyLocked();
-    if (removed != 0) changed_.notify_all();
+    if (removed != 0) {
+        pruneEmptyLocked();
+        changed_.notify_all();
+    }
 }
 
 bool AdvisoryLockManager::prepareTransaction(
@@ -222,8 +261,10 @@ void AdvisoryLockManager::finishPrepared(const std::string& gid) {
         removed += before - holders.size();
     }
     preparedOwners_.erase(owner);
-    pruneEmptyLocked();
-    if (removed != 0) changed_.notify_all();
+    if (removed != 0) {
+        pruneEmptyLocked();
+        changed_.notify_all();
+    }
 }
 
 std::vector<AdvisoryLockSnapshot> AdvisoryLockManager::snapshot() const {
