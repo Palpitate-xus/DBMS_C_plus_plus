@@ -1,5 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="truncate-trigger-20261225"></a>
+
+## 2026-12-25 · 清空表时调用触发器
+
+[PostgreSQL 18 的 TRUNCATE](https://www.postgresql.org/docs/18/sql-truncate.html) 有单独的触发事件。[18.6 的实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c)先执行整组表的清空前触发器，再清表、重置要求重启的序列，最后执行清空后触发器。[同一父表的子表](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_inherits.c)和[每轮新加入的外键引用表](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c)分别按对象编号排序。
+
+[SQLite](https://www.sqlite.org/lang_delete.html) 在没有触发器等条件下可以直接清空整张表来加速删除。[DuckDB](https://duckdb.org/docs/current/sql/statements/delete) 把清表当作无条件删除。这里采用 PostgreSQL 的独立事件语义。没有匹配触发器的普通清表仍可只为目标表准备回滚文件。需要执行触发器时保留整个库的回滚数据，以覆盖触发器对其他表的写入。
+
+`CAT-18` 保持部分实现。已测普通表、继承、外键级联、嵌套清表、报错和进程重启。仍需验证更多分区和递归场景，补齐按更新列选择触发器、延迟触发器等功能。
+
+[操作示例](MANUAL.md#truncate-trigger-20261225) · [支持范围](compatibility-contract.md#truncate-trigger-20261225) · [测试](test-report.md#truncate-trigger-20261225) · [性能](performance-report-2026-10-30.md#truncate-trigger-20261225)
+
 <a id="catalog-defaults-20261225"></a>
 
 ## 2026-12-25 · 列默认值和依赖关系
@@ -4209,7 +4221,7 @@ revalidation、其它sets、WALrewrite/PITR及所有剩余273内容继续。总�
 - [ ] **CAT-15** sequence 补 relation/catalog 语义、cache、cycle、min/max、owned-by、并发、WAL、session currval/lastval 和非事务行为。
 - [ ] **CAT-16** view 补完整 rewrite rule、自动可更新判断、CHECK OPTION、security barrier/invoker、recursive view 和依赖。
 - [ ] **CAT-17** materialized view 补列类型推断、依赖、populate state、真实 concurrent refresh 和唯一索引要求。
-- [ ] **CAT-18** 已验证的普通插入、更新、删除及继承表写入可读取本次实际改动的记录。PL/pgSQL 触发函数可声明 `RETURNS trigger`。插入前和更新前可修改记录，或返回空值跳过该行。仍需补齐删除前及视图的逐行返回、任意完整记录返回、冲突转更新的语句级事件、约束与延迟触发器、列列表、`WHEN` 范围、触发顺序和递归。[插入前处理](compatibility-contract.md#before-insert-trigger-result) · [更新前处理](compatibility-contract.md#before-update-trigger-result) · [本次变更记录](compatibility-contract.md#trigger-change-sets-20261201)
+- [ ] **CAT-18** 已验证的普通插入、更新、删除及继承表写入可读取本次实际改动的记录。PL/pgSQL 触发函数可声明 `RETURNS trigger`。插入前和更新前可修改记录，或返回空值跳过该行。[删除前也可以跳过记录](compatibility-contract.md#before-delete-trigger-result)。[清空表](compatibility-contract.md#truncate-trigger-20261225)支持语句级触发器。仍需补齐视图的逐行返回、任意完整记录返回、冲突转更新的语句级事件、约束与延迟触发器、列列表、`WHEN` 范围、触发顺序和递归。[插入前处理](compatibility-contract.md#before-insert-trigger-result) · [更新前处理](compatibility-contract.md#before-update-trigger-result) · [本次变更记录](compatibility-contract.md#trigger-change-sets-20261201)
 - [ ] **CAT-19** event trigger 和 rule 当前只是骨架，需要真实 DDL/rewrite 事件执行。
 - [ ] **CAT-20** tablespace 补 cluster 级 catalog、OID/symlink 布局、owner/ACL、并发、跨设备持久化和备份恢复。
 - [ ] **CAT-21** `COMMENT`/`SECURITY LABEL` 覆盖 PostgreSQL 对象全集，并使用 catalog dependency。

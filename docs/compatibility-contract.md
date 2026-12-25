@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="truncate-trigger-20261225"></a>
+
+## 2026-12-25 · TRUNCATE 语句触发器
+
+普通表上的 `BEFORE TRUNCATE` 和 `AFTER TRUNCATE` 可以省略 `FOR EACH STATEMENT`。空表也会触发。逐行触发器和变更表不适用于清表。原来某些版本会把省略触发级别的清表触发器存成逐行触发器。如果遇到错误码 `0A000` 并提示重新创建，请确认原定义，删除该触发器并按[示例](MANUAL.md#truncate-trigger-20261225)重新创建。
+
+同一张表同一阶段的触发器按名字排序。整个表组的清空前触发器都执行完才开始清表。清空后触发器能看到 `RESTART IDENTITY` 的结果。函数可用 `TG_TABLE_NAME`、`TG_TABLE_SCHEMA` 和 `TG_RELNAME` 获取逻辑名称。嵌套的清表请求如果涉及外层正处理的表，返回 `55006`。触发器文件损坏时，清表前返回 `XX001`。
+
+[测试结果](test-report.md#truncate-trigger-20261225) · [实测开销](performance-report-2026-10-30.md#truncate-trigger-20261225)
+
 ## 2026-12-25 · 查看索引列和排序设置
 
 [索引目录](MANUAL.md#index-vectors-20261225)可按 PostgreSQL 的顺序返回 21 列。`indkey` 和 `indoption` 的类型编号为 22，`indclass` 和 `indcollation` 为 30。四列支持文本和二进制输出，单个下标从 0 开始，切片返回普通的 `smallint[]` 或 `oid[]`。支持读取以文本或 `varchar` 为输入的 `lower` 和 `upper` 索引表达式。

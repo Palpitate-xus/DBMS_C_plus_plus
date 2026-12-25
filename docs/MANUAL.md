@@ -154,6 +154,31 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="truncate-trigger-20261225"></a>
+
+## 清空表时自动记一笔
+
+下面的例子清空一张普通表。即使表里有很多行，清空一次也只写一条记录。再次清空已经没有数据的表，还会再记一次。
+
+```sql
+CREATE TABLE demo_queue(id integer);
+CREATE TABLE demo_history(tab text, action text);
+CREATE FUNCTION demo_cleared() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO demo_history VALUES(TG_TABLE_NAME, TG_OP);
+    RETURN NULL;
+END $$;
+CREATE TRIGGER log_clear AFTER TRUNCATE ON demo_queue
+    FOR EACH STATEMENT EXECUTE FUNCTION demo_cleared();
+INSERT INTO demo_queue VALUES (1), (2);
+TRUNCATE demo_queue;
+SELECT tab, action FROM demo_history;
+```
+
+结果为一行 `demo_queue | TRUNCATE`。要在清空前统计数据，可以改用 `BEFORE TRUNCATE`。触发函数报错时，清空操作和函数写入的记录一起撤销。清空表不会触发 `DELETE` 触发器。
+
+[多表顺序和旧库说明](compatibility-contract.md#truncate-trigger-20261225) · [测试结果](test-report.md#truncate-trigger-20261225) · [耗时对照](performance-report-2026-10-30.md#truncate-trigger-20261225)
+
 <a id="catalog-defaults-20261225"></a>
 
 ## 查看和修改列的默认值
