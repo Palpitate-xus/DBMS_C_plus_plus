@@ -49454,8 +49454,15 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
         };
         ExprEvaluator evaluator; evaluator.setCurrentDB(dbname);
         metadata.setReturning = [&](const FunctionCallExpr* function) -> std::optional<QuerySetReturningBinding> {
-            // Existing scalar/stored resolution wins over query-host builtins,
-            // including an actual public routine named unnest.
+            // Only a registered provider can yield a set here. Ordinary
+            // unqualified calls go straight to boundFunctionType below.
+            // Keep full resolution for a provider name (a stored scalar
+            // can shadow unnest) and for explicitly qualified calls.
+            CatalogManager::QualifiedName name;
+            if (function->schema.empty() &&
+                CatalogManager::parseQualifiedName(function->funcName, name, true) &&
+                name.schema.empty() && !queryHostSetReturningProvider(name.name))
+                return std::nullopt;
             const auto role=preparedSetReturningRole(evaluator,function,this);
             if(!role)return std::nullopt;
             const auto spelling=function->schema.empty()?function->funcName:function->schema+"."+function->funcName;
@@ -49673,8 +49680,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                     return aggregate_type_detail::resultType(function, aggregate, input);
                 }
             }
-            if (!evaluator.hasScalarFunction(function, const_cast<StorageEngine*>(this)))
-                throw DbError("42883", "function does not exist: " + function->funcName);
+            // Result lookup already reports 42883 for an absent function.
             auto type = evaluator.scalarFunctionResultType(function, const_cast<StorageEngine*>(this));
             // Builtin metadata can depend on already-bound argument types.
             // Infer from the actual AST, never execute a routine or inspect
@@ -52415,6 +52421,17 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
     }
     if ((expr.funcName == "left" || expr.funcName == "right") &&
         expr.funcArgs.size() >= 2) {
+        // Direct SelectExpr callers pass a raw int32 count. SQL statements
+        // resolve numeric literals by type (including bigint overloads).
+        const auto& count = expr.funcArgs[1];
+        const auto* session = currentSession();
+        if ((!session || !session->sqlClock.statement) && !count.empty()) {
+            const char* end = count.data() + count.size();
+            int32_t value;
+            const auto parsed = std::from_chars(count.data() + (count.front() == '+'), end, value);
+            if (parsed.ptr == end && parsed.ec == std::errc::result_out_of_range)
+                throw DbError("22003", "integer out of range");
+        }
         std::map<std::string, std::string> rowContext;
         std::map<std::string, std::string> typeHints;
         std::set<std::string> nullColumns;

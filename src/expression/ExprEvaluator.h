@@ -280,6 +280,16 @@ public:
     // binds stored calls to private registry slots; it never executes them.
     bool hasScalarFunction(const FunctionCallExpr* call,
                            StorageEngine* engine = nullptr) const;
+    struct ScalarDeclaration {
+        std::string resultType;
+        std::string identity;
+    };
+    // One lookup for both parts of a declaration. A bottom-up metadata
+    // walk can supply the input types of children it has already visited.
+    using ScalarInputType = std::function<std::string(const Expr*)>;
+    std::optional<ScalarDeclaration> scalarDeclaration(
+        const FunctionCallExpr* call, StorageEngine* engine,
+        const ScalarInputType& inputType = {}) const;
     const QueryHostSetReturningProvider* queryHostSetReturningRole(
         const FunctionCallExpr* call,StorageEngine* engine = nullptr) const;
     char scalarFunctionVolatility(const FunctionCallExpr* call,

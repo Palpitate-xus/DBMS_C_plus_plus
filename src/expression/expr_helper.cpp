@@ -817,6 +817,19 @@ RoutineResultTypes collectRoutineResultTypes(
     // as unrelated builtin arguments even though preparation must be pure.
     std::optional<ExprEvaluator> fallback;
     std::optional<ExprEvaluator> builtinCallbackNames;
+    // The resolver normally calls inferParsedInputType with empty hints,
+    // starting another walk of the same subtree. Only reuse declarations
+    // produced here for the same evaluator, never a hinted sibling or a
+    // declaration from a separate datum metadata context.
+    ExprEvaluator::ScalarInputType childType;
+    if ((!typeHints || typeHints->empty()) && !datumMetadata) {
+        childType = [&](const Expr* child) -> std::string {
+            if (!dynamic_cast<const FunctionCallExpr*>(child)) return {};
+            const auto found = routineTypes.declarations.find(child);
+            if (found == routineTypes.declarations.end()) return {};
+            return protocolTypeName(found->second);
+        };
+    }
     std::function<void(const Expr*)> inspect = [&](const Expr* node) {
         if (!node) return;
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(node)) {
@@ -836,9 +849,9 @@ RoutineResultTypes collectRoutineResultTypes(
             for(const auto& argument:call->args)inspect(argument.get());
             for(const auto& argument:call->namedArgs)inspect(argument.value.get());
             for(const auto& key:call->aggregateOrderKeys)inspect(key.expr.get());
-            const FunctionCallExpr* metadataCall=call;
-            std::unique_ptr<FunctionCallExpr> signature;
-            const bool resolved=evaluator.hasScalarFunction(call,functionEngine);
+            auto declaration = evaluator.scalarDeclaration(call, functionEngine, childType);
+            if (!declaration) return;
+            const bool native = declaration->identity.rfind("native", 0) == 0;
             CatalogManager::QualifiedName name,schema;
             const bool ordinaryName=CatalogManager::parseQualifiedName(call->funcName,name,true) && name.schema.empty();
             const bool ownRegistrySite=call->schema.empty() && ordinaryName &&
@@ -849,66 +862,64 @@ RoutineResultTypes collectRoutineResultTypes(
             // real stored overload can precede ABS/UPPER in search_path.
             // Compare an unresolved sibling before using caller hints; an
             // actual private bound callback keeps its original node identity.
-            const auto identity=resolved && typeHints && !catalogSchema
-                ?evaluator.scalarFunctionIdentity(call,functionEngine):std::string{};
-            if(resolved && typeHints && !catalogSchema && identity.rfind("stored",0)==0) {
+            if(typeHints && !typeHints->empty() && !catalogSchema && declaration->identity.rfind("stored",0)==0) {
                 std::unique_ptr<FunctionCallExpr> unboundSignature;
-                signature=hintedRoutineSignature(*call,*typeHints,routineTypes,
+                auto signature=hintedRoutineSignature(*call,*typeHints,routineTypes,
                     ownRegistrySite?&unboundSignature:nullptr);
                 if(signature && ownRegistrySite) {
                     bool ordinarySite=false;
                     try {
-                        ordinarySite=unboundSignature &&
-                            evaluator.hasScalarFunction(unboundSignature.get(),functionEngine) &&
-                            evaluator.scalarFunctionIdentity(unboundSignature.get(),functionEngine)==identity;
+                        if (unboundSignature) {
+                            const auto sibling = evaluator.scalarDeclaration(unboundSignature.get(), functionEngine);
+                            ordinarySite = sibling && sibling->identity == declaration->identity;
+                        }
                     } catch(const DbError& error) {
                         if(error.sqlState()!="42883" && error.sqlState()!="42725")throw;
                     }
                     if(!ordinarySite)signature.reset();
                 }
                 if(signature) {
-                    metadataCall=signature.get();
-                    if(!evaluator.hasScalarFunction(metadataCall,functionEngine))
+                    declaration = evaluator.scalarDeclaration(signature.get(), functionEngine);
+                    if (!declaration)
                         throw DbError("42883","function does not exist: "+call->funcName);
                 }
             }
-            if (resolved) {
-                const std::string type = evaluator.scalarFunctionResultType(metadataCall, functionEngine);
-                if (!type.empty()) routineTypes.declarations[call] = type;
-                // Only an undeclared call needs the opaque fallback. A real
-                // AST result declaration must not be replaced by UNKNOWN.
-                else if (call->resolvedResultType.empty()) {
-                    CatalogManager::QualifiedName name;
-                    if(CatalogManager::parseQualifiedName(call->funcName,name,true) && name.schema.empty() &&
-                       (name.name=="ceil" || name.name=="ceiling" || name.name=="floor" || name.name=="mod" ||
-                        ((name.name=="round" || name.name=="trunc") && call->args.size()==1)) &&
-                       evaluator.scalarFunctionIdentity(call,functionEngine).rfind("native",0)==0) {
-                        if(name.name=="mod")routineTypes.opaqueModCalls.insert(call);
-                        else routineTypes.opaqueIntegralCalls.insert(call);
-                    } else if(CatalogManager::parseQualifiedName(call->funcName,name,true) && name.schema.empty() &&
-                              (name.name=="char_length" || name.name=="character_length" ||
-                               name.name=="octet_length" || name.name=="bit_length" ||
-                               name.name=="array_position" || name.name=="array_positions") &&
-                              evaluator.scalarFunctionIdentity(call,functionEngine).rfind("native",0)==0) {
-                        // An opaque replacement does not inherit INTEGER from
-                        // the builtin name or execute to discover a result type.
+            if (!declaration->resultType.empty()) {
+                routineTypes.declarations[call] = std::move(declaration->resultType);
+            }
+            // Only an undeclared call needs the opaque fallback. A real
+            // AST result declaration must not be replaced by UNKNOWN.
+            else if (call->resolvedResultType.empty()) {
+                CatalogManager::QualifiedName name;
+                if(CatalogManager::parseQualifiedName(call->funcName,name,true) && name.schema.empty() &&
+                   (name.name=="ceil" || name.name=="ceiling" || name.name=="floor" || name.name=="mod" ||
+                    ((name.name=="round" || name.name=="trunc") && call->args.size()==1)) &&
+                   native) {
+                    if(name.name=="mod")routineTypes.opaqueModCalls.insert(call);
+                    else routineTypes.opaqueIntegralCalls.insert(call);
+                } else if(CatalogManager::parseQualifiedName(call->funcName,name,true) && name.schema.empty() &&
+                          (name.name=="char_length" || name.name=="character_length" ||
+                           name.name=="octet_length" || name.name=="bit_length" ||
+                           name.name=="array_position" || name.name=="array_positions") &&
+                          native) {
+                    // An opaque replacement does not inherit INTEGER from
+                    // the builtin name or execute to discover a result type.
+                    routineTypes.declarations[call]="unknown";
+                } else if(CatalogManager::parseQualifiedName(call->funcName,name,true) &&
+                          name.schema.empty() && evaluator.hasFunction(name.name) &&
+                          native) {
+                    // Opaque fixed-result builtin replacements have no
+                    // return declaration, regardless of their SQL name.
+                    routineTypes.declarations[call]="unknown";
+                } else if(!fallback && CatalogManager::parseQualifiedName(call->funcName,name,true) &&
+                          name.schema.empty() && evaluator.hasFunction(name.name)) {
+                    // A caller-owned callback with no return declaration
+                    // must not become TEXT just because it has no args.
+                    // Probe names only: never resolve its inputs through
+                    // a different evaluator or execute it to learn a type.
+                    if(!builtinCallbackNames)builtinCallbackNames.emplace();
+                    if(!builtinCallbackNames->hasFunction(name.name))
                         routineTypes.declarations[call]="unknown";
-                    } else if(CatalogManager::parseQualifiedName(call->funcName,name,true) &&
-                              name.schema.empty() && evaluator.hasFunction(name.name) &&
-                              evaluator.scalarFunctionIdentity(call,functionEngine).rfind("native",0)==0) {
-                        // Opaque fixed-result builtin replacements have no
-                        // return declaration, regardless of their SQL name.
-                        routineTypes.declarations[call]="unknown";
-                    } else if(!fallback && CatalogManager::parseQualifiedName(call->funcName,name,true) &&
-                              name.schema.empty() && evaluator.hasFunction(name.name)) {
-                        // A caller-owned callback with no return declaration
-                        // must not become TEXT just because it has no args.
-                        // Probe names only: never resolve its inputs through
-                        // a different evaluator or execute it to learn a type.
-                        if(!builtinCallbackNames)builtinCallbackNames.emplace();
-                        if(!builtinCallbackNames->hasFunction(name.name))
-                            routineTypes.declarations[call]="unknown";
-                    }
                 }
             }
         } else if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(node)) {

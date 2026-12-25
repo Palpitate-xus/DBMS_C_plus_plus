@@ -136,6 +136,30 @@ static void test_trim_chars() {
     std::cout << "[STRFN] trim with chars OK" << std::endl;
 }
 
+static void test_text_edges() {
+    dbms::ExprEvaluator evaluator;
+    const auto min = I(std::numeric_limits<int32_t>::min());
+    const auto max = I(std::numeric_limits<int32_t>::max());
+    const auto input = S("aé中🙂");
+    assert(callFn(evaluator, "left", {input, min}).value.empty());
+    assert(callFn(evaluator, "right", {input, min}).value == input.value);
+    for (const std::string name : {"left", "right"}) {
+        assert(callFn(evaluator, name, {input, max}).value == input.value);
+        assert(callFn(evaluator, name, {input, I(0)}).value.empty());
+        assert(callFn(evaluator, name, {input, I(2)}).value == (name=="left" ? "aé" : "中🙂"));
+        assert(callFn(evaluator, name, {input, I(-1)}).value == (name=="left" ? "aé中" : "é中🙂"));
+        assert(callFn(evaluator, name, {input, I(-5)}).value.empty());
+        assert(evaluator.volatility(name) == 'i');
+        int calls = 0;
+        dbms::ExprEvaluator overridden;
+        overridden.registerFunction(name, [&](const auto&) { ++calls; return I(19); });
+        assert(callFn(overridden, name, {I(9)}).value == "19");
+        assert(calls == 1);
+    }
+    dbms::ExprEvaluator fresh;
+    assert(callFn(fresh, "right", {input, I(1)}).value == "🙂");
+}
+
 static void test_split_strpos() {
     dbms::ExprEvaluator eval;
     for (const std::string function : {"left", "right"}) {
@@ -333,6 +357,7 @@ int main() {
     test_substr();
     test_pad();
     test_trim_chars();
+    test_text_edges();
     test_split_strpos();
     test_initcap_tohex();
     test_bpchar_text_inputs();

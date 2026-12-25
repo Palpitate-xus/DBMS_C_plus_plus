@@ -8,6 +8,62 @@ import sys
 import uuid
 
 
+def check_text_edges(client, sock, schema):
+    from session_setting_functions_protocol_e2e_test import Wire
+
+    for extended in (False, True):
+        wire = Wire(client, sock, extended)
+        for name, start in (("left", True), ("right", False)):
+            for value in ("", "aé中🙂", "a\u0301b ", "NULL"):
+                for n in (-2147483648, -5, -2, -1, 0, 1, 2, 5, 2147483647):
+                    # PostgreSQL 18.6 returns the whole input for RIGHT at INT_MIN.
+                    if not start and n == -2147483648:
+                        result = value
+                    else:
+                        result = value[:n] if start else value[-n:] if n else ""
+                    wire.query(f"SELECT {name}('{value}',{n}) AS v",
+                               rows=[(result,)], fields=[("v", 25)])
+            for args in ("", "'a'", "'a',1,2", "1,1", "'a',true", "'a',1.1",
+                         "'a',2::bigint", "'a',2147483648", "'a',-2147483649",
+                         "NULL::boolean,NULL", "'a',NULL::text"):
+                for suffix in ("", " WHERE false", f" FROM {schema}.empty_rows LIMIT 0"):
+                    sql = f"SELECT pg_catalog.{name}({args}) AS v" + suffix
+                    frames = wire.send_statements(sql)
+                    wire.check(sql, frames, state="42883", tag=None)
+                    assert not any(kind in (b"T", b"D") for kind, _ in frames), (sql, frames)
+            wire.query(f"SELECT {name}('ab'::char(5),3::smallint) AS v",
+                       rows=[("ab",)], fields=[("v", 25)])
+            wire.query(f"SELECT {name}(NULL,1) AS a,{name}('x',NULL) AS b",
+                       rows=[(None, None)], fields=[("a", 25), ("b", 25)])
+            wire.query(f"SELECT {name}('xy','bad')", tag=None, state="22P02")
+            wire.query(f"SELECT {name}('xy','2147483648')", tag=None, state="22003")
+            wire.query(f"SELECT length({name}(upper('abc'),2)) AS n",
+                       rows=[("2",)], fields=[("n", 23)])
+            sql = f"SELECT {name}($1,$2) AS v"
+            frames = wire.exchange(wire.parse(sql, oids=(25, 23)) +
+                                   wire.bind(arguments=("中ab".encode(), struct.pack("!i", 1)),
+                                             input_formats=(1, 1), result_format=1) +
+                                   wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+            assert client.data_row_values(frames) == [[("中" if start else "b").encode()]], frames
+            assert frames[-1] == (b"Z", b"I"), frames
+
+    wire = Wire(client, sock)
+    for name in ("left", "right"):
+        wire.command(f'CREATE FUNCTION {schema}."{name}"(x integer,y integer) RETURNS integer '
+                     'LANGUAGE SQL AS $$ SELECT x+y $$', "CREATE FUNCTION")
+    for extended in (False, True):
+        wire = Wire(client, sock, extended)
+        for name in ("left", "right"):
+            wire.query(f"SELECT abs({name}(3,4)) AS v", rows=[("7",)], fields=[("v", 23)])
+            wire.query(f"SELECT {name}('abc',2) AS v", rows=[("ab" if name == "left" else "bc",)],
+                       fields=[("v", 25)])
+            wire.query(f"SELECT pg_catalog.{name}(3,4)", state="42883", tag=None)
+            wire.query(f"SELECT length({name}({schema}.effect(),1)) AS n LIMIT 0",
+                       tag="SELECT 0", fields=[("n", 23)])
+    wire.query(f"SELECT nextval('{schema}.effects')", rows=[("2",)])
+    print("Nested LEFT/RIGHT signatures passed", flush=True)
+
+
 def main():
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location("length_signature_runner", root / "tests/compat/pg_diff_runner.py")
@@ -135,6 +191,7 @@ def main():
         query("SELECT nextval('" + schema + ".effects')", rows=[["1"]], oids=[20])
         print("STRING_LENGTH_SIGNATURE_COMPLETE", checks, "FAILURES", len(failures), flush=True)
         assert checks == 654 and not failures, failures
+        check_text_edges(c, sock, schema)
     finally:
         if created:
             c.simple_query(sock, "RESET search_path")

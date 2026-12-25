@@ -194,6 +194,24 @@ int main() {
     checks.test("typed helper does not infer from numeric bytes",[&]{rejects("42883",[&]{(void)helper("r162_choose(x)",database,{{"x","1"}},{},{{"x","text"}});});});
     std::unique_ptr<SelectStmt> legacy;FunctionCallExpr* call=nullptr;
     ExprEvaluator evaluator;evaluator.setCurrentDB(database);
+    checks.test("single lookup preserves nested routine declarations",[&]{
+        for(const auto& expression : {"length(upper('ab'))", "abs(r162_int(3))", "r162_int(length(lower('A')))",
+                                     "r162_big(r162_int(1))", "r162_int(r162_effect(1))", "current_timestamp(3)"}) {
+            auto tree=parsed(expression);
+            auto* root=dynamic_cast<FunctionCallExpr*>(tree->selectList[0].expr.get());
+            require(root,"missing nested call");
+            const auto declaration=evaluator.scalarDeclaration(root,&g_engine);
+            require(declaration && declaration->identity==evaluator.scalarFunctionIdentity(root,&g_engine),
+                    "wrong routine identity");
+            require(declaration->resultType==evaluator.scalarFunctionResultType(root,&g_engine),
+                    "wrong nested result declaration");
+            require(ExprHelper::inferParsedInputType(root,{},database,&g_engine,&evaluator)==declaration->resultType,
+                    "wrong inferred result type");
+        }
+        auto missing=parsed("no_such_scalar_162(1)");
+        require(!evaluator.scalarDeclaration(dynamic_cast<FunctionCallExpr*>(missing->selectList[0].expr.get()),&g_engine),
+                "invented a declaration for an absent routine");
+    });
     checks.test("unbound discovery metadata",[&]{legacy=parsed("r162_choose(x)");call=dynamic_cast<FunctionCallExpr*>(legacy->selectList[0].expr.get());require(call && evaluator.hasScalarFunction(call,&g_engine),"missing provisional stored call");require(evaluator.scalarFunctionResultType(call,&g_engine)=="integer","wrong common declaration");});
     checks.test("unbound binding and repeat ownership",[&]{
         require(call,"missing deferred call");
@@ -371,7 +389,7 @@ int main() {
     // + hinted execution2 + differing-return/native-site7 + bad/unrelated/pure3
     // + scalar enum7 + private-engine8 = 333. Add builtin-name DDL2/hints3/
     // execution2 and real private-key collision3 = 343. Never shrink after a failure.
-    constexpr size_t expected=343;
+    constexpr size_t expected=344; // Original 343 plus nested declaration checks.
     if(checks.controls!=expected) {++checks.failures;std::cerr<<"GENERIC_STORED_SIGNATURE_INVENTORY expected "<<expected<<" got "<<checks.controls<<'\n';}
     std::cout<<"GENERIC_STORED_SIGNATURE_NATIVE_COMPLETE "<<checks.controls<<" EXPECTED "<<expected<<" FAILURES "<<checks.failures<<'\n';
     return checks.failures?1:0;

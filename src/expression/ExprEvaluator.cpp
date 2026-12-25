@@ -242,7 +242,7 @@ static bool isFixedFloat8ScalarName(const std::string& name) {
 }
 
 static bool isCoreOverloadedScalarName(const std::string& name) {
-    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc";
+    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || name=="length" || name=="upper" || name=="lower" || name=="replace" || name=="left" || name=="right" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc";
 }
 
 static bool isIntegralRoundingScalarName(const std::string& name) {
@@ -8244,6 +8244,17 @@ struct ResolvedScalarFunction {
         return found && !stored && name == "text" && inputs.size() == 1;
     }
 
+    // An ordinary quoted literal already carries the payload of a text
+    // constant. Only a selected concrete catalog signature proves the
+    // destination. A domain, stored parameter or function-style cast
+    // still needs its own input conversion.
+    bool takesTextLiteral(size_t index, const LiteralExpr* literal) const {
+        return !stored && !polymorphic && !typeCoercion && schema == "pg_catalog" &&
+            inputs[index] == "text" && literal && literal->typeName.empty() &&
+            !literal->preparedSubquery && !literal->arraySubquery &&
+            isQuotedString(literal->value);
+    }
+
     bool takesBuiltinWalPosition(size_t index) const {
         return inputs[index] == "pg_lsn" && (!stored ||
             (index < routine.paramTypeOids.size() && routine.paramTypeOids[index] == pg_lsn::oid));
@@ -8353,6 +8364,10 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="chr"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"integer"},"text"}}; return *value; }
     if(name=="starts_with"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text"},"boolean"}}; return *value; }
     if(name=="strpos"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text"},"integer"}}; return *value; }
+    if (name == "left" || name == "right") {
+        static const auto* const value = new const std::vector<ScalarSignature>{{{"text","integer"},"text"}};
+        return *value;
+    }
     if(name=="replace"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text","text"},"text"}}; return *value; }
     if(isTrimScalarName(name)){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text"},"text"},{{"text","text"},"text"},
         {{"bytea","bytea"},"bytea"}}; return *value; }
@@ -8507,11 +8522,16 @@ const Expr* scalarArgument(const FunctionCallExpr& call, size_t position) {
 
 // A column's storage spelling may be the unqualified name of its base type.
 std::string scalarArgumentType(const Expr* argument, const std::string& database,
-        StorageEngine* engine, const ExprEvaluator& evaluator) {
+        StorageEngine* engine, const ExprEvaluator& evaluator,
+        const ExprEvaluator::ScalarInputType& inputType = {}) {
     const auto* column = dynamic_cast<const ColumnRefExpr*>(argument);
     if (column && column->binding && column->binding->typeMetadata) {
         const auto& type = column->binding->typeMetadata->qualifiedScalarName;
         if (!type.empty()) return type;
+    }
+    if (inputType) {
+        const auto type = inputType(argument);
+        if (!type.empty()) return scalarSignatureInputType(type);
     }
     return scalarSignatureInputType(ExprHelper::inferParsedInputType(argument, {}, database, engine, &evaluator));
 }
@@ -8777,6 +8797,7 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         const auto* literal=dynamic_cast<const LiteralExpr*>(scalarArgument(*call, sortOrder ? (*sortOrder)[i] : i));
         if(!literal || literal->preparedSubquery || !literal->typeName.empty() ||
            !isQuotedString(literal->value))continue;
+        if (selected.takesTextLiteral(i, literal)) continue;
         ExprEvaluator pure;pure.setCurrentDB(database);
         // A builtin signature already names the actual pg_catalog type. A
         // fresh search_path lookup could substitute a user type at this site.
@@ -8802,13 +8823,14 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
 ResolvedScalarFunction resolveGenericStoredScalar(const std::string& name,
     const FunctionCallExpr* call,const std::vector<std::string>& path,
     StorageEngine* engine,const std::string& database,const ExprEvaluator& evaluator,
+    const ExprEvaluator::ScalarInputType& inputType,
     ScalarFunction catalogCallback={},char catalogVolatility='i') {
     const bool unbound=std::any_of(call->args.begin(),call->args.end(),
         [](const auto& argument){return hasUnboundScalarInput(argument.get());});
     if(!unbound) {
         std::vector<std::string> inputs;
         for(const auto& argument:call->args)
-            inputs.push_back(scalarArgumentType(argument.get(), database, engine, evaluator));
+            inputs.push_back(scalarArgumentType(argument.get(), database, engine, evaluator, inputType));
         return resolveTypedScalar(name,inputs,call,path,engine,database);
     }
     ResolvedScalarFunction pending;
@@ -8940,7 +8962,8 @@ struct BoundScalarRoutine {
 ResolvedScalarFunction resolveScalarFunction(
     const ExprEvaluator& evaluator, const FunctionCallExpr* call,
     const std::string& database, StorageEngine* engine,
-    const expr_registry_detail::BuiltinRegistryView<ScalarFunction>& registry) {
+    const expr_registry_detail::BuiltinRegistryView<ScalarFunction>& registry,
+    const ExprEvaluator::ScalarInputType& inputType = {}) {
     if (!call) return {};
     // A bound callback is owned by this actual AST occurrence, not by an
     // SQL-visible name. Rebinding the same site preserves its engine/routine
@@ -9005,7 +9028,7 @@ ResolvedScalarFunction resolveScalarFunction(
             const size_t count = call->args.size() + (sortOrder ? call->namedArgs.size() : 0);
             for (size_t i = 0; i < count; ++i) {
                 const auto* argument = scalarArgument(*call, sortOrder ? (*sortOrder)[i] : i);
-                inputs.push_back(scalarArgumentType(argument, database, engine, evaluator));
+                inputs.push_back(scalarArgumentType(argument, database, engine, evaluator, inputType));
             }
             return resolveTypedScalar(result.name, inputs, call, path, engine, database, sortOrder);
         }
@@ -9143,7 +9166,7 @@ ResolvedScalarFunction resolveScalarFunction(
                             else break; // An opaque callback keeps its existing namespace precedence.
                         }
                         auto selected=resolveGenericStoredScalar(result.name,call,storedPath,
-                            engine,database,evaluator,std::move(catalogCallback),catalogVolatility);
+                            engine,database,evaluator,inputType,std::move(catalogCallback),catalogVolatility);
                         if (selected.found && selected.stored && schema.empty() &&
                             selected.deferredStoredPath.empty()) {
                             // pg_catalog can supply an exact aggregate/window overload even
@@ -9154,7 +9177,7 @@ ResolvedScalarFunction resolveScalarFunction(
                                 return result;
                             if (pg != path.end() && call->args.size() == 1 && selected.inputs.size() == 1 &&
                                 (result.name == "min" || result.name == "max")) {
-                                const auto actual = scalarArgumentType(call->args.front().get(), database, engine, evaluator);
+                                const auto actual = scalarArgumentType(call->args.front().get(), database, engine, evaluator, inputType);
                                 const auto& formal = selected.inputs.front();
                                 if (actual != formal && query_function::exactInput(result.name, {actual}))
                                     return result;
@@ -9241,24 +9264,18 @@ char ExprEvaluator::scalarFunctionVolatility(const FunctionCallExpr* call,
     return hasFunction(resolved.name) ? volatility(resolved.name) : 'i';
 }
 
-std::string ExprEvaluator::scalarFunctionResultType(const FunctionCallExpr* call,
-                                                   StorageEngine* engine) const {
-    if (identity_value_detail::bound(call)) { identity_value_detail::validate(*call); return "bigint"; }
-    if(call && call->sqlValue!=FunctionCallExpr::SqlValue::None) {
-        sql_value_detail::validate(*call);return sql_value_detail::type(call->sqlValue);
-    }
-    const auto resolved = resolveScalarFunction(*this, call, currentDB_, engine,functionRegistry());
-    if (!resolved.found)
-        throw DbError("42883", "function does not exist: " +
-            (call ? call->funcName : std::string{}));
+namespace {
+using ScalarRegistry = expr_registry_detail::BuiltinRegistryView<ScalarFunction>;
+
+std::string scalarResultType(const ResolvedScalarFunction& resolved, const ScalarRegistry& registry) {
     const auto outputDeclaration = [](const StorageEngine::UDFInfo& routine) {
         return routine.returnTypeOid == pg_lsn::oid ? std::string("pg_catalog.pg_lsn")
             : ExprHelper::canonicalResultTypeName(routine.returnType);
     };
     if (resolved.stored) return outputDeclaration(resolved.routine);
     if(!resolved.output.empty())return resolved.output;
-    const auto callback = functionRegistry().find(toLower(resolved.name));
-    if (callback != functionRegistry().end()) {
+    const auto callback = registry.find(toLower(resolved.name));
+    if (callback != registry.end()) {
         if(callback->second.target<SqlNameFunction>())return "name";
         if(callback->second.target<SqlTypeOfFunction>())return "regtype";
         if(callback->second.target<SqlVersionFunction>())return "text";
@@ -9272,26 +9289,13 @@ std::string ExprEvaluator::scalarFunctionResultType(const FunctionCallExpr* call
     return {};
 }
 
-std::string ExprEvaluator::scalarFunctionIdentity(const FunctionCallExpr* call,
-                                                 StorageEngine* engine) const {
-    if (identity_value_detail::bound(call)) {
-        identity_value_detail::validate(*call);
-        return "identity-value:" + currentDB_ + ":" + std::to_string(call->identitySequenceOid);
-    }
-    if(call && call->sqlValue!=FunctionCallExpr::SqlValue::None) {
-        sql_value_detail::validate(*call);
-        return "sql-value:"+call->funcName+":"+(call->sqlValuePrecision?std::to_string(*call->sqlValuePrecision):"default");
-    }
-    auto resolved = resolveScalarFunction(*this, call, currentDB_, engine,functionRegistry());
-    if (!resolved.found)
-        throw DbError("42883", "function does not exist: " +
-            (call ? call->funcName : std::string{}));
-    std::string database = currentDB_;
+std::string scalarIdentity(ResolvedScalarFunction resolved, const FunctionCallExpr* call,
+                           StorageEngine* engine, std::string database, const ScalarRegistry& registry) {
     engine = engine ? engine : &g_engine;
     bool opaqueResultDomain=false;
     if (!resolved.stored) {
-        const auto callback = functionRegistry().find(toLower(resolved.name));
-        if (callback != functionRegistry().end()) {
+        const auto callback = registry.find(toLower(resolved.name));
+        if (callback != registry.end()) {
             if (const auto* bound = callback->second.target<BoundScalarRoutine>()) {
                 resolved = bound->resolved;
                 database = bound->database;
@@ -9352,12 +9356,55 @@ std::string ExprEvaluator::scalarFunctionIdentity(const FunctionCallExpr* call,
     return key;
 }
 
+} // namespace
+
+std::optional<ExprEvaluator::ScalarDeclaration> ExprEvaluator::scalarDeclaration(
+        const FunctionCallExpr* call, StorageEngine* engine, const ScalarInputType& inputType) const {
+    if (identity_value_detail::bound(call) || (call && call->sqlValue != FunctionCallExpr::SqlValue::None))
+        return ScalarDeclaration{scalarFunctionResultType(call, engine), scalarFunctionIdentity(call, engine)};
+    const auto registry = functionRegistry();
+    auto resolved = resolveScalarFunction(*this, call, currentDB_, engine, registry, inputType);
+    if (!resolved.found) return std::nullopt;
+    auto type = scalarResultType(resolved, registry);
+    return ScalarDeclaration{std::move(type), scalarIdentity(std::move(resolved), call, engine, currentDB_, registry)};
+}
+
+std::string ExprEvaluator::scalarFunctionResultType(const FunctionCallExpr* call,
+                                                   StorageEngine* engine) const {
+    if (identity_value_detail::bound(call)) { identity_value_detail::validate(*call); return "bigint"; }
+    if(call && call->sqlValue!=FunctionCallExpr::SqlValue::None) {
+        sql_value_detail::validate(*call);return sql_value_detail::type(call->sqlValue);
+    }
+    const auto resolved = resolveScalarFunction(*this, call, currentDB_, engine,functionRegistry());
+    if (!resolved.found)
+        throw DbError("42883", "function does not exist: " +
+            (call ? call->funcName : std::string{}));
+    return scalarResultType(resolved, functionRegistry());
+}
+
+std::string ExprEvaluator::scalarFunctionIdentity(const FunctionCallExpr* call,
+                                                 StorageEngine* engine) const {
+    if (identity_value_detail::bound(call)) {
+        identity_value_detail::validate(*call);
+        return "identity-value:" + currentDB_ + ":" + std::to_string(call->identitySequenceOid);
+    }
+    if(call && call->sqlValue!=FunctionCallExpr::SqlValue::None) {
+        sql_value_detail::validate(*call);
+        return "sql-value:"+call->funcName+":"+(call->sqlValuePrecision?std::to_string(*call->sqlValuePrecision):"default");
+    }
+    auto resolved = resolveScalarFunction(*this, call, currentDB_, engine,functionRegistry());
+    if (!resolved.found)
+        throw DbError("42883", "function does not exist: " +
+            (call ? call->funcName : std::string{}));
+    return scalarIdentity(std::move(resolved), call, engine, currentDB_, functionRegistry());
+}
+
 std::string ExprEvaluator::strictStringResultType(const FunctionCallExpr* call,
                                                   StorageEngine* engine) const {
     CatalogManager::QualifiedName name;
     if (!call || !CatalogManager::parseQualifiedName(call->funcName, name, true) ||
         (name.name != "upper" && name.name != "lower" && name.name != "length" &&
-         name.name != "replace") || !call->namedArgs.empty() || call->setReturning ||
+         name.name != "replace" && name.name != "left" && name.name != "right") || !call->namedArgs.empty() || call->setReturning ||
         call->hasOver || call->distinct ||
         call->filter || !call->orderBy.empty() || !call->aggregateOrderKeys.empty()) return {};
 
@@ -9411,6 +9458,14 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
                 // CIDR and domains over these address types retain every bit
                 // needed by network_show. Avoid a second parse and render.
                 if (resolved.catalogText() && !resolved.typeCoercion && resolved.inputs[i] == "inet") continue;
+                if (auto* literal = dynamic_cast<LiteralExpr*>(function->args[i].get());
+                    input == "unknown" && resolved.takesTextLiteral(i, literal)) {
+                    // Retain the quoted spelling, source location and collation.
+                    // evalLiteral unquotes a primitive exactly once.
+                    literal->typeName = "text";
+                    literal->analyzedPrimitiveConstant = true;
+                    continue;
+                }
                 auto target = resolved.inputs[i];
                 if (resolved.takesBuiltinWalPosition(i)) {
                     if (auto* literal = dynamic_cast<LiteralExpr*>(function->args[i].get());
@@ -9724,7 +9779,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         useBoundResult = (substring && *substring == &evaluateTextSubstring) ||
             (e->resolvedResultType == "integer" && callback->second.target<ArrayCardinalityFunction>()) ||
             ((name == "upper" || name == "lower" || name == "length" || name == "replace" ||
-              name == "starts_with" || name == "strpos" || catalogText) &&
+              name == "left" || name == "right" || name == "starts_with" || name == "strpos" || catalogText) &&
              ownsScalarSignatures(name, &callback->second));
     }
     // Polymorphic and unbound calls still infer the type before any argument
@@ -10757,6 +10812,31 @@ static size_t utf8ByteAt(const std::string& s, size_t charIdx) {
         ++n;
     }
     return s.size();
+}
+
+// LEFT and RIGHT count code points. A negative length discards characters
+// from the opposite end. Walk only the requested distance from that end.
+static ExprValue textEdge(const std::vector<ExprValue>& args, bool left) {
+    if (args.size() != 2) throw DbError("42883", "expected text and integer");
+    if (args[0].isNull || args[1].isNull) return ExprValue("text", "", true);
+    const int64_t n = parseInt32Argument(args[1]);
+    const auto& text = args[0].value;
+    const size_t end = logicalCharacterByteLength(args[0]);
+    // PostgreSQL 18.6 clips zero leading characters for RIGHT at INT_MIN.
+    // Reproduce that boundary without overflowing a signed 32-bit negation.
+    if (!left && n == std::numeric_limits<int32_t>::min())
+        return ExprValue("text", text.substr(0, end));
+    const size_t count = static_cast<size_t>(n < 0 ? -n : n);
+    size_t cut = end;
+    if (left == (n >= 0)) {
+        cut = std::min(end, utf8ByteAt(text, count));
+    } else {
+        for (size_t i = 0; i < count && cut; ++i) {
+            --cut;
+            while (cut && (static_cast<unsigned char>(text[cut]) & 0xc0) == 0x80) --cut;
+        }
+    }
+    return ExprValue("text", left ? text.substr(0, cut) : text.substr(cut, end - cut));
 }
 
 static size_t utf8StartByte(const std::string& text, int64_t oneBasedStart) {
@@ -14660,32 +14740,8 @@ void ExprEvaluator::registerStatelessBuiltins() {
             "integer", std::to_string(utf8CharCount(haystack.substr(0, pos)) + 1),
             false);
     };
-    functions_["left"] = [](const std::vector<ExprValue>& a) {
-        if (a.size() < 2 || a[0].isNull || a[1].isNull) return ExprValue("text", "", true);
-        int64_t n = parseInt32Argument(a[1]);
-        const std::string s = textArgumentValue(a[0]);
-        size_t total = utf8CharCount(s);
-        const uint64_t magnitude = n < 0
-            ? uint64_t{0} - static_cast<uint64_t>(n)
-            : static_cast<uint64_t>(n);
-        size_t take = n < 0
-            ? (magnitude >= total ? 0 : total - static_cast<size_t>(magnitude))
-            : (magnitude >= total ? total : static_cast<size_t>(magnitude));
-        return ExprValue("text", s.substr(0, utf8ByteAt(s, take)), false);
-    };
-    functions_["right"] = [](const std::vector<ExprValue>& a) {
-        if (a.size() < 2 || a[0].isNull || a[1].isNull) return ExprValue("text", "", true);
-        int64_t n = parseInt32Argument(a[1]);
-        const std::string s = textArgumentValue(a[0]);
-        size_t total = utf8CharCount(s);
-        const uint64_t magnitude = n < 0
-            ? uint64_t{0} - static_cast<uint64_t>(n)
-            : static_cast<uint64_t>(n);
-        size_t skip = n < 0
-            ? (magnitude >= total ? total : static_cast<size_t>(magnitude))
-            : (magnitude >= total ? 0 : total - static_cast<size_t>(magnitude));
-        return ExprValue("text", s.substr(utf8ByteAt(s, skip)), false);
-    };
+    functions_["left"] = [](const std::vector<ExprValue>& args) { return textEdge(args, true); };
+    functions_["right"] = [](const std::vector<ExprValue>& args) { return textEdge(args, false); };
     functions_["repeat"] = [](const std::vector<ExprValue>& a) {
         if (a.size() < 2 || a[0].isNull || a[1].isNull) return ExprValue("text", "", true);
         const int32_t n = parseInt32Argument(a[1]);
@@ -17103,6 +17159,8 @@ void ExprEvaluator::registerStatelessBuiltins() {
     volatility_["lcm"] = 'i';
     volatility_["factorial"] = 'i';
     volatility_["length"] = 'i';
+    volatility_["left"] = 'i';
+    volatility_["right"] = 'i';
     volatility_["array_position"] = 'i';
     volatility_["array_positions"] = 'i';
     volatility_["lower"] = 'i';
