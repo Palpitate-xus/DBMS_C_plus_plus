@@ -169,6 +169,15 @@ def check_wire_parameters(w):
                         struct.pack('!I', oid) if binary else str(oid).encode())
             expected += 1
             binary_result('nextval($1)', [declared or 2205], [argument], expected, (declared,), binary)
+    # Describe cannot consume a number. DISTINCT goes through a different
+    # validation path from a plain target list.
+    for shape in ('SELECT ', 'SELECT DISTINCT '):
+        for argument, state in (('true', '42883'), ("'pv_missing'", '42P01'), ("'pv_arg'", None)):
+            sql = shape + 'nextval(' + argument + ')'
+            frames = w.exchange(w.parse(sql) + w.packet(b'D', b'S\0') + w.packet(b'S'))
+            w.check(sql, frames, tag=None, state=state)
+            assert b''.join(k for k, _ in frames) == (b'EZ' if state else b'1tTZ'), (sql, frames)
+    w.query('SELECT currval(' + str(oid) + ')', rows=[['10']])
     w.command('CREATE FUNCTION public.nextval(text) RETURNS bigint LANGUAGE SQL '
               'AS $$ SELECT 501::bigint $$', 'CREATE FUNCTION')
     w.query("SELECT nextval('pv_arg')", rows=[['501']])
