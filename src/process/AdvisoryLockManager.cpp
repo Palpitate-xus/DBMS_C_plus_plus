@@ -1,4 +1,4 @@
-#include "AdvisoryLockManager.h"
+#include "process/AdvisoryLockManager.h"
 
 #include "commands/TableManage.h"
 #include "common/DbError.h"
@@ -16,17 +16,17 @@ bool AdvisoryLockKey::operator<(const AdvisoryLockKey& other) const {
         std::tie(other.database, other.keySpace, other.first, other.second);
 }
 
+static bool conflicts(AdvisoryLockMode requested, AdvisoryLockMode held) {
+    return requested == AdvisoryLockMode::Exclusive || held == AdvisoryLockMode::Exclusive;
+}
+
 bool AdvisoryLockManager::compatibleLocked(
     const AdvisoryLockKey& key, uint64_t owner,
     AdvisoryLockMode mode) const {
     const auto found = holders_.find(key);
     if (found == holders_.end()) return true;
     for (const auto& holder : found->second) {
-        if (holder.owner == owner) continue;
-        if (mode == AdvisoryLockMode::Exclusive ||
-            holder.mode == AdvisoryLockMode::Exclusive) {
-            return false;
-        }
+        if (holder.owner != owner && conflicts(mode, holder.mode)) return false;
     }
     return true;
 }
@@ -38,11 +38,32 @@ bool AdvisoryLockManager::acquire(
     std::unique_lock<std::mutex> lock(mutex_);
     if (!compatibleLocked(key, owner, mode)) {
         if (!wait) return false;
+        // Two shared holders promoting the same key block one another.
+        // Detect this before sleeping, even if lock_timeout is shorter than
+        // deadlock_timeout. A non-holder queued for exclusive access alone
+        // does not make an upgrade a deadlock.
+        if (mode == AdvisoryLockMode::Exclusive && !waiters_.empty()) {
+            const auto& held = holders_.at(key);
+            const auto owns = [&](uint64_t id) {
+                return std::any_of(held.begin(), held.end(), [&](const Holder& holder) {
+                    return holder.owner == id;
+                });
+            };
+            if (owns(owner)) {
+                for (const auto& waiter : waiters_)
+                    if (waiter.owner != owner && waiter.mode == AdvisoryLockMode::Exclusive &&
+                        !(waiter.key < key) && !(key < waiter.key) && owns(waiter.owner))
+                        throw DbError("40P01", "deadlock detected");
+            }
+        }
         using Clock = std::chrono::steady_clock;
         const auto* session = currentSession();
         const auto timeout = session ? session->timeouts.get(TimeoutParameter::Lock) : 0;
-        const auto deadline = timeout > 0 ? Clock::now() + std::chrono::milliseconds(timeout)
+        const auto delay = session ? session->timeouts.get(TimeoutParameter::Deadlock) : 1000;
+        const auto start = Clock::now();
+        const auto deadline = timeout > 0 ? start + std::chrono::milliseconds(timeout)
                                           : Clock::time_point::max();
+        auto checkAt = start + std::chrono::milliseconds(delay);
         const uint64_t waiterId = nextWaiterId_++;
         const auto now = std::chrono::system_clock::now();
         const uint64_t waitStartMillis = static_cast<uint64_t>(
@@ -56,14 +77,44 @@ bool AdvisoryLockManager::acquire(
                     return waiter.id == waiterId;
                 }), waiters_.end());
         };
+        const auto inCycle = [&] {
+            // Build edges from current holders while the wait queue is stable.
+            // Only a path back to this waiter makes it a possible victim.
+            std::map<uint64_t, const Waiter*> waiting;
+            for (const auto& waiter : waiters_) waiting.emplace(waiter.owner, &waiter);
+            std::vector<uint64_t> pending{owner};
+            while (!pending.empty()) {
+                const auto current = pending.back();
+                pending.pop_back();
+                const auto it = waiting.find(current);
+                if (it == waiting.end()) continue;
+                const Waiter& request = *it->second;
+                waiting.erase(it);
+                const auto blockers = holders_.find(request.key);
+                if (blockers == holders_.end()) continue;
+                for (const auto& held : blockers->second) {
+                    if (held.owner == current || !conflicts(request.mode, held.mode)) continue;
+                    if (held.owner == owner) return true;
+                    if (waiting.count(held.owner)) pending.push_back(held.owner);
+                }
+            }
+            return false;
+        };
         try {
             // Cancellation sets a session flag without signalling changed_.
             // Only contended locks need to poll it. Unlock still wakes us immediately.
             do {
-                changed_.wait_until(lock, std::min(deadline, Clock::now() + std::chrono::milliseconds(10)));
+                const auto pollAt = Clock::now() + std::chrono::milliseconds(10);
+                changed_.wait_until(lock, std::min({deadline, checkAt, pollAt}));
                 checkForQueryInterrupt();
-                if (Clock::now() >= deadline)
+                const auto current = Clock::now();
+                if (current >= deadline)
                     throw DbError("55P03", "canceling statement due to lock timeout");
+                if (current >= checkAt) {
+                    if (inCycle()) throw DbError("40P01", "deadlock detected");
+                    // A new cycle needs a new waiter, which has its own timer.
+                    checkAt = Clock::time_point::max();
+                }
             } while (!compatibleLocked(key, owner, mode));
         } catch (...) {
             removeWaiter();

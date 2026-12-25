@@ -652,6 +652,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/data_directory_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/advisory_lock_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/advisory_function_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/advisory_deadlock_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/for_share_nowait_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/row_lock_timeout_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/row_lock_deadlock_protocol_e2e_test.py)
