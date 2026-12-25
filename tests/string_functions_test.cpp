@@ -142,7 +142,8 @@ static void test_text_edges() {
     const auto max = I(std::numeric_limits<int32_t>::max());
     const auto input = S("aé中🙂");
     assert(callFn(evaluator, "left", {input, min}).value.empty());
-    assert(callFn(evaluator, "right", {input, min}).value == input.value);
+    // The SQL-only INT_MIN behavior is covered by the wire test.
+    assert(callFn(evaluator, "right", {input, min}).value.empty());
     for (const std::string name : {"left", "right"}) {
         assert(callFn(evaluator, name, {input, max}).value == input.value);
         assert(callFn(evaluator, name, {input, I(0)}).value.empty());

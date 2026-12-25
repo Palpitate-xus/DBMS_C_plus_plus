@@ -10822,10 +10822,14 @@ static ExprValue textEdge(const std::vector<ExprValue>& args, bool left) {
     const int64_t n = parseInt32Argument(args[1]);
     const auto& text = args[0].value;
     const size_t end = logicalCharacterByteLength(args[0]);
-    // PostgreSQL 18.6 clips zero leading characters for RIGHT at INT_MIN.
-    // Reproduce that boundary without overflowing a signed 32-bit negation.
-    if (!left && n == std::numeric_limits<int32_t>::min())
-        return ExprValue("text", text.substr(0, end));
+    // PostgreSQL 18.6 SQL clips zero leading characters at INT_MIN.
+    // Native projections historically discard all characters at this
+    // boundary. Keep the distinction without negating an int32 minimum.
+    if (!left && n == std::numeric_limits<int32_t>::min()) {
+        const auto* session = currentSession();
+        if (session && session->sqlClock.statement)
+            return ExprValue("text", text.substr(0, end));
+    }
     const size_t count = static_cast<size_t>(n < 0 ? -n : n);
     size_t cut = end;
     if (left == (n >= 0)) {

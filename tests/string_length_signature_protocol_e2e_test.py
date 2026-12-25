@@ -40,12 +40,14 @@ def check_text_edges(client, sock, schema):
             wire.query(f"SELECT length({name}(upper('abc'),2)) AS n",
                        rows=[("2",)], fields=[("n", 23)])
             sql = f"SELECT {name}($1,$2) AS v"
-            frames = wire.exchange(wire.parse(sql, oids=(25, 23)) +
-                                   wire.bind(arguments=("中ab".encode(), struct.pack("!i", 1)),
-                                             input_formats=(1, 1), result_format=1) +
-                                   wire.describe_portal() + wire.execute() + wire.packet(b"S"))
-            assert client.data_row_values(frames) == [[("中" if start else "b").encode()]], frames
-            assert frames[-1] == (b"Z", b"I"), frames
+            for n, expected in ((1, "中" if start else "b"),
+                                (-2147483648, "" if start else "中ab")):
+                frames = wire.exchange(wire.parse(sql, oids=(25, 23)) +
+                                       wire.bind(arguments=("中ab".encode(), struct.pack("!i", n)),
+                                                 input_formats=(1, 1), result_format=1) +
+                                       wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+                assert client.data_row_values(frames) == [[expected.encode()]], frames
+                assert frames[-1] == (b"Z", b"I"), frames
 
     wire = Wire(client, sock)
     for name in ("left", "right"):
