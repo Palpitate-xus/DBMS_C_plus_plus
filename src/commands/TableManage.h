@@ -664,6 +664,8 @@ public:
                                             const std::string& onlyColumn = "") const;
     // Full owning pg_stats source for one actual database/catalog generation.
     std::vector<std::vector<ExprValue>> getAnalyzedStatisticsRows(const std::string& dbname) const;
+    std::vector<std::vector<ExprValue>> getSequenceRelationRows(const std::string& dbname,
+        const std::string& schema, const std::string& name, uint32_t expectedOid) const;
     // All eight declared pg_sequence values from actual catalog identities
     // and persisted native parameters in this database's read ownership.
     std::vector<std::vector<ExprValue>> getSequenceCatalogRows(const std::string& dbname) const;

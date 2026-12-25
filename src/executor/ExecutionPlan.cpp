@@ -12306,15 +12306,17 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                     if(index>=(**rows).size())return false;
                     row=(**rows)[index];return true;
                 });
-        } else if(found->relationSchema=="pg_catalog" && found->relationName=="pg_sequence") {
+        } else if(found->sequenceOid || (found->relationSchema=="pg_catalog" && found->relationName=="pg_sequence")) {
             for(const auto& output:found->columns) {
                 Column column;column.dataName=output.name;column.dataType=output.type;
                 column.isVariableLength=true;schema.append(column);
             }
             auto rows=std::make_shared<std::optional<PreparedQueryRows>>();
             source=std::make_unique<PreparedSourceRowsOp>(found->columns,
-                [engine,database,rows](size_t index,std::vector<ExprValue>& row) {
-                    if(!*rows)*rows=engine->getSequenceCatalogRows(database);
+                [engine,database,rows,oid=found->sequenceOid,space=found->relationSchema,name=found->relationName]
+                (size_t index,std::vector<ExprValue>& row) {
+                    if(!*rows)*rows=oid ? engine->getSequenceRelationRows(database, space, name, oid)
+                                        : engine->getSequenceCatalogRows(database);
                     if(index>=(**rows).size())return false;
                     row=(**rows)[index];return true;
                 });

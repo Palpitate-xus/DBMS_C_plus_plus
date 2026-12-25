@@ -34,6 +34,7 @@ struct QueryRelationMetadata {
     std::string viewSql;
     GeneratedRelationPtr generatedRelation;
     TriggerTransitionRelationPtr triggerTransition;
+    uint32_t sequenceOid = 0; // Resolved sequence relation, never inferred from column names.
 };
 struct QueryBindingDatum {
     std::string identity, name, type;
@@ -143,6 +144,7 @@ struct PreparedQuery {
         bool readsCatalogExpression = false;
         bool readsRoleExpiry = false;
         TriggerTransitionRelationPtr triggerTransition;
+        uint32_t sequenceOid = 0;
     };
     std::string source;
     StmtPtr ast;

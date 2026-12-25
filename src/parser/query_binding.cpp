@@ -67,6 +67,7 @@ struct Range {
     GeneratedRelationPtr generatedRelation;
     bool scalarFunctionRange = false;
     TriggerTransitionRelationPtr triggerTransition;
+    uint32_t sequenceOid = 0;
 };
 using Namespace = std::vector<Range>;
 bool incompleteNamespaceCatalog(const Range& range) {
@@ -314,6 +315,7 @@ public:
             range.relationSchema, range.relationName, range.cteStatement,
             range.hiddenUnqualified, range.viewQuery,range.generatedRelation});
         result.sourceRanges.back().triggerTransition = range.triggerTransition;
+        result.sourceRanges.back().sequenceOid = range.sequenceOid;
         return range;
     }
 
@@ -3407,12 +3409,15 @@ public:
         const auto description = owned ? *owned : metadata.relation(source);
         if (writeTarget && description.triggerTransition)
             throw DbError("0A000", "cannot modify a trigger transition relation");
+        if (writeTarget && description.sequenceOid)
+            throw DbError("42809", "cannot modify a sequence as a table");
         if (writeTarget) requireWritableBuiltinRelation(description.schema, description.name);
         Range range{alias.empty() ? description.schema : "", alias.empty() ? description.name : identifier(alias), description.columns};
         range.relationSchema = description.schema;
         range.relationName = description.name;
         range.generatedRelation=description.generatedRelation;
         range.triggerTransition = description.triggerTransition;
+        range.sequenceOid = description.sequenceOid;
         if (range.triggerTransition) {
             range.relationSchema.clear();
             range.relationName.clear();
@@ -4029,6 +4034,18 @@ public:
             }
             auto scopes = outer;
             scopes.insert(scopes.begin(), from(select->fromClause.get(), outer, ctes));
+            for (const auto& lock : select->locking) {
+                for (const auto& range : scopes.front()) {
+                    if (!range.sequenceOid) continue;
+                    const bool targeted = lock.tables.empty() ||
+                        std::any_of(lock.tables.begin(), lock.tables.end(), [&](const auto& spelling) {
+                            CatalogManager::QualifiedName name;
+                            return CatalogManager::parseQualifiedName(spelling, name, true) &&
+                                   name.schema.empty() && name.name == range.name;
+                        });
+                    if (targeted) throw DbError("42809", "cannot lock rows in a sequence");
+                }
+            }
             if (!select->locking.empty() && std::any_of(scopes.front().begin(), scopes.front().end(),
                     [](const auto& range) { return bool(range.triggerTransition); })) {
                 bool implicitOnly = true;

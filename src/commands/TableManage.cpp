@@ -30,6 +30,7 @@
 #include "commands/StoredRoutineValues.h"
 #include "commands/SchemaNamespace.h"
 #include "commands/SequenceStorageName.h"
+#include "commands/SequencePrivilege.h"
 #include "catalog/PgSequenceCatalog.h"
 #include "commands/VacuumFullBackup.h"
 #include "common/DbError.h"
@@ -46991,6 +46992,48 @@ std::vector<std::shared_ptr<const analyzed_statistics::Column>> StorageEngine::g
     }
 }
 
+// A sequence relation contains one persistent reservation, not a session's
+// most recent nextval. Read both fields under the writer's mutex without
+// allocating a value, advancing the cache or mutating the sequence file.
+std::vector<std::vector<ExprValue>> StorageEngine::getSequenceRelationRows(
+    const std::string& dbname, const std::string& schema, const std::string& name,
+    uint32_t expectedOid) const {
+    const auto ownership = catalogReadOwnership(dbname);
+    if (!ownership.mayReadCurrentFiles)
+        throw DbError("55P03", "sequence read conflicts with an active database writer");
+    std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
+    const auto catalog = catalogService_->acquire(dbname);
+    const auto relation = catalog->resolveRelationSnapshot(SQLParser::quoteIdentifier(name), {schema});
+    if (!expectedOid || !relation || relation->oid != expectedOid || relation->relkind != 'S')
+        throw DbError("42P01", "sequence relation changed before execution");
+
+    const auto* session = currentSession();
+    if (!session || (relation->relpersistence == 't' && schema != sessionTempSchemaName(*session)))
+        throw DbError("42501", "permission denied for sequence " + name);
+    if (!sessionIsAdmin(*session) && !hasPermission(dbname, sequencePrivilegeKey(expectedOid),
+            effectiveSessionRole(*session), TablePrivilege::Select))
+        throw DbError("42501", "permission denied for sequence " + name);
+    const auto storage = sequenceStorageName(schema, name);
+    if (!validSequenceName(storage)) throw DbError("XX001", "invalid catalog sequence name");
+    const auto path = sequencePath(dbname, storage);
+    SequenceCallState state;
+    {
+        std::lock_guard<std::mutex> lock(g_sequenceMutex);
+        std::error_code error;
+        const auto status = std::filesystem::symlink_status(path, error);
+        if (error || !std::filesystem::is_regular_file(status))
+            throw DbError("XX001", "sequence relation file unavailable");
+        SequenceInfo info;
+        int64_t next = 0, allocated = 0;
+        if (!readSequenceFile(path, info, next, allocated, nullptr, nullptr, &state))
+            throw DbError("XX001", "invalid sequence relation file");
+    }
+    // The file stores the full reservation. There is no additional range
+    // logged ahead of it in WAL, hence log_cnt is always zero here.
+    return {{ExprValue("bigint", std::to_string(state.lastValue)), ExprValue("bigint", "0"),
+             ExprValue("boolean", state.called ? "t" : "f")}};
+}
+
 std::vector<std::vector<ExprValue>> StorageEngine::getSequenceCatalogRows(const std::string& dbname) const {
     const auto ownership=catalogReadOwnership(dbname);
     if(!ownership.mayReadCurrentFiles)throw DbError("55P03","sequence catalog read conflicts with an active database writer");
@@ -49333,6 +49376,19 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 for (const auto& ns : catalog.namespaces) if (ns.nspname == schema) namespaceId = ns.oid;
                 for (const auto& relation : catalog.relations) {
                     if (relation.relnamespace != namespaceId || relation.relname != requested.name) continue;
+                    if (relation.relkind == 'S') {
+                        description.sequenceOid = relation.oid;
+                        description.columns = {{"last_value", "bigint", false, 0, 20},
+                                               {"log_cnt", "bigint", false, 0, 20},
+                                               {"is_called", "boolean", false, 0, 16}};
+                        for (size_t i = 0; i < description.columns.size(); ++i) {
+                            auto& column = description.columns[i];
+                            column.typeMetadata = metadata.datumType(column.type, column.typeOid);
+                            column.physicalRelationOid = relation.oid;
+                            column.physicalAttributeNumber = static_cast<int16_t>(i + 1);
+                        }
+                        return description;
+                    }
                     // The snapshot owns the rows for the entire bind. Only
                     // order this relation's visible columns, without copying
                     // and sorting every attribute in the database.
@@ -73391,13 +73447,16 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
     // PostgreSQL selects one grantor per relation, not one per privilege.
     // A role with part of the requested mask must not borrow the remaining
     // bits from other roles and record a provenance none of them holds.
-    constexpr unsigned allBits = 31;
+    const bool sequences = !tables.empty() && std::all_of(tables.begin(), tables.end(),
+        [](const auto& key) { return isSequencePrivilege(key); });
+    constexpr unsigned allBits = 63;
     const auto rightBit = [](std::string_view right) -> unsigned {
         if (right == "select") return 1;
         if (right == "insert") return 2;
         if (right == "update") return 4;
         if (right == "delete") return 8;
         if (right == "truncate") return 16;
+        if (right == "usage") return 32;
         if (right == "all") return allBits;
         return 0;
     };
@@ -73411,7 +73470,8 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
     for (const auto privilege : privileges) {
         const auto name = privToStr(privilege);
         const auto bit = rightBit(name);
-        if (!bit || bit == allBits) throw DbError("0A000", "unsupported ordinary table privilege");
+        if (!bit || bit == allBits || (sequences ? (bit & (1 | 4 | 32)) == 0 : bit == 32))
+            throw DbError("0A000", "unsupported privilege for relation");
         desired |= bit;
         rights.emplace_back(name, bit);
     }
@@ -73427,7 +73487,7 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
     std::map<std::string, TableAuthority> authority;
     for (const auto& table : tables) {
         const auto [entry, inserted] = authority.try_emplace(table);
-        if (inserted) entry->second.owner = getTableSchema(dbname, table).owner;
+        if (inserted && !sequences) entry->second.owner = getTableSchema(dbname, table).owner;
     }
     std::vector<std::string> roles;
     std::unordered_map<std::string, size_t> roleOrder;
@@ -73820,7 +73880,7 @@ bool StorageEngine::revoke(const std::string& dbname, const std::string& tablena
 
 bool StorageEngine::hasPermission(const std::string& dbname, const std::string& tablename,
                                   const std::string& username, TablePrivilege priv) const {
-    if (tableOwnerMatches(*this, dbname, tablename, username)) return true;
+    if (!isSequencePrivilege(tablename) && tableOwnerMatches(*this, dbname, tablename, username)) return true;
     auto ppath = permPath(dbname);
     if (!std::filesystem::exists(ppath)) return false;
     std::string target = privToStr(priv);
@@ -73844,7 +73904,7 @@ bool StorageEngine::hasPermission(const std::string& dbname, const std::string& 
 
 bool StorageEngine::hasGrantOption(const std::string& dbname, const std::string& tablename,
                                    const std::string& username, TablePrivilege priv) const {
-    if (tableOwnerMatches(*this, dbname, tablename, username)) return true;
+    if (!isSequencePrivilege(tablename) && tableOwnerMatches(*this, dbname, tablename, username)) return true;
     auto ppath = permPath(dbname);
     if (!std::filesystem::exists(ppath)) return false;
     std::string target = privToStr(priv);
@@ -73872,7 +73932,7 @@ bool StorageEngine::hasGrantOption(const std::string& dbname, const std::string&
 bool StorageEngine::hasColumnPermission(const std::string& dbname, const std::string& tablename,
                                         const std::string& username, TablePrivilege priv,
                                         const std::vector<std::string>& columns) const {
-    if (tableOwnerMatches(*this, dbname, tablename, username)) return true;
+    if (!isSequencePrivilege(tablename) && tableOwnerMatches(*this, dbname, tablename, username)) return true;
     if (columns.empty()) return hasPermission(dbname, tablename, username, priv);
     auto ppath = permPath(dbname);
     if (!std::filesystem::exists(ppath)) return false;

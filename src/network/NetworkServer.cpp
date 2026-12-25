@@ -3279,6 +3279,8 @@ void visitPreparedProjectionOrigins(size_t width, const PreparedQuery& query,
     std::map<std::pair<std::string_view, std::string_view>, RelationOrigin> relations;
     const auto relation = [&](const PreparedQuery::SourceRange& source,size_t ordinal) -> Origin {
         if (source.relationSchema.empty() || source.relationName.empty()) return none;
+        if (source.sequenceOid && ordinal < source.columns.size())
+            return {source.sequenceOid, static_cast<uint16_t>(ordinal + 1)};
         const auto [entry, inserted] = relations.try_emplace(
             std::pair<std::string_view, std::string_view>{source.relationSchema, source.relationName});
         auto& [relationOid, attributes] = entry->second;
@@ -4916,13 +4918,9 @@ bool describePreparedPgStatsCatalog(const ProtocolQuerySyntax& syntax,Session& s
 bool describePreparedPgSequenceCatalog(const ProtocolQuerySyntax& syntax,Session& session,
     std::vector<PgColumnDescription>& columns,const std::vector<uint32_t>& parameterOids) {
     const auto& sql = syntax.sql();
-    // Admission only: every supported spelling of this fixed ASCII catalog
-    // name contains these bytes. The parsed/bound source remains authority.
-    constexpr char name[]="pg_sequence";
-    if(std::search(sql.begin(),sql.end(),name,name+sizeof(name)-1,
-        [](unsigned char c,char expected){return (c>='A'&&c<='Z'?c+('a'-'A'):c)==expected;})==sql.end())return false;
     const auto& parsed = syntax.parse();
-    if(!parsed.success || !pgSequenceCatalogSourceCandidate(parsed.stmt.get()))return false;
+    if (!parsed.success || !pgSequenceCatalogSourceCandidate(parsed.stmt.get(), g_engine.catalogService(), session))
+        return false;
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
     const auto query=g_engine.prepareBoundQuery(session.currentDB,sql,

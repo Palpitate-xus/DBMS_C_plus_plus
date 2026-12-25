@@ -121,6 +121,7 @@
 #include "catalog/MaintenanceProgressView.h"
 #include "process/MaintenanceProgress.h"
 #include "catalog/pg_sequence_query.h"
+#include "commands/SequencePrivilege.h"
 #include "catalog/collation.h"
 #include "catalog/DefaultTextLocale.h"
 #include "catalog/systables.h"
@@ -7784,8 +7785,22 @@ static string resolvePrivilegeTableName(Session& session, const string& spelling
     return physical;
 }
 
-// Handle complete ordinary table privilege lists. Role membership, other
-// object classes and column privileges still have their existing receivers.
+static string resolveSequencePrivilegeName(Session& session, const string& spelling) {
+    dbms::CatalogManager::QualifiedName name;
+    if (!dbms::CatalogManager::parseQualifiedName(spelling, name, true))
+        throw dbms::DbError("42601", "invalid sequence name");
+    if (name.schema == "pg_temp") name.schema = sessionTempSchemaName(session);
+    const auto path = name.schema.empty() ? dbms::effectiveRelationSearchPath(&session)
+                                          : vector<string>{name.schema};
+    const auto catalog = g_engine.catalogService().acquire(session.currentDB);
+    const auto relation = catalog->resolveRelationSnapshot(dbms::SQLParser::quoteIdentifier(name.name), path);
+    if (!relation) throw dbms::DbError("42P01", "sequence does not exist");
+    if (relation->relkind != 'S') throw dbms::DbError("42809", "relation is not a sequence");
+    return dbms::sequencePrivilegeKey(relation->oid);
+}
+
+// Resolve explicit sequence grants inside the same metadata transaction
+// that publishes the ACL. Renames keep the OID, replacements do not.
 static bool executeTablePrivilegeList(Session& session, const string& sql, bool isGrant) {
     const auto tokens = dbms::SQLParser::tokenize(sql);
     size_t pos = 1;
@@ -7800,25 +7815,38 @@ static bool executeTablePrivilegeList(Session& session, const string& sql, bool 
     const auto on = std::find_if(tokens.begin(), tokens.end(), [](const auto& token) { return toLower(token) == "on"; });
     if (pos >= end || on == tokens.end() || on + 1 == tokens.end()) return false;
     const string object = toLower(*(on + 1));
-    if (object == "schema" || object == "sequence" || object == "function" || object == "all" || object == "*")
+    const bool sequence = object == "sequence";
+    if (object == "schema" || object == "function" || object == "all" || object == "*")
         return false;
     bool grantOption = false;
     if (!isGrant && take("grant")) {
         if (!take("option") || !take("for")) throw syntax();
         grantOption = true;
     }
-    if (pos >= end || !ordinary.count(toLower(tokens[pos]))) return false;
-    if (pos + 1 < end && tokens[pos + 1] == "(" &&
+    if (!sequence && (pos >= end || !ordinary.count(toLower(tokens[pos])))) return false;
+    if (!sequence && pos + 1 < end && tokens[pos + 1] == "(" &&
         std::find(tokens.begin() + pos, on, ")") == on - 1) return false;
     set<Privilege> privileges;
-    do {
-        if (pos >= end || at("on")) throw syntax();
-        const auto privilege = ordinary.find(toLower(tokens[pos++]));
-        if (privilege == ordinary.end() || at("(")) throw unsupported();
-        privileges.insert(privilege->second);
-    } while (take(","));
+    if (sequence && take("all")) {
+        take("privileges");
+        privileges = {Privilege::Select, Privilege::Update, Privilege::Usage};
+    } else {
+        do {
+            if (pos >= end || at("on")) throw syntax();
+            if (sequence && take("usage")) privileges.insert(Privilege::Usage);
+            else {
+                const auto privilege = ordinary.find(toLower(tokens[pos++]));
+                if (privilege == ordinary.end() || at("(")) throw unsupported();
+                if (sequence && privilege->second != Privilege::Select && privilege->second != Privilege::Update)
+                    throw dbms::DbError("0LP01", "invalid privilege for sequence");
+                privileges.insert(privilege->second);
+            }
+        } while (take(","));
+    }
     if (!take("on")) throw syntax();
-    take("table");
+    if (sequence) {
+        if (!take("sequence")) throw syntax();
+    } else take("table");
 
     const auto identifierToken = [&]() -> string {
         if (pos >= end || at("to") || at("from") || at("with") || at("cascade") || at("restrict")) throw syntax();
@@ -7864,7 +7892,9 @@ static bool executeTablePrivilegeList(Session& session, const string& sql, bool 
     if (!transaction.begin() || !g_engine.beginCreateTableUndo(session.currentDB))
         throw dbms::DbError("58030", "could not establish table privilege transaction");
     vector<string> tables;
-    for (const auto& spelling : spellings) tables.push_back(resolvePrivilegeTableName(session, spelling));
+    for (const auto& spelling : spellings)
+        tables.push_back(sequence ? resolveSequencePrivilegeName(session, spelling)
+                                  : resolvePrivilegeTableName(session, spelling));
     g_engine.applyTablePrivileges(session.currentDB, tables, grantees, privileges, actor,
                                   sessionIsAdmin(session), isGrant, grantOption, cascade);
     if (!transaction.commit()) throw dbms::DbError("58030", "could not commit table privileges");
@@ -22137,7 +22167,7 @@ class PreparedWithDmlRuntime {
     }
     static bool ordinaryPhysicalRange(const dbms::PreparedQuery::SourceRange& range) {
         return range.source && range.source->type==dbms::FromItem::Type::Table &&
-            !range.mergedUsing && !range.relationName.empty() && !range.cteStatement && !range.viewQuery &&
+            !range.mergedUsing && !range.sequenceOid && !range.relationName.empty() && !range.cteStatement && !range.viewQuery &&
             range.relationSchema!="pg_catalog" && range.relationSchema!="information_schema";
     }
     dbms::OpPtr ordinaryPhysicalReadSource(const dbms::SelectStmt* select, dbms::TableSchema& schema,
@@ -22652,6 +22682,10 @@ class PreparedWithDmlRuntime {
                     g_engine.catalogService().defaultCatalogSnapshot(session_.currentDB,
                         dependencies ? Kind::Depend : Kind::Attrdef, range.readsCatalogExpression),
                     dependencies, range.readsCatalogExpression));
+            } else if (range.sequenceOid) {
+                node->planName = "Sequence Scan";
+                virtualRows = make_shared<dbms::PreparedQueryRows>(g_engine.getSequenceRelationRows(
+                    session_.currentDB, range.relationSchema, range.relationName, range.sequenceOid));
             } else if(range.relationSchema=="pg_catalog" && range.relationName=="pg_sequence") {
                 virtualRows=make_shared<dbms::PreparedQueryRows>(g_engine.getSequenceCatalogRows(session_.currentDB));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::inheritance_catalog::name) {
@@ -24922,7 +24956,7 @@ static bool handlePreparedPgSequenceCatalogQuery(const StatementSyntax& statemen
     handled=false;
     const auto& parsed = statementSyntax.parse();
     if(!parsed.success || !dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) ||
-       !dbms::pgSequenceCatalogSourceCandidate(parsed.stmt.get()))return false;
+       !dbms::pgSequenceCatalogSourceCandidate(parsed.stmt.get(),g_engine.catalogService(),session))return false;
     auto query=make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB,rawSql));
     if(!dbms::ownsPgSequenceCatalogSource(*query))return false;
     PreparedWithDmlRuntime runtime(session,std::move(query));auto result=runtime.runRead();
