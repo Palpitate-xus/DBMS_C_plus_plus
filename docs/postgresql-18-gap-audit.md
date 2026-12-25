@@ -1,10 +1,20 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 数组列中每个元素的类型和约束
+
+[PostgreSQL 18 的数组](https://www.postgresql.org/docs/18/arrays.html)可用域作为元素类型。[列目录](https://www.postgresql.org/docs/18/catalog-pg-attribute.html)记录列的类型和数组维度信息。[二进制输入实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/arrayfuncs.c)只有在收发两端都是内置类型时才要求元素编号相同。[DuckDB 的列表](https://duckdb.org/docs/current/sql/data_types/list)也为所有元素指定共同类型。[SQLite 的存储类型](https://www.sqlite.org/datatype3.html)没有对应的域数组。
+
+本库用 `pg_attribute.atttypid` 标识数组类型，通过 `pg_type.typelem` 找到域，再按基础类型存取每个值。整列的默认值和空值限制与元素的规则分开。二进制 `COPY` 使用接收端的基础类型解码，并执行接收端的约束。
+
+在触发器中，[PostgreSQL 允许指定函数名称](https://www.postgresql.org/docs/18/sql-createtrigger.html)，[目录保存函数编号](https://www.postgresql.org/docs/18/catalog-pg-trigger.html)。[SQLite 的触发器](https://www.sqlite.org/lang_createtrigger.html)直接包含 SQL 语句。本库会保存显式给出的模式名，查找和复用触发器函数时区分不同模式的同名函数。仍按名称查找，尚未实现 PostgreSQL 的完整函数依赖管理。`CAT-18` 和 `FUNC-06` 保持部分实现。
+
+按下标更新单个元素、把以数组为基础的域再组成数组仍有差距。`TYPE-16` 和 `TYPE-19` 保持部分实现。[测试结果](test-report.md#stored-domain-elements-20261225) · [读写对照](performance-report-2026-10-30.md#stored-domain-elements-20261225)
+
 ## 2026-12-25 · 以域为元素的数组
 
 [PostgreSQL 创建域时登记对应的数组类型](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/commands/typecmds.c)，[转换数组时分别处理元素](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/parser/parse_coerce.c)。[DuckDB 的列表转换](https://github.com/duckdb/duckdb/blob/main/src/function/cast/list_casts.cpp)也把元素的转换与列表结构分开处理。[SQLite 的五类存储值](https://www.sqlite.org/datatype3.html)没有可直接对应的域数组。
 
-本库为以常用内置标量为基础的域登记数组类型。在一次数组转换中复用基础类型的定义，每个元素仍单独检查约束。支持查询和返回二进制结果，仍不能直接声明以域为元素的数组列。`TYPE-16` 和 `TYPE-19` 保持部分实现。[测试范围](test-report.md#domain-arrays-20261225) · [性能对照](performance-report-2026-10-30.md#domain-arrays-20261225)
+本库为以常用内置标量为基础的域登记数组类型。在一次数组转换中复用基础类型的定义，每个元素仍单独检查约束。最初支持查询和返回二进制结果，后续已支持以标量域为元素的数组列。`TYPE-16` 和 `TYPE-19` 保持部分实现。[测试范围](test-report.md#domain-arrays-20261225) · [性能对照](performance-report-2026-10-30.md#domain-arrays-20261225)
 
 ## 2026-12-25 · 域的结果类型
 
@@ -176,7 +186,7 @@
 
 ## 2026-12-13 · 网络地址的二进制复制
 
-`inet`、`cidr`、`macaddr`、`macaddr8` 及其数组已通过与 PostgreSQL 18.6 的双向文件测试。二进制 `COPY` 支持的数组元素类型从 25 种增加到 29 种。自定义域和 XML 列仍不支持二进制复制，`DML-06` 和 `PROTO-06` 仍为部分支持。[用法](MANUAL.md#copy-binary-network) · [测试](test-report.md#copy-network-20261213) · [性能](performance-report-2026-10-30.md#copy-network-20261213)
+`inet`、`cidr`、`macaddr`、`macaddr8` 及其数组已通过与 PostgreSQL 18.6 的双向文件测试。二进制 `COPY` 支持的数组元素类型从 25 种增加到 29 种。当时自定义域和 XML 列还不支持二进制复制，`DML-06` 和 `PROTO-06` 仍为部分支持。[用法](MANUAL.md#copy-binary-network) · [测试](test-report.md#copy-network-20261213) · [性能](performance-report-2026-10-30.md#copy-network-20261213)
 
 ## 2026-12-13 · 几何数据的二进制复制
 

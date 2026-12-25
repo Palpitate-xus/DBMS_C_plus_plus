@@ -7,6 +7,17 @@
 ## 最近更新
 
 <details>
+<summary>保存订单时可以逐项检查件数了 · 2026-12-25</summary>
+
+现在能把一笔订单里各商品的件数存进同一列。设置件数必须大于零后，写入 `{4,0}` 会报错，原来的数据保持不变。用二进制文件导入时也会检查每一项。
+
+**升级提醒**　如果旧版触发器调用了 `inventory.change_qty()` 这类带模式名的函数，请核对它是否生效。旧版可能没有保存这次调用，受影响的触发器需要重建。
+
+[订单示例](docs/MANUAL.md#stored-domain-elements-20261225) · [测试结果](docs/test-report.md#stored-domain-elements-20261225) · [读写耗时](docs/performance-report-2026-10-30.md#stored-domain-elements-20261225)
+
+</details>
+
+<details>
 <summary>查询时可以逐个检查数组里的件数了 · 2026-12-25</summary>
 
 给件数加上大于零的限制后，查询会检查数组里的每一项。比如 `{1,2}` 可以通过，`{1,0}` 会报错。还修复了数据库退出时可能崩溃的问题。
@@ -21,15 +32,6 @@
 用整数或定点数定义新类型后，客户端曾把查询结果当成文本。现在即使查询没有返回数据行，客户端也能读到正确的数字类型和小数位数。
 
 [件数示例](docs/MANUAL.md#domain-output-20261225) · [测试结果](docs/test-report.md#domain-output-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#domain-output-20261225)
-
-</details>
-
-<details>
-<summary>同时处理多段短文本的查询更快了 · 2026-12-25</summary>
-
-把重复、反转、替换和拆分写在一条查询里，两轮耗时都从约 17.5 毫秒降到约 9 毫秒。还修复了部分函数忽略错误参数的问题。测试使用本机单连接，未开启编译优化。
-
-[使用示例](docs/MANUAL.md#scalar-lookup-20261225) · [测试结果](docs/test-report.md#scalar-lookup-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#scalar-lookup-20261225)
 
 </details>
 

@@ -4,6 +4,28 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="stored-domain-elements-20261225"></a>
+
+## 保存每笔订单的件数
+
+一笔订单可以有多种商品。下面把每种商品的件数存在一个数组里，要求每个数字都大于零。`quantity` 是给整数加上这些限制后定义的新类型，SQL 中叫作域。
+
+```sql
+CREATE DOMAIN public.quantity AS integer NOT NULL CHECK (VALUE > 0);
+CREATE TABLE orders (id integer PRIMARY KEY, pieces public.quantity[]);
+INSERT INTO orders VALUES (1, '{2,3}'), (2, NULL);
+UPDATE orders SET pieces = '{4,5}' WHERE id = 1 RETURNING pieces;
+SELECT pieces[1] FROM orders WHERE id = 1;
+```
+
+更新返回 `{4,5}`，最后一条查询返回 `4`。把数组换成 `'{4,0}'` 会报 `23514`，换成 `'{4,NULL}'` 会报 `23502`。两次失败都不会改掉原值。
+
+第二笔订单的整个数组可以留空。要让每笔订单都提供数组，可在列定义里写 `pieces public.quantity[] NOT NULL`。元素类型的默认值也不会自动填进整列。
+
+如果用触发器修改件数，可以在定义触发器时写明函数所属的模式，例如 `EXECUTE FUNCTION inventory.change_qty()`。请先创建对应的函数。旧版本可能没有保存带模式名的调用。升级后请核对这类触发器，若调用缺失，请按原建表脚本中的定义重建触发器。可以在一笔事务中先执行 `DROP TRIGGER 触发器名 ON 表名`，再运行原来的 `CREATE TRIGGER` 语句，验证通过后再提交。
+
+可以按下标读取元素。更新时请像示例一样给整列赋值，目前不支持 `SET pieces[1] = 4`。[二进制复制的检查](test-report.md#stored-domain-elements-20261225)
+
 <a id="domain-arrays-20261225"></a>
 
 ## 逐个检查数组里的件数
@@ -18,7 +40,7 @@ SELECT '[0:1]={2,3}'::public.units[] AS quantities;
 
 第一条查询返回 `{1,2,NULL}`。如果不允许留空，可以在定义 `units` 时加上 `NOT NULL`。第二条查询返回 `[0:1]={2,3}`，保留了从 0 开始的下标。把其中一个件数改为 0 会报 `23514`。
 
-目前可以在查询中使用 `units[]`。将它直接用作表列类型会报 `0A000`。如果要限制整个数组的长度，见[给数组设置默认值和约束](#给数组设置默认值和约束)。
+也可以把 `units[]` 用作[表列类型](#stored-domain-elements-20261225)。如果要限制整个数组的长度，见[给数组设置默认值和约束](#给数组设置默认值和约束)。
 
 <a id="domain-output-20261225"></a>
 
@@ -5989,7 +6011,7 @@ SELECT id, qty FROM stock_copy;
 
 结果为 `1` 和 `5`。文件只保存基础类型的值，不包含建表语句或域定义。导入前要在接收端建好相应的域和表。若接收列只声明为 `integer`，导入时不会自动检查源表的正数规则。
 
-可以用已支持的标量或数组作为域的基础类型。例如，`CREATE DOMAIN pair AS integer[] CHECK (cardinality(VALUE) = 2)` 限制整个数组必须有两个元素。以自定义域作为数组元素的列仍不支持二进制复制。
+可以用已支持的标量或数组作为域的基础类型。例如，`CREATE DOMAIN pair AS integer[] CHECK (cardinality(VALUE) = 2)` 限制整个数组必须有两个元素。也可以[分别约束每个元素](#stored-domain-elements-20261225)。对于已支持二进制复制的基础类型，导出时数组头会写入元素所属域的类型编号。导入时按接收列的定义读取和检查各项，两端的自定义编号可以不同。
 
 在同一次 `COPY` 中，系统会复用能够安全复制的域检查表达式。每个值都按自己的类型和空值状态重新检查，下一次导入会重新解析规则。[导入性能测试](performance-report-2026-10-30.md#domain-syntax-20261224)
 

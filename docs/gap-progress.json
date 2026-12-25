@@ -2,12 +2,28 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Preserve explicit schema names for stored trigger functions",
+      "gap_ids": ["CAT-18", "FUNC-06"],
+      "status": "partial",
+      "evidence": ["src/parser/parser.cpp", "src/main.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/array_cast_namespace_protocol_e2e_test.py", "tests/compat/domain_array_columns.py"],
+      "verification": ["Compare same-named functions in different schemas, trigger effects, failed writes and restart. Full function identity and dependency tracking remain open."]
+    },
+    {
+      "issue": "2026-12-25 Store arrays of scalar domains and preserve element types in binary COPY",
+      "gap_ids": ["TYPE-16", "TYPE-19"],
+      "status": "partial",
+      "evidence": ["src/commands/StoredDomainColumn.h", "src/commands/TableManage.cpp", "src/commands/DmlExecutor.cpp", "src/commands/CopyBinary.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/array_cast_namespace_protocol_e2e_test.py", "tests/compat/domain_array_columns.py", "tests/copy_binary_domain_protocol_e2e_test.py"],
+      "verification": ["Check column identity, defaults, input order, volatile checks, COPY and crash recovery. Subscript updates and arrays of domains over arrays remain open."]
+    },
+    {
       "issue": "2026-12-25 Register arrays for scalar domains and enforce element constraints in queries",
       "gap_ids": ["TYPE-16", "TYPE-19"],
       "status": "partial",
       "evidence": ["src/catalog/catalog.cpp", "src/expression/ExprEvaluator.cpp", "src/expression/ArrayConstructorTarget.h", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
       "tests": ["tests/domain_ancestry_storage_test.cpp", "tests/array_cast_namespace_protocol_e2e_test.py"],
-      "verification": ["Check catalog links, element checks, shadowed base names, binary results, transaction recovery and old catalogs. Arrays of domains as table columns remain unsupported."]
+      "verification": ["Check catalog links, element checks, shadowed base names, binary results, transaction recovery and old catalogs. This version covered queries. A later change added stored arrays of scalar domains."]
     },
     {
       "issue": "2026-12-25 Report base OIDs, sizes and modifiers for scalar domain expressions",
