@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Reject incomplete catalog reads and check default ownership without repeated scans",
+      "gap_ids": ["CAT-02", "CAT-06", "CAT-07"],
+      "status": "partial",
+      "evidence": ["src/catalog/catalog.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/attribute_default_catalog_test.cpp", "tests/catalog_namespace_exception_test.cpp", "tests/column_default_expression_protocol_e2e_test.py", "tests/advisory_lock_e2e_test.py"],
+      "verification": ["61a88c74 with test update 852a3928 passed 2123/2147 programs and all 512 SQL comparisons. The same 24 programs failed as before. All 204 default and 1292 sequence requests matched PostgreSQL 18.6. Tested 2375 allocation faults and process restarts. General dependency actions and power loss recovery remain open."]
+    },
+    {
       "issue": "2026-12-25 Preserve sequence extremes and invalidate local reservations on identity changes",
       "gap_ids": ["CAT-15"],
       "status": "partial",

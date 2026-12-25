@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>有很多列设置了默认值时，改表更快了 · 2026-12-25</summary>
+
+修改一列的默认值时，数据库减少了重复检查其他列的次数。还修复了内存不足时可能把没读完的表结构当成完整结果的问题。
+
+[运行示例](docs/MANUAL.md#catalog-defaults-20261225) · [测试结果](docs/test-report.md#catalog-defaults-20261225) · [耗时对照](docs/performance-report-2026-10-30.md#catalog-defaults-20261225)
+
+</details>
+
+<details>
 <summary>修复了回滚后自增列取号错误的问题 · 2026-12-25</summary>
 
 如果一次预留 5 个号码，取到 1 后修改自增列设置再回滚，下次会取到 6。以前会错误地取到 2。还修复了改变序列类型并把递增改成递减时可能报错的问题。
@@ -15,15 +24,6 @@
 从系统表查到订单号序列的编号后，可以直接用它取号。序列改名后编号仍然有效。按名称取号时，数据库也减少了查找同名函数的次数。
 
 [操作示例](docs/MANUAL.md#sequence-oid-20261225) · [测试结果](docs/test-report.md#sequence-cost-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#sequence-cost-20261225)
-
-</details>
-
-<details>
-<summary>多个连接取号时，各自使用预留的号码 · 2026-12-25</summary>
-
-订单号每次预留 4 个时，第一个连接取到 1，第二个连接从 5 开始，第一个连接还能接着用 2。现在可以查到预留范围。还修复了部分查询只要一行却取走多个号码的问题。
-
-[取号示例](docs/MANUAL.md#sequence-cache-20261225) · [测试结果](docs/test-report.md#sequence-cache-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#sequence-cache-20261225)
 
 </details>
 

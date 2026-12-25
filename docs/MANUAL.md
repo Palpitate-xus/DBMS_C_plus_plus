@@ -154,6 +154,29 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="catalog-defaults-20261225"></a>
+
+## 查看和修改列的默认值
+
+下面把运费的默认值从 3 改为 31，再试着删除默认值并回滚。插入包裹时只填编号，数据库会自动填入运费 31。
+
+```sql
+CREATE TABLE parcels(id integer, zone integer DEFAULT 2, fee integer DEFAULT 3);
+ALTER TABLE parcels ALTER COLUMN fee SET DEFAULT 31;
+BEGIN;
+ALTER TABLE parcels ALTER COLUMN fee DROP DEFAULT;
+ROLLBACK;
+ALTER TABLE parcels DROP COLUMN zone;
+SELECT adnum, pg_get_expr(adbin, adrelid)
+FROM pg_attrdef WHERE adrelid = 'parcels'::regclass ORDER BY adnum;
+INSERT INTO parcels(id) VALUES (1) RETURNING id, fee;
+DROP TABLE parcels;
+```
+
+查询默认值时只返回一行。删除第二列后，运费的列号仍是 3，默认值是 31。最后一条 `DROP TABLE` 会清理示例表。
+
+[重启测试](test-report.md#catalog-defaults-20261225) · [修改默认值的耗时](performance-report-2026-10-30.md#catalog-defaults-20261225)
+
 <a id="sequence-change-20261225"></a>
 
 ## 回滚后，自增列从几号继续

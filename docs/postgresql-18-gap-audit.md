@@ -1,5 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="catalog-defaults-20261225"></a>
+
+## 2026-12-25 · 列默认值和依赖关系
+
+在 PostgreSQL 里，[pg_attrdef](https://www.postgresql.org/docs/18/catalog-pg-attrdef.html)记录表达式所属的表和列，[pg_depend](https://www.postgresql.org/docs/18/catalog-pg-depend.html)记录删除对象时需要检查的依赖。本库现在按表号和列号查找列，按默认值编号检查归属关系。普通默认值和生成列要求的依赖类型不同。遇到缺失、重复、指向不存在的默认值或格式错误的依赖记录，加载会失败，已有的有效目录仍能使用。
+
+[PostgreSQL 的预写日志](https://www.postgresql.org/docs/18/wal-intro.html)、[SQLite 的回滚日志](https://www.sqlite.org/atomiccommit.html)和 [DuckDB 的撤销缓冲区](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions)对写入与恢复的处理各不相同。本次保留了本库原有的备份和文件版本检查。保存时可以复用未改变的默认值文件内容，新增、替换、删除默认值或删除所属列时都会重新生成。
+
+`CAT-02`、`CAT-06`、`CAT-07` 仍为部分实现。对照测试覆盖默认值的变更、回滚和进程重启。其他系统表的一致性、所有对象的级联删除以及掉电恢复仍需单独验证。
+
+[运行示例](MANUAL.md#catalog-defaults-20261225) · [测试](test-report.md#catalog-defaults-20261225) · [性能](performance-report-2026-10-30.md#catalog-defaults-20261225)
+
 <a id="sequence-change-20261225"></a>
 
 ## 2026-12-25 · 改变序列类型和回滚自增列设置

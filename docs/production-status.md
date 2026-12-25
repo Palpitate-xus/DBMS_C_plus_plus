@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[最近一次全量测试](test-report.md#sequence-change-20261225)（`33fe3e65`）通过 2123/2147 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+[最近一次全量测试](test-report.md#catalog-defaults-20261225)（`852a3928`）通过 2123/2147 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+
+## 2026-12-25 · 列默认值和目录读取
+
+读取目录时遇到内存不足，数据库现在能报告读取失败，避免返回不完整的表结构。默认值的变更通过了[回滚和进程重启测试](test-report.md#catalog-defaults-20261225)。[性能对照](performance-report-2026-10-30.md#catalog-defaults-20261225)覆盖三种规模。完整的依赖处理和掉电恢复仍待验证。
 
 ## 2026-12-25 · 回滚自增列设置
 
