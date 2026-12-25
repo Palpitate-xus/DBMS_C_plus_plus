@@ -788,6 +788,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/legacy_index_prefix_recheck_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/numeric_truncated_quotient_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/truncate_command_tag_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/truncate_trigger_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/compact_rhs_sql_boundary_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/update_computed_predicate_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/update_typed_predicate_protocol_e2e_test.py)

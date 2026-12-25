@@ -50926,6 +50926,12 @@ static bool evalUDFBody(const StorageEngine::UDFInfo& udf,
                     triggerCall->columnTypes.emplace(column.dataName,
                         ExprHelper::canonicalResultTypeName(column.dataType + (column.isArray ? "[]" : "")));
             }
+            // Queue keys and schema lookups use the physical table name.
+            // Expose the SQL names only inside the trigger function.
+            const auto relation = CatalogService::logicalName(params.at("tg_relname"));
+            params["tg_table_schema"] = relation.schema.empty() ? "public" : relation.schema;
+            params["tg_table_name"] = relation.name;
+            params["tg_relname"] = relation.name;
             for (auto& ch : params.at("tg_when"))
                 ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         }

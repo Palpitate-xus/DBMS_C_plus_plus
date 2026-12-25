@@ -2378,15 +2378,17 @@ public:
         for (const auto& edge : graph.edges) children_[edge.parent].push_back(edge.child);
     }
 
-    void includeDescendants(const std::string& root, std::set<std::string>& selected) {
+    void includeDescendants(const std::string& root, std::set<std::string>& selected,
+                            std::vector<std::string>* order = nullptr,
+                            const std::function<void(std::vector<std::string>&)>& sortChildren = {}) {
         std::vector<std::string_view> pending{root};
-        while (!pending.empty()) {
-            const auto parent = pending.back();
-            pending.pop_back();
+        for (size_t next = 0; next < pending.size(); ++next) {
+            const auto parent = pending[next];
             const auto found = children_.find(parent);
             if (found == children_.end() || !expanded_.insert(found->first).second) continue;
+            if (sortChildren) sortChildren(found->second);
             for (const auto& child : found->second) {
-                selected.insert(child);
+                if (selected.insert(child).second && order) order->push_back(child);
                 pending.push_back(child);
             }
         }
@@ -5540,20 +5542,21 @@ bool DdlExecutor::executeAlterDefaultPrivileges(const AlterDefaultPrivilegesStmt
 
 // A query can read a materialized view through its backing table. TRUNCATE must
 // check the SQL object's kind before it opens any physical table for writing.
-static std::string resolveTruncateTarget(Session& session, const std::string& spelling) {
+static std::string resolveTruncateTarget(Session& session, const std::string& spelling,
+                                         const CatalogManager& catalog,
+                                         const std::vector<std::string>& searchPath) {
     CatalogManager::QualifiedName name;
     if (!CatalogManager::parseQualifiedName(spelling, name, true))
         throw DbError("42601", "invalid TRUNCATE table name");
     const auto& database = session.currentDB;
     const auto temporary = sessionTempSchemaName(session);
     if (name.schema == "pg_temp") name.schema = temporary;
-    auto& catalog = g_engine.catalogService().get(database);
     if (!name.schema.empty() && name.schema != temporary &&
         !catalog.getNamespaceByName(name.schema) && !g_engine.schemaExists(database, name.schema))
         throw DbError("3F000", "schema \"" + name.schema + "\" does not exist");
-    const auto path = name.schema.empty() ? effectiveRelationSearchPath(&session)
-                                         : std::vector<std::string>{name.schema};
-    for (const auto& schema : path) {
+    std::vector<std::string> qualified;
+    if (!name.schema.empty()) qualified.push_back(name.schema);
+    for (const auto& schema : name.schema.empty() ? searchPath : qualified) {
         const auto ns = catalog.getNamespaceByName(schema);
         const auto relation = ns ? catalog.getClassByName(name.name, ns->oid) : std::nullopt;
         if (relation && relation->relkind != 'r' && relation->relkind != 'p')
@@ -5616,21 +5619,44 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
             actorRoles.count(g_engine.getTableSchema(s.currentDB, name).owner)) return;
         throw DbError("42501", "permission denied for table " + CatalogService::logicalName(name).name);
     };
+    // Lock in a stable order, but dispatch statement triggers in the SQL
+    // target order, including descendants and then referencing tables.
+    std::vector<std::string> triggerOrder;
     std::set<std::string> targets, permissionChecked;
     std::optional<InheritanceTraversal> inheritance;
+    // The database metadata lock freezes the catalog for the entire
+    // discovery pass. Validate its generation once for the whole list.
+    const auto catalogLease = g_engine.catalogService().acquire(s.currentDB);
+    // PostgreSQL visits inheritance siblings and each round of new FK
+    // dependents in OID order. Look up each OID once, outside the sort.
+    const auto orderRelations = [&](std::vector<std::string>& names) {
+        if (names.size() < 2) return;
+        std::vector<std::pair<Oid, std::string>> keyed;
+        keyed.reserve(names.size());
+        for (auto& physical : names) {
+            const auto name = CatalogService::logicalName(physical);
+            const auto ns = catalogLease->getNamespaceByName(name.schema.empty() ? "public" : name.schema);
+            const auto table = ns ? catalogLease->getClassByName(name.name, ns->oid) : std::nullopt;
+            keyed.emplace_back(table ? table->oid : INVALID_OID, std::move(physical));
+        }
+        std::sort(keyed.begin(), keyed.end());
+        for (size_t i = 0; i < names.size(); ++i) names[i] = std::move(keyed[i].second);
+    };
+    const auto searchPath = effectiveRelationSearchPath(&s);
     for (const auto& target : stmt->targets) {
-        const auto name = resolveTruncateTarget(s, target.tableName);
+        const auto name = resolveTruncateTarget(s, target.tableName, *catalogLease, searchPath);
         // A later explicit name still needs permission even if an earlier
         // parent already added it through inheritance.
         if (permissionChecked.insert(name).second) checkTruncatePrivilege(name);
         if (!targets.insert(name).second) continue;
+        triggerOrder.push_back(name);
         if (target.only) {
             if (g_engine.getTableSchema(s.currentDB, name).partitionType != TableSchema::PartitionType::None)
                 throw DbError("42809", "cannot truncate only a partitioned table");
         } else {
             if (!inheritance)
                 inheritance.emplace(inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits"));
-            inheritance->includeDescendants(name, targets);
+            inheritance->includeDescendants(name, targets, &triggerOrder, orderRelations);
         }
     }
     const session_temp::RelationVisibility visible(&s);
@@ -5667,16 +5693,21 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         }
     }
     if (stmt->cascade) {
-        std::vector<std::string> pending(targets.begin(), targets.end());
-        while (!pending.empty()) {
-            const auto incoming = referencingTables.find(pending.back());
-            pending.pop_back();
-            if (incoming == referencingTables.end()) continue;
-            for (const auto& child : incoming->second) {
-                if (targets.insert(child).second) {
-                    checkTruncatePrivilege(child);
-                    pending.push_back(child);
-                }
+        for (size_t next = 0; next < triggerOrder.size();) {
+            std::vector<std::string> added;
+            for (; next < triggerOrder.size(); ++next) {
+                if (!targets.count(triggerOrder[next])) continue;
+                const auto incoming = referencingTables.find(triggerOrder[next]);
+                if (incoming == referencingTables.end()) continue;
+                for (const auto& child : incoming->second)
+                    if (targets.insert(child).second) added.push_back(child);
+            }
+            orderRelations(added);
+            for (auto& child : added) {
+                checkTruncatePrivilege(child);
+                emitNotice("truncate cascades to table \"" +
+                           CatalogService::logicalName(child).name + "\"");
+                triggerOrder.push_back(std::move(child));
             }
         }
     }
@@ -5702,7 +5733,7 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
     std::vector<std::tuple<std::string, int64_t, Oid>> ownedSequencesToRestart;
     if (stmt->restartIdentity) {
         try {
-            CatalogManager& catalog = g_engine.catalogService().get(s.currentDB);
+            const auto& catalog = *catalogLease;
             std::set<std::string> plannedSequences;
             for (const auto& name : targets) {
                 if (!administrator) {
@@ -5751,6 +5782,25 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         }
     }
 
+    // A synchronous trigger can run another TRUNCATE. Metadata locks
+    // are reentrant, so they cannot detect reuse of an outer target.
+    struct ActiveTruncate {
+        const std::set<std::string>& relations;
+        const ActiveTruncate*& head;
+        const ActiveTruncate* parent;
+        ~ActiveTruncate() { head = parent; }
+    };
+    static thread_local const ActiveTruncate* active = nullptr;
+    for (auto outer = active; outer; outer = outer->parent) {
+        for (const auto& name : targets) {
+            if (outer->relations.count(name))
+                throw DbError("55006", "cannot TRUNCATE \"" + CatalogService::logicalName(name).name +
+                              "\" because it is being used by active queries in this session");
+        }
+    }
+    const ActiveTruncate current{targets, active, active};
+    active = &current;
+
     // Acquire every target before copying rollback files or changing a heap.
     // A conflict on the last table leaves the earlier tables untouched.
     auto& locks = g_engine.getLockManager();
@@ -5760,10 +5810,39 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
                           "could not obtain lock on relation \"" + name + "\"");
     }
 
+    // Read and validate one consistent set before any user code runs.
+    // A trigger can write outside this group, so the table-only undo log
+    // cannot cover a failed trigger or an interrupted statement.
+    std::vector<StorageEngine::Trigger> definitions;
+    if (!g_engine.tryGetAllTriggers(s.currentDB, definitions))
+        throw DbError("XX001", "could not read TRUNCATE triggers");
+    using Firings = std::vector<const StorageEngine::Trigger*>;
+    std::map<std::string, Firings> before, after;
+    for (const auto& trigger : definitions) {
+        if (!trigger.enabled || trigger.event != "truncate" || !targets.count(trigger.tableName)) continue;
+        if (trigger.forEachRow || !trigger.transitions.empty() ||
+            (trigger.timing != "before" && trigger.timing != "after"))
+            throw DbError("0A000", "invalid TRUNCATE trigger definition, recreate it FOR EACH STATEMENT");
+        if (!g_engine.hasTriggerExecutor())
+            throw DbError("0A000", "TRUNCATE trigger executor is unavailable");
+        (trigger.timing == "before" ? before : after)[trigger.tableName].push_back(&trigger);
+    }
+    const auto fire = [&](auto& groups) {
+        if (groups.empty()) return;
+        for (const auto& name : triggerOrder) {
+            const auto group = groups.find(name);
+            if (group == groups.end()) continue;
+            auto& triggers = group->second;
+            std::sort(triggers.begin(), triggers.end(),
+                      [](const auto* a, const auto* b) { return a->name < b->name; });
+            for (const auto* trigger : triggers) g_engine.executeStatementTrigger(*trigger);
+        }
+    };
+
     bool tableUndo = false;
     if (standalone) {
         auto undo = StorageEngine::TruncateUndoResult::Unsupported;
-        if (!stmt->restartIdentity) {
+        if (!stmt->restartIdentity && before.empty() && after.empty()) {
             undo = g_engine.beginStandaloneTruncateUndo(s.currentDB, targets);
         }
         tableUndo = undo == StorageEngine::TruncateUndoResult::Ready;
@@ -5776,11 +5855,9 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         std::cout << "TRUNCATE could not save its rollback data" << std::endl;
         return true;
     }
+    if (!tableUndo) txn.markSnapshotDirty();
+    fire(before);
     for (const auto& name : targets) {
-        // TRUNCATE rewrites the heap and all RID-bearing sidecars. Mark the
-        // snapshot before the first physical change so a failure in any
-        // target restores every earlier target in this statement.
-        if (!tableUndo) txn.markSnapshotDirty();
         const DBStatus result = g_engine.truncateTable(s.currentDB, name, walMode);
         if (result != DBStatus::OK) {
             txn.rollback();
@@ -5805,6 +5882,7 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         }
         s.sequenceReservations->erase(sequenceOid);
     }
+    fire(after);
     if (!txn.commit()) {
         std::cout << "TRUNCATE commit failed" << std::endl;
         return true;
@@ -15821,6 +15899,12 @@ bool DdlExecutor::executeCreateTrigger(const CreateTriggerStmt* stmt, Session& s
     trg.forEachRow = stmt->forEachRow;
     trg.transitions = stmt->transitionTableNames;
 
+    if (trg.event == "truncate") {
+        if (isView || trg.timing == "instead of")
+            return rejectDdlCommand("42809", "TRUNCATE requires a table and a BEFORE or AFTER trigger");
+        if (trg.forEachRow)
+            return rejectDdlCommand("0A000", "TRUNCATE FOR EACH ROW triggers are not supported");
+    }
     if (!trg.transitions.empty()) {
         if (isView)
             return rejectDdlCommand("42809", "triggers on views cannot have transition tables");

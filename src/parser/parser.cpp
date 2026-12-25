@@ -10788,16 +10788,19 @@ StmtPtr SQLParser::parseCreateTrigger(const std::vector<std::string>& tokens, si
         if (!parsedAny) break;  // malformed; leave for later error handling
     }
 
-    // FOR EACH ROW / STATEMENT
-    if (match(tokens, pos, "for") && match(tokens, pos + 1, "each")) {
-        pos += 2;
+    // TRUNCATE is statement-only, including the omitted FOR clause.
+    if (stmt->events.size() == 1 && stmt->events.front() == "truncate")
+        stmt->forEachRow = false;
+    if (match(tokens, pos, "for")) {
+        ++pos;
+        if (match(tokens, pos, "each")) ++pos;
         if (match(tokens, pos, "row")) {
             stmt->forEachRow = true;
             ++pos;
         } else if (match(tokens, pos, "statement")) {
             stmt->forEachRow = false;
             ++pos;
-        }
+        } else return nullptr;
     }
 
     // WHEN (condition)
