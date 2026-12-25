@@ -4,6 +4,39 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="table-types-20261225"></a>
+
+## 按表名查看行类型
+
+创建普通表时，数据库会登记两个类型。一个表示表中的一整行，另一个表示由多行组成的数组。下面的三列依次给出表、行类型和数组类型的编号。
+
+```sql
+CREATE TABLE books(id integer);
+SELECT 'books'::regclass::oid, 'books'::regtype::oid, 'books[]'::regtype::oid;
+ALTER TABLE books RENAME TO titles;
+SELECT 'titles'::regclass::oid, 'titles'::regtype::oid, 'titles[]'::regtype::oid;
+```
+
+改名前后，三个编号分别保持不变。也可以从 `pg_class.reltype` 查到行类型的编号，再从 `pg_type.typarray` 查到对应的数组类型。数组的内部名称可能因重名而改变，应用可以用 `titles[]` 查找它。单独删除这两个类型会报 `2BP01`。删除表时，它们也会被删除。
+
+这里验证的是普通表的类型登记和名称查询。临时表、视图、整行表达式和复合值的读写仍需分别验证。[旧库如何升级](PACKAGING.md#table-types-20261225)
+
+<a id="foreign-key-columns-20261225"></a>
+
+## 外键引用多列时怎样写
+
+如果产品编号只在一家店内唯一，订单就需要同时保存店铺编号和产品编号。两组列按位置一一对应。
+
+```sql
+CREATE TABLE products(shop_id integer, product_id integer,
+                      PRIMARY KEY(shop_id, product_id));
+CREATE TABLE orders(shop_id integer, product_id integer,
+                    FOREIGN KEY(shop_id, product_id)
+                    REFERENCES products(shop_id, product_id));
+```
+
+只写一列 `product_id integer REFERENCES products(shop_id, product_id)` 会报 `42830`。父表没有相应的唯一键也会报这个错误。父表不存在报 `42P01`，引用的列不存在报 `42703`，不兼容的列类型报 `42804`。[验证范围](test-report.md#table-types-20261225)
+
 <a id="normal-oid-20261225"></a>
 
 ## 查看表的编号

@@ -1,12 +1,22 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="table-types-20261225"></a>
+
+## 2026-12-25 · 普通表的类型和外键列数
+
+[PostgreSQL 的行类型](https://www.postgresql.org/docs/18/rowtypes.html)和表同名。其[建表代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c#L1279-L1308)先分配数组编号，再登记行类型。[改名代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_type.c#L718-L787)还处理名称被自动数组占用的情况。本库现在为普通表登记两条类型记录和两条内部依赖。改名、跨模式移动及删表会处理这些记录。建表崩溃恢复也会还原类型文件。
+
+前一轮依次建 `narrow(i integer)`、`wide(i integer,t text)` 和 `tail(i integer)` 的对照中，本库编号为 16384、16385、16386。现在是 16384、16387、16390。前两张表与 PostgreSQL 18.6 相同。第三张在 PostgreSQL 是 16392，因为还创建了存放大字段的表和索引。支持目录查找后，整行表达式、复合值输入输出及大字段对象的完整登记仍需验证。`CAT-04`、`PROTO-04` 继续跟踪。
+
+[SQLite](https://www.sqlite.org/foreignkeys.html#fk_composite)要求子表和父表的外键列数相等。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/planner/binder/statement/bind_create_table.cpp)在绑定建表语句时检查列数、唯一键和类型。[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L9694-L9700)也检查引用两端的列数。本库现在把列定义、表约束和 `ALTER TABLE` 中所有被引用列交给同一个解析函数，保留顺序，再由已有的外键定义检查返回错误码。分区表、并发约束检查等仍属于 `CONS-02` 的剩余范围。[完整测试记录](test-report.md#table-types-20261225)
+
 ## 2026-12-25 · 恢复后怎样给新表分配编号
 
 [PostgreSQL 18.6 的编号范围](https://github.com/postgres/postgres/blob/REL_18_6/src/include/access/transam.h)把初始化阶段的起点 10000 与普通对象的起点 16384 分开。[分配代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/varsup.c)在初始化后抬高计数器，并提前将后续编号范围写入日志。[DuckDB 的表清单](https://github.com/duckdb/duckdb/blob/main/src/function/table/system/duckdb_tables.cpp)分别返回库、模式和表的编号。[SQLite 的 rootpage](https://www.sqlite.org/schematab.html)记录表或索引的根页位置，不能直接充当 PostgreSQL 客户端识别来源表的编号。
 
 本库完成系统目录初始化后再启用普通编号范围。装载可写目录时，检查现存对象编号、持久化计数器和本进程已分配的范围，保留三者要求的最大起点。忽略旧的回收列表。只读加载不会改写文件。同一进程内使用同一计数文件的分配器共享进度。
 
-**还缺哪些对象**　空库先建 `src(i integer, s text)` 再建 `dst(j integer)`。首表均为 16384，第二张表在本库是 16385，在 PostgreSQL 是 16389。PostgreSQL 为首表建立了[数组类型和行类型](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c#L1279-L1308)，还有[存放大字段的 TOAST 表](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/toasting.c)及其索引。本库首表的 `reltype`、`reltoastrelid` 均为 0，按表名查 `regtype` 返回 `42704`。后续应补齐这些对象的创建、改名和删除依赖，不能靠跳过几个编号来模拟。
+**当时的结果**　[后续版本已补上行类型和数组](#table-types-20261225)。在旧版空库先建 `src(i integer, s text)` 再建 `dst(j integer)`。首表均为 16384，第二张表在本库是 16385，在 PostgreSQL 是 16389。PostgreSQL 为首表建立了[数组类型和行类型](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c#L1279-L1308)，还有[存放大字段的 TOAST 表](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/toasting.c)及其索引。本库首表的 `reltype`、`reltoastrelid` 均为 0，按表名查 `regtype` 返回 `42704`。后续应补齐这些对象的创建、改名和删除依赖，不能靠跳过几个编号来模拟。
 
 `CAT-04` 和 `PROTO-04` 保持部分完成。本库按数据库分配，未实现集群统一分配、多进程协调或 PostgreSQL 的预写日志策略。计数文件丢失时只能从现有对象恢复下限，无法还原所有已经删除或回滚的历史编号。[协议与恢复结果](test-report.md#normal-oid-20261225) · [性能对照](performance-report-2026-10-30.md#normal-oid-20261225)
 
