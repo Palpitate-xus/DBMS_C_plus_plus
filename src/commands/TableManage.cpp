@@ -49038,15 +49038,15 @@ bool StorageEngine::ownsPreparedSetReturningCall(const std::string& dbname,
 // Generation readers freeze the original binding snapshot, not a second
 // row-time catalog lookup or an output value-derived declaration.
 static DatumMetadataContextPtr generationMetadataFromSnapshot(
-    const CatalogManager::MetadataSnapshot& snapshot,DeclaredTypeNamespace nameSpace,
+    CatalogManager::Declarations snapshot,DeclaredTypeNamespace nameSpace,
     const QueryRowDescriptor& columns) {
-    struct Owner {CatalogManager::MetadataSnapshot snapshot;DeclaredTypeNamespace nameSpace;std::unique_ptr<DatumMetadataFactory> factory;};
-    auto owner=std::make_shared<Owner>();owner->snapshot=snapshot;owner->nameSpace=std::move(nameSpace);
-    owner->factory=std::make_unique<DatumMetadataFactory>(owner->snapshot,
-        [raw=owner.get()](const std::string& spelling){return resolveDeclaredTypeName(spelling,&raw->snapshot,nullptr,&raw->nameSpace).typeOid;});
+    struct Owner {CatalogManager::Declarations snapshot;DeclaredTypeNamespace nameSpace;std::unique_ptr<DatumMetadataFactory> factory;};
+    auto owner=std::make_shared<Owner>();owner->snapshot=std::move(snapshot);owner->nameSpace=std::move(nameSpace);
+    owner->factory=std::make_unique<DatumMetadataFactory>(*owner->snapshot,
+        [raw=owner.get()](const std::string& spelling){return resolveDeclaredTypeName(spelling,raw->snapshot.get(),nullptr,&raw->nameSpace).typeOid;});
     auto result=std::make_shared<DatumMetadataContext>();result->sourceColumns=true;
     result->declaration=[owner](const std::string& spelling,uint32_t oid){return owner->factory->declaration(spelling,oid);};
-    result->inputDeclaration=[owner](const std::string& spelling){return resolveDeclaredTypeName(spelling,&owner->snapshot,nullptr,&owner->nameSpace).inputType;};
+    result->inputDeclaration=[owner](const std::string& spelling){return resolveDeclaredTypeName(spelling,owner->snapshot.get(),nullptr,&owner->nameSpace).inputType;};
     result->modifier=[owner](DatumTypePtr type,int32_t mod){return owner->factory->modifier(std::move(type),mod);};
     result->record=[owner](const std::vector<DatumTypePtr>& fields){return owner->factory->record(fields);};
     for(const auto& column:columns) {
@@ -49060,22 +49060,24 @@ DatumMetadataContextPtr StorageEngine::prepareDatumMetadataContext(
     const std::string& dbname,const std::string& physicalTable) const {
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     struct Owner {
-        CatalogManager::MetadataSnapshot snapshot;
+        CatalogManager::Declarations snapshot;
         DeclaredTypeNamespace nameSpace;
         std::unique_ptr<DatumMetadataFactory> factory;
     };
     auto owner=std::make_shared<Owner>();
     owner->nameSpace=freezeDeclaredTypeNamespace(currentSession());
-    if(!dbname.empty())owner->snapshot=catalogService_->metadataSnapshot(dbname,false);
-    if(owner->snapshot.types.empty() && owner->snapshot.namespaces.empty()) {
+    if (!dbname.empty()) owner->snapshot = catalogService_->declarationSnapshot(dbname);
+    if (!owner->snapshot || (owner->snapshot->types.empty() && owner->snapshot->namespaces.empty())) {
         // Actual immutable bootstrap identities only; not catalog seeding.
-        owner->snapshot.types=CatalogManager::builtinTypeRows();
+        auto primitives = std::make_shared<CatalogManager::MetadataSnapshot>();
+        primitives->types = CatalogManager::builtinTypeRows();
         PgNamespaceRow catalog;catalog.oid=11;catalog.nspname="pg_catalog";
-        owner->snapshot.namespaces.push_back(std::move(catalog));
+        primitives->namespaces.push_back(std::move(catalog));
+        owner->snapshot = std::move(primitives);
     }
-    owner->factory=std::make_unique<DatumMetadataFactory>(owner->snapshot,
+    owner->factory=std::make_unique<DatumMetadataFactory>(*owner->snapshot,
         [raw=owner.get()](const std::string& declaration) {
-            return resolveDeclaredTypeName(declaration,&raw->snapshot,nullptr,&raw->nameSpace).typeOid;
+            return resolveDeclaredTypeName(declaration,raw->snapshot.get(),nullptr,&raw->nameSpace).typeOid;
         });
     auto result=std::make_shared<DatumMetadataContext>();
     result->declaration=[owner](const std::string& declaration,uint32_t oid) {
@@ -49083,7 +49085,7 @@ DatumMetadataContextPtr StorageEngine::prepareDatumMetadataContext(
         catch(const DbError&) {return DatumTypePtr{};}
     };
     result->inputDeclaration=[owner](const std::string& declaration) {
-        return resolveDeclaredTypeName(declaration,&owner->snapshot,nullptr,&owner->nameSpace).inputType;
+        return resolveDeclaredTypeName(declaration,owner->snapshot.get(),nullptr,&owner->nameSpace).inputType;
     };
     result->modifier=[owner](DatumTypePtr declaration,int32_t modifier) {
         return owner->factory->modifier(std::move(declaration),modifier);
@@ -49105,11 +49107,11 @@ DatumMetadataContextPtr StorageEngine::prepareDatumMetadataContext(
         if(logical.schema.empty())logical.schema="public";
         generatedSchema=logical.schema;generatedName=logical.name;
         Oid schema=INVALID_OID,relation=INVALID_OID;
-        for(const auto& row:owner->snapshot.namespaces)
+        for(const auto& row:owner->snapshot->namespaces)
             if(row.nspname==logical.schema)schema=row.oid;
-        for(const auto& row:owner->snapshot.relations)
+        for(const auto& row:owner->snapshot->relations)
             if(row.relnamespace==schema && row.relname==logical.name)relation=row.oid;
-        for(const auto& row:owner->snapshot.attributes) {
+        for(const auto& row:owner->snapshot->attributes) {
             if(row.attrelid!=relation || !relation || row.attnum<=0 || row.attisdropped)continue;
             DatumTypePtr declaration;
             try {declaration=owner->factory->attribute(row);}catch(const DbError&) {}
@@ -49193,10 +49195,10 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
     const std::string& sql,bool finalizeUnknownOutput,
     const std::function<std::optional<QueryRelationMetadata>(const std::string&)>& queryRelations,
     Builder&& builder) const {
-        // Catalog rows are copied under one lock; schema/view loads only read.
+        // Catalog declarations are acquired under one lock; schema/view loads only read.
         // The lock is released on return, before any prepared AST executes.
         std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
-        std::optional<CatalogManager::MetadataSnapshot> catalogSnapshot;
+        CatalogManager::Declarations catalogSnapshot;
         if(databaseTransactionOwnershipDeferred()) {
             SQLParser parser;
             const auto parsed=parser.parseForBinding(sql);
@@ -49210,7 +49212,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 PgNamespaceRow catalog;catalog.oid=11;catalog.nspname="pg_catalog";catalog.nspowner=10;
                 primitives.namespaces.push_back(std::move(catalog));
                 primitives.types=CatalogManager::builtinTypeRows();
-                catalogSnapshot=std::move(primitives);
+                catalogSnapshot = std::make_shared<const CatalogManager::MetadataSnapshot>(std::move(primitives));
             }
         }
         QueryBindingMetadata metadata;
@@ -49261,7 +49263,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                     return primitiveDatumFactory->type(oid);
                 }
             }
-            if(!catalogSnapshot)catalogSnapshot=catalogService_->metadataSnapshot(dbname,false);
+            if(!catalogSnapshot)catalogSnapshot=catalogService_->declarationSnapshot(dbname);
             if(!datumFactory)datumFactory=std::make_unique<DatumMetadataFactory>(*catalogSnapshot,
                 [&](const std::string& declaration) {
                     const bool empty=catalogSnapshot->types.empty() && catalogSnapshot->namespaces.empty();
@@ -49271,7 +49273,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             catch(const DbError&) {return DatumTypePtr{};}
         };
         const auto physicalDatum=[&](const PgAttributeRow& attribute) -> DatumTypePtr {
-            if(!catalogSnapshot)catalogSnapshot=catalogService_->metadataSnapshot(dbname,false);
+            if(!catalogSnapshot)catalogSnapshot=catalogService_->declarationSnapshot(dbname);
             if(!datumFactory) (void)metadata.datumType("",attribute.atttypid);
             try {return datumFactory?datumFactory->attribute(attribute):DatumTypePtr{};}
             catch(const DbError&) {return DatumTypePtr{};}
@@ -49310,7 +49312,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             // A source-free prepared value does not require a storage read.
             // In particular, preparing CASE must not promote a deferred
             // query transaction just to copy a catalog it will never use.
-            if (!catalogSnapshot) catalogSnapshot = catalogService_->metadataSnapshot(dbname,false);
+            if (!catalogSnapshot) catalogSnapshot = catalogService_->declarationSnapshot(dbname);
             const auto& catalog = *catalogSnapshot;
             std::vector<std::string> schemas;
             const Session* session = currentSession();
@@ -49530,7 +49532,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                                 if(table.cols[i].dataName!=description.columns[i].name)throw DbError("XX000","generated binding source attribute identity changed");
                                 types.push_back(description.columns[i].typeMetadata);
                             }
-                            const auto declarations=generationMetadataFromSnapshot(catalog,freezeDeclaredTypeNamespace(currentSession()),description.columns);
+                            const auto declarations=generationMetadataFromSnapshot(catalogSnapshot,freezeDeclaredTypeNamespace(currentSession()),description.columns);
                             description.generatedRelation=makeGeneratedRelation(table,dbname,const_cast<StorageEngine*>(this),types,declarations,description.schema,description.name);
                         }
                         return description;
@@ -49552,7 +49554,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                     if (!description.columns.empty()) {
                         std::vector<DatumTypePtr> types;
                         for(const auto& column:description.columns)types.push_back(column.typeMetadata);
-                        const auto declarations=generationMetadataFromSnapshot(catalog,freezeDeclaredTypeNamespace(currentSession()),description.columns);
+                        const auto declarations=generationMetadataFromSnapshot(catalogSnapshot,freezeDeclaredTypeNamespace(currentSession()),description.columns);
                         description.generatedRelation=makeGeneratedRelation(table,dbname,const_cast<StorageEngine*>(this),types,declarations,description.schema,description.name);
                         return description;
                     }
@@ -49566,7 +49568,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             throw DbError("42P01", "relation \"" + spelling + "\" does not exist");
         };
         const auto resolveOperatorType = [&](const std::string& spelling,uint32_t typeOid, Oid* declaredOid = nullptr) -> const PgTypeRow* {
-            if(!catalogSnapshot)catalogSnapshot=catalogService_->metadataSnapshot(dbname,false);
+            if(!catalogSnapshot)catalogSnapshot=catalogService_->declarationSnapshot(dbname);
             const auto& catalog=*catalogSnapshot;
             const PgTypeRow* resolved=nullptr;
             if(typeOid) {
@@ -49626,7 +49628,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             return resolved;
         };
         metadata.schemaExists = [&](const std::string& name) {
-            if (!catalogSnapshot) catalogSnapshot = catalogService_->metadataSnapshot(dbname, false);
+            if (!catalogSnapshot) catalogSnapshot = catalogService_->declarationSnapshot(dbname);
             return std::any_of(catalogSnapshot->namespaces.begin(), catalogSnapshot->namespaces.end(),
                 [&](const auto& ns) { return ns.nspname == name; });
         };
@@ -49647,7 +49649,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             // actual namespace after following domains (including an enum or
             // range named text/int4) instead of resolving a search_path alias.
             if(resolved->typnamespace!=11) {
-                if(!catalogSnapshot)catalogSnapshot=catalogService_->metadataSnapshot(dbname,false);
+                if(!catalogSnapshot)catalogSnapshot=catalogService_->declarationSnapshot(dbname);
                 for(const auto& space:catalogSnapshot->namespaces)if(space.oid==resolved->typnamespace) {
                     const auto quote=[](const std::string& name) {
                         std::string value="\"";for(char c:name){value+=c;if(c=='\"')value+=c;}return value+'\"';
@@ -49686,7 +49688,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             return description;
         };
         metadata.declaredType = [&](const std::string& spelling) {
-            if(!catalogSnapshot)catalogSnapshot=catalogService_->metadataSnapshot(dbname,false);
+            if(!catalogSnapshot)catalogSnapshot=catalogService_->declarationSnapshot(dbname);
             // Native storage consumers can use a database before its system
             // catalog has been initialized. In that genuinely empty snapshot
             // only registered builtin input identities exist; lookup remains
@@ -49737,7 +49739,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 // transforms, before any execution. Quoted case is not a
                 // catalog alias: an absent namespace is 3F000, whereas an
                 // absent routine in an existing namespace is 42883.
-                if (!catalogSnapshot) catalogSnapshot = catalogService_->metadataSnapshot(dbname,false);
+                if (!catalogSnapshot) catalogSnapshot = catalogService_->declarationSnapshot(dbname);
                 auto schema = routine.schema;
                 if (schema == "pg_temp" && currentSession())
                     schema = sessionTempSchemaName(*currentSession());
@@ -49964,7 +49966,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 if (target.identityKind == 0) return std::nullopt;
                 if (!target.identitySequenceOid)
                     throw DbError("0A000", "legacy anonymous identity default requires migration");
-                if (!catalogSnapshot) catalogSnapshot = catalogService_->metadataSnapshot(dbname,false);
+                if (!catalogSnapshot) catalogSnapshot = catalogService_->declarationSnapshot(dbname);
                 const auto sequence = std::find_if(catalogSnapshot->relations.begin(),catalogSnapshot->relations.end(),
                     [&](const auto& relation) { return relation.oid == target.identitySequenceOid && relation.relkind == 'S'; });
                 if (sequence == catalogSnapshot->relations.end())

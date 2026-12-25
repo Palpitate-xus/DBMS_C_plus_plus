@@ -67,6 +67,10 @@ public:
         DefaultCatalogKind kind = DefaultCatalogKind::Attrdef;
         bool loaded = false;
     };
+    // One immutable, owned set of declarations. Defaults and dependency
+    // edges require the separate complete metadataSnapshot() API.
+    using Declarations = std::shared_ptr<const MetadataSnapshot>;
+    Declarations declarationSnapshot() const;
     // A single-lock copy: callers never retain catalog-owned row pointers.
     MetadataSnapshot metadataSnapshot(bool includeDefaultObjects = true) const;
     // Cold metadata reads do not bootstrap, allocate OIDs, migrate files,

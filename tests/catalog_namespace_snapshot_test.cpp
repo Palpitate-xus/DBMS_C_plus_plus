@@ -24,16 +24,23 @@ using Row=std::tuple<Oid,std::string,Oid>;
 struct Result { std::string state, message; std::vector<Row> rows; };
 std::atomic<unsigned> checks{0};
 void need(bool ok,const std::string& label) { ++checks; if(!ok) throw std::runtime_error(label); }
-Result take(StorageEngine& e,const std::string& db,bool projected) {
+enum class Source { Complete, Namespaces, Declarations };
+Result take(StorageEngine& e,const std::string& db,Source source) {
     Result r;
     try {
-        auto rows=projected ? e.catalogService().namespaceSnapshot(db) : e.catalogService().metadataSnapshot(db).namespaces;
+        auto& service = e.catalogService();
+        auto rows = source == Source::Namespaces ? service.namespaceSnapshot(db)
+            : source == Source::Declarations ? service.declarationSnapshot(db)->namespaces
+            : service.metadataSnapshot(db).namespaces;
         for(const auto& row:rows) r.rows.emplace_back(row.oid,row.nspname,row.nspowner);
     } catch(const DbError& ex) { r.state=ex.sqlState(); r.message=ex.what(); }
     return r;
 }
 Result compare(StorageEngine& e,const std::string& db,const std::string& label) {
-    const auto a=take(e,db,false),b=take(e,db,true);
+    const auto a=take(e,db,Source::Complete),b=take(e,db,Source::Namespaces);
+    const auto shared = take(e,db,Source::Declarations);
+    need(a.state == shared.state && a.message == shared.message && a.rows == shared.rows,
+         label + " shared declaration visibility or error mismatch");
     std::cout<<label<<" old_state="<<std::quoted(a.state)<<" old_message="<<std::quoted(a.message)
              <<" new_state="<<std::quoted(b.state)<<" new_message="<<std::quoted(b.message)<<std::endl;
     for(const auto& [oid,name,owner]:a.rows) std::cout<<"  old "<<oid<<" "<<std::quoted(name)<<" "<<owner<<std::endl;
@@ -80,7 +87,7 @@ int main() {
     need(writer.createSchema(db,"before")==DBStatus::OK,"create schema");
     need(has(compare(writer,db,"warm"),"before"),"warm expected");
     need(writer.createSchema(db,"Quoted.Schema")==DBStatus::OK,"quoted schema storage name");
-    const auto owned=take(writer,db,true);
+    const auto owned=take(writer,db,Source::Namespaces);
     need(has(owned,"before") && has(owned,"Quoted.Schema"),"owned ordered namespace values");
     const auto directory=writer.dbPath(db)/"pg_catalog";
     const auto before=images(directory);
@@ -94,7 +101,7 @@ int main() {
     {
         StorageEngine temporary;
         temporary.setBackgroundIntervals(60000,60000);
-        afterDestruction=take(temporary,db,true);
+        afterDestruction=take(temporary,db,Source::Namespaces);
     }
     need(afterDestruction.rows==owned.rows,"returned namespace values outlive reader engine");
     need(compare(writer,missing,"missing").rows.empty(),"missing empty");

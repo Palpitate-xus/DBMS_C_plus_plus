@@ -533,7 +533,7 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     // DATABASE. Never repair a loaded DROP PUBLIC image, nor promote the
     // historical directory-only reserved auth catalog into a database.
     if (newNamespaceCatalog && engine.databaseExists(database) &&
-        catalog->findNamespaceByName("public")) {
+        catalog->getNamespaceByName("public")) {
         const auto marker = engine.dbPath(database) / ".schema_public";
         std::error_code error;
         const auto status = fs::symlink_status(marker, error);
@@ -864,6 +864,16 @@ CatalogService::ReadCatalog CatalogService::readCatalog(const std::string& dbnam
     // Copying committed metadata remains pure: no bootstrap/OID allocation,
     // cache insertion, legacy migration or destructor publication.
     return {{}, catalogDirForDb(engine_, dbname).string()};
+}
+
+CatalogManager::Declarations CatalogService::declarationSnapshot(const std::string& dbname) const {
+    // Always recheck directory identity, transaction ownership and peer
+    // publication before consulting the selected manager's immutable rows.
+    const auto catalog = readCatalog(dbname);
+    if (catalog.manager) return catalog.manager->declarationSnapshot();
+    if (catalog.path.empty()) return std::make_shared<const CatalogManager::MetadataSnapshot>();
+    return std::make_shared<const CatalogManager::MetadataSnapshot>(
+        CatalogManager::readMetadataSnapshot(catalog.path, false));
 }
 
 CatalogManager::MetadataSnapshot CatalogService::metadataSnapshot(const std::string& dbname,

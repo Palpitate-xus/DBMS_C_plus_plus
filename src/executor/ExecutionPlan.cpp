@@ -12282,8 +12282,8 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                             if (methods) *rows = access_method_catalog::rows();
                             else if (collations) *rows = collation_catalog::rows();
                             else {
-                                const auto metadata = engine->catalogService().metadataSnapshot(database, false);
-                                *rows = system_catalog::classRows(metadata);
+                                const auto metadata = engine->catalogService().declarationSnapshot(database);
+                                *rows = system_catalog::classRows(*metadata);
                             }
                         }
                         if(index>=(**rows).size())return false;

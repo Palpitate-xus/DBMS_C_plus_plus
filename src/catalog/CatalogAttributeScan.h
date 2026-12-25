@@ -23,12 +23,12 @@ public:
 
     void capture(const CatalogService& service, const std::string& database) {
         if (rows_ || attributes_) return;
-        auto metadata = service.metadataSnapshot(database, false);
+        const auto metadata = service.declarationSnapshot(database);
         if (runtimeInput_) {
-            system_catalog::validateAttributeRead(metadata);
-            attributes_ = std::move(metadata.attributes);
+            system_catalog::validateAttributeRead(*metadata);
+            attributes_ = {metadata, &metadata->attributes};
         } else {
-            rows_ = system_catalog::attributeRows(metadata, literalOid_);
+            rows_ = system_catalog::attributeRows(*metadata, literalOid_);
         }
     }
 
@@ -137,11 +137,11 @@ private:
                                            const std::vector<ExprValue>& parameters) const {
         // Check the actual declarations on the currently visible catalog.
         // A same-named user type can supply a domain check with side effects.
-        const auto metadata = engine.catalogService().metadataSnapshot(database, false);
+        const auto metadata = engine.catalogService().declarationSnapshot(database);
         const auto* session = currentSession();
         for (const auto& [spelling, oid] : declarations_) {
             try {
-                if (resolveDeclaredTypeName(spelling, &metadata, session).typeOid != oid) return {};
+                if (resolveDeclaredTypeName(spelling, metadata.get(), session).typeOid != oid) return {};
             } catch (const DbError&) {
                 return {}; // The ordinary filter owns declaration errors.
             }
@@ -160,14 +160,14 @@ private:
         // Just the OID is needed. Use the same generation that verified the
         // cast declarations and leave display formatting to the predicate.
         if (text.isNull) return {};
-        return regclass_detail::textInputOid(text.value, metadata, session, database);
+        return regclass_detail::textInputOid(text.value, *metadata, session, database);
     }
 
     std::optional<Oid> literalOid_;
     const Expr* runtimeInput_ = nullptr;
     std::vector<std::pair<std::string, Oid>> declarations_;
     std::optional<std::vector<std::vector<ExprValue>>> rows_;
-    std::optional<std::vector<PgAttributeRow>> attributes_;
+    std::shared_ptr<const std::vector<PgAttributeRow>> attributes_;
     size_t position_ = 0;
     bool useRuntimeKey_ = true;
     std::optional<Oid> firstOid_;

@@ -64,6 +64,7 @@ public:
     // that need only declarations can explicitly omit the object graph.
     CatalogManager::MetadataSnapshot metadataSnapshot(const std::string& dbname,
                                                       bool includeDefaultObjects = true) const;
+    CatalogManager::Declarations declarationSnapshot(const std::string& dbname) const;
     // Owned namespace rows, with the transaction and publication checks used
     // by metadataSnapshot. The complete public snapshot remains unchanged.
     std::vector<PgNamespaceRow> namespaceSnapshot(const std::string& dbname) const;

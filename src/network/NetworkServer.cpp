@@ -1926,7 +1926,8 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
     // Resolve the actual SQL range from copied metadata, not a physical
     // temp filename, a result label, or a data scan. In particular do not
     // call the execution resolver: it notes temporary-relation access.
-    const auto catalog = g_engine.catalogService().metadataSnapshot(session.currentDB, false);
+    const auto snapshot = g_engine.catalogService().declarationSnapshot(session.currentDB);
+    const auto& catalog = *snapshot;
     std::vector<std::string> schemas;
     if (!source.schema.empty()) {
         schemas.push_back(source.schema == "pg_temp"
@@ -3268,7 +3269,7 @@ void visitPreparedProjectionOrigins(size_t width, const PreparedQuery& query,
     using Origin = std::pair<uint32_t,uint16_t>;
     using Site = std::tuple<const PreparedQuery*,const Stmt*,size_t>;
     const Origin none{0,0};
-    std::optional<CatalogManager::MetadataSnapshot> catalog;
+    CatalogManager::Declarations catalog;
     struct RelationOrigin {
         Oid oid = INVALID_OID;
         std::vector<const PgAttributeRow*> attributes;
@@ -3285,7 +3286,7 @@ void visitPreparedProjectionOrigins(size_t width, const PreparedQuery& query,
             std::pair<std::string_view, std::string_view>{source.relationSchema, source.relationName});
         auto& [relationOid, attributes] = entry->second;
         if (inserted) {
-            if (!catalog) catalog = g_engine.catalogService().metadataSnapshot(session.currentDB, false);
+            if (!catalog) catalog = g_engine.catalogService().declarationSnapshot(session.currentDB);
             Oid namespaceOid = INVALID_OID;
             for (const auto& space : catalog->namespaces)
                 if (space.nspname == source.relationSchema) { namespaceOid = space.oid; break; }
@@ -6885,8 +6886,8 @@ CopyStreamResult sendCopyOut(PostgresProtocol& protocol,
             }
             queryCursor->close();
         } else if (plan.systemPgType) {
-            const auto metadata = g_engine.catalogService().metadataSnapshot(session.currentDB, false);
-            for (const auto& row : metadata.types) {
+            const auto metadata = g_engine.catalogService().declarationSnapshot(session.currentDB);
+            for (const auto& row : metadata->types) {
                 if (!result.transportOk || !result.error.empty()) break;
                 checkCopyInterrupt();
                 const auto cells = ownedTypeCatalogCells(row);

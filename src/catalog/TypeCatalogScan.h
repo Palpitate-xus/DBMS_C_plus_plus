@@ -100,21 +100,20 @@ public:
 
     void capture(const CatalogService& service, const std::string& database) {
         if (rows_) return;
-        auto snapshot = service.metadataSnapshot(database, false);
-        rows_ = bootstrapFallback_ && snapshot.namespaces.empty() && snapshot.types.empty()
-            ? CatalogManager::builtinTypeRows() : std::move(snapshot.types);
-        if (oid_) {
-            rows_->erase(std::remove_if(rows_->begin(), rows_->end(),
-                [&](const auto& row) { return row.oid != *oid_; }), rows_->end());
-        }
+        const auto snapshot = service.declarationSnapshot(database);
+        if (bootstrapFallback_ && snapshot->namespaces.empty() && snapshot->types.empty())
+            rows_ = std::make_shared<const std::vector<PgTypeRow>>(CatalogManager::builtinTypeRows());
+        else
+            rows_ = {snapshot, &snapshot->types};
     }
 
     bool read(const CatalogService& service, const std::string& database, size_t index,
               std::vector<ExprValue>& cells, std::optional<Oid> outerOid = std::nullopt) {
         capture(service, database);
-        if (outerOid) {
+        if (oid_ && outerOid && *oid_ != *outerOid) return false;
+        if (const auto filter = oid_ ? oid_ : outerOid) {
             for (const auto& row : *rows_) {
-                if (row.oid != *outerOid) continue;
+                if (row.oid != *filter) continue;
                 if (index-- != 0) continue;
                 cells = ownedTypeCatalogCells(row);
                 return true;
@@ -129,7 +128,7 @@ public:
 private:
     std::optional<Oid> oid_;
     bool bootstrapFallback_;
-    std::optional<std::vector<PgTypeRow>> rows_;
+    std::shared_ptr<const std::vector<PgTypeRow>> rows_;
 };
 
 }  // namespace dbms

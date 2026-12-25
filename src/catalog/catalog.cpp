@@ -178,7 +178,9 @@ bool catalogFileEquals(const std::filesystem::path& path, std::string_view bytes
 struct CatalogImageReuse {
     enum State { Changed, Saved, Borrowed } state = Changed;
 
-    void change() { if (state != Borrowed) state = Changed; }
+    // Saving to disk must not make a prior in-memory snapshot current.
+    bool captured = false;
+    void change() { captured = false; if (state != Borrowed) state = Changed; }
     void save() { if (state != Borrowed) state = Saved; }
 };
 } // namespace
@@ -194,6 +196,8 @@ struct CatalogPersistenceState {
     struct Reuse {
         CatalogImageReuse descriptions, attributes, relations, dependencies;
         CatalogImageReuse types, routines;
+        CatalogManager::Declarations declarations;
+        bool borrowedNamespace = false;
 
         CatalogImageReuse* find(std::string_view name) {
             if (name == "description") return &descriptions;
@@ -663,6 +667,32 @@ CatalogManager::CatalogManager(const std::string& dbPath, ReadOnlyTag)
     loadAll();
 }
 
+CatalogManager::Declarations CatalogManager::declarationSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& cache = persistence_->reuse;
+    // The legacy pointer APIs can expose a later change without a setter.
+    // Until a successful reload replaces those rows, always copy on read.
+    const auto families = {&cache.relations, &cache.attributes, &cache.types, &cache.routines};
+    const bool borrowed = cache.borrowedNamespace ||
+        std::any_of(families.begin(), families.end(), [](const auto* family) {
+            return family->state == CatalogImageReuse::Borrowed;
+        });
+    if (!borrowed && cache.declarations &&
+        cache.declarations->systemAttributesMaterialized == systemAttributesMaterialized_ &&
+        std::all_of(families.begin(), families.end(), [](const auto* family) { return family->captured; }))
+        return cache.declarations;
+
+    auto rows = std::make_shared<const MetadataSnapshot>(MetadataSnapshot{
+        namespaces_, classes_, attributes_, types_, procs_, enums_, systemAttributesMaterialized_, {}, {}, false});
+    if (!borrowed) {
+        cache.declarations = rows;
+        for (auto* family : families) family->captured = true;
+    } else {
+        cache.declarations.reset();
+    }
+    return rows;
+}
+
 CatalogManager::MetadataSnapshot CatalogManager::metadataSnapshot(bool includeDefaultObjects) const {
     std::lock_guard<std::mutex> lock(mutex_);
     MetadataSnapshot result{namespaces_, classes_, attributes_, types_, procs_, enums_, systemAttributesMaterialized_, {}, {}, includeDefaultObjects};
@@ -1023,6 +1053,7 @@ Oid CatalogManager::createNamespace(const std::string& nspname, Oid owner) {
     row.nspname = nspname;
     row.nspowner = owner;
     size_t idx = namespaces_.size();
+    persistence_->reuse.declarations.reset();
     namespaces_.push_back(row);
     nsByOid_[oid] = idx;
     nsByName_[nspname] = oid;
@@ -1040,14 +1071,18 @@ const PgNamespaceRow* CatalogManager::findNamespaceUnlocked(Oid oid) const {
 
 const PgNamespaceRow* CatalogManager::findNamespace(Oid oid) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return findNamespaceUnlocked(oid);
+    const auto* row = findNamespaceUnlocked(oid);
+    if (row) persistence_->reuse.borrowedNamespace = true;
+    return row;
 }
 
 const PgNamespaceRow* CatalogManager::findNamespaceByName(const std::string& name) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = nsByName_.find(name);
     if (it != nsByName_.end()) {
-        return findNamespaceUnlocked(it->second);
+        const auto* row = findNamespaceUnlocked(it->second);
+        if (row) persistence_->reuse.borrowedNamespace = true;
+        return row;
     }
     return nullptr;
 }
@@ -1058,6 +1093,7 @@ bool CatalogManager::dropNamespaceUnlocked(Oid oid) {
     auto deps = findAllDependentsUnlocked(PgClassOid_Namespace, oid);
     if (!deps.empty()) return false;
     size_t idx = it->second;
+    persistence_->reuse.declarations.reset();
     nsByName_.erase(namespaces_[idx].nspname);
     removeDependRecordsUnlocked(PgClassOid_Namespace, oid);
     if (idx + 1 < namespaces_.size()) {
@@ -1082,6 +1118,7 @@ bool CatalogManager::renameNamespace(Oid oid, const std::string& name) {
     auto& row = namespaces_.at(entry->second);
     std::string replacement = name;
     nsByName_.emplace(name, oid);
+    persistence_->reuse.declarations.reset();
     row.nspname.swap(replacement);
     nsByName_.erase(replacement);
     invalidateNamespaceReads();
@@ -2028,6 +2065,7 @@ bool CatalogManager::dropTypeUnlocked(Oid oid) {
     }
     types_.pop_back();
     typeByOid_.erase(oid);
+    persistence_->reuse.declarations.reset();
     enums_.erase(
         std::remove_if(enums_.begin(), enums_.end(),
                        [oid](const PgEnumRow& label) {
@@ -2110,6 +2148,7 @@ bool CatalogManager::replaceEnumLabels(
         replacement.push_back(std::move(label));
     }
 
+    persistence_->reuse.declarations.reset();
     enums_.erase(
         std::remove_if(enums_.begin(), enums_.end(),
                        [typeOid](const PgEnumRow& label) {
@@ -3056,6 +3095,7 @@ void CatalogManager::bootstrapSystemNamespaces() {
         row.nspname = name;
         row.nspowner = owner;
         size_t idx = namespaces_.size();
+        persistence_->reuse.declarations.reset();
         namespaces_.push_back(row);
         nsByOid_[oid] = idx;
         nsByName_[name] = oid;

@@ -416,7 +416,7 @@ static void renderStoredReferenceRows(
             [&](const auto& entry) { return isReference(entry.second); }))) return;
     if (rows.size() != nulls.size() || rows.size() != answers.size())
         throw dbms::DbError("XX000", "stored reference output lost its row metadata");
-    std::optional<dbms::CatalogManager::MetadataSnapshot> catalog;
+    dbms::CatalogManager::Declarations catalog;
     std::optional<dbms::StoredReferenceOutputRenderer> renderer;
     const auto render = [&](vector<string>& cells, const vector<bool>& bitmap,
                             const vector<dbms::StoredReferenceOutputRole>& actualRoles) {
@@ -427,7 +427,7 @@ static void renderStoredReferenceRows(
             // NULL and already presented output never acquire a catalog for
             // this adapter. The first genuine value owns the query snapshot.
             if (!renderer) {
-                catalog.emplace(g_engine.catalogService().metadataSnapshot(database, false));
+                catalog = g_engine.catalogService().declarationSnapshot(database);
                 renderer.emplace(*catalog, &session);
             }
             renderer->render(cells, bitmap, actualRoles);
@@ -21000,7 +21000,7 @@ static bool executePgStatActivityQuery(const string& rawSql,
 // physical heap. Feed the same real catalog rows to typed source consumers;
 // keep the physical descriptor guard for actual heap relations.
 static dbms::PreparedQueryRows preparedPgClassRows(const Session& session, optional<dbms::Oid> relation) {
-    return dbms::system_catalog::classRows(g_engine.catalogService().metadataSnapshot(session.currentDB, false), relation);
+    return dbms::system_catalog::classRows(*g_engine.catalogService().declarationSnapshot(session.currentDB), relation);
 }
 
 // pg_settings is exposed as a deliberate typed subset.  PostgreSQL 18 has
