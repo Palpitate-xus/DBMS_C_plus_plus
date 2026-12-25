@@ -48,6 +48,12 @@ std::string hex(const std::string& value) {
     }
     return result;
 }
+std::filesystem::path overloadDirectory(const std::filesystem::path& database,
+                                        const std::string& schema, const std::string& name) {
+    identifier(schema);
+    identifier(name);
+    return database/".funcs"/".v3"/hex(schema)/hex(name);
+}
 std::string unhex(const std::string& value) {
     if (value.empty() || value.size()%2 || value.size() > 126)
         corrupt("invalid routine directory identity");
@@ -213,9 +219,8 @@ StoredRoutine RoutineStore::decode(const std::string& bytes) {
 
 std::filesystem::path RoutineStore::path(const std::string& schema,
     const std::string& name, const std::vector<uint32_t>& inputs) const {
-    identifier(schema);
-    identifier(name);
-    return database_/".funcs"/".v3"/hex(schema)/hex(name)/(SHA256::hash(signature(inputs))+".func");
+    const auto folder = overloadDirectory(database_, schema, name);
+    return folder/(SHA256::hash(signature(inputs))+".func");
 }
 
 std::optional<std::filesystem::path> RoutineStore::legacyPath(
@@ -246,10 +251,8 @@ std::optional<StoredRoutine> RoutineStore::legacy(const std::string& schema,
 
 std::vector<StoredRoutine> RoutineStore::candidates(const std::string& schema,
     const std::string& name) const {
-    identifier(schema);
-    identifier(name);
+    const auto folder = overloadDirectory(database_, schema, name);
     std::map<std::vector<uint32_t>, StoredRoutine> values;
-    const auto folder = path(schema, name, {}).parent_path();
     if (pathExists(folder)) {
         directory(folder);
         for (const auto& entry : entries(folder)) {

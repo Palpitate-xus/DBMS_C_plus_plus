@@ -242,13 +242,13 @@ static bool isFixedFloat8ScalarName(const std::string& name) {
 }
 
 static bool isDeclaredStringTransform(const std::string& name) {
-    return name == "upper" || name == "lower" || name == "length" || name == "replace" ||
+    return name == "upper" || name == "lower" || name == "initcap" || name == "length" || name == "replace" ||
            name == "left" || name == "right" || name == "repeat" || name == "reverse" ||
            name == "split_part" || name == "translate";
 }
 
 static bool isCoreOverloadedScalarName(const std::string& name) {
-    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="abs" || isDeclaredStringTransform(name) || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc";
+    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="sqrt" || name=="abs" || isDeclaredStringTransform(name) || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc";
 }
 
 static bool isIntegralRoundingScalarName(const std::string& name) {
@@ -8298,7 +8298,7 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
         static const auto* const signatures = new const std::vector<ScalarSignature>{{{"pg_lsn", "pg_lsn"}, "numeric"}};
         return *signatures;
     }
-    if(name=="exp" || name=="ln" || name=="log" || name=="log10") {
+    if(name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="sqrt") {
         if(name=="log") {
             static const auto* const value = new const std::vector<ScalarSignature>{{{"double precision"},"double precision"},{{"numeric"},"numeric"},{{"numeric","numeric"},"numeric"}};
             return *value;
@@ -8373,6 +8373,10 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="chr"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"integer"},"text"}}; return *value; }
     if(name=="starts_with"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text"},"boolean"}}; return *value; }
     if(name=="strpos"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text"},"integer"}}; return *value; }
+    if (name == "initcap") {
+        static const auto* const value = new const std::vector<ScalarSignature>{{{"text"}, "text"}};
+        return *value;
+    }
     if (name == "reverse") {
         static const auto* const value = new const std::vector<ScalarSignature>{
             {{"text"}, "text"}, {{"bytea"}, "bytea"}};
@@ -8620,30 +8624,48 @@ std::string functionalTextTarget(const std::string& base, const Expr* argument,
     return {};
 }
 
+bool hasAggregateSyntax(const FunctionCallExpr& call) {
+    return call.hasOver || call.distinct || call.filter ||
+           !call.orderBy.empty() || !call.aggregateOrderKeys.empty();
+}
+
+// With pg_catalog first, later schemas cannot improve on exact matches
+// for all known inputs and the preferred string type for every unknown
+// literal. Other destinations (e.g. an untyped repeat count), casts and
+// polymorphic signatures still need normal candidate ranking.
+ResolvedScalarFunction leadingStringBuiltin(const std::string& name,
+    const std::vector<std::string>& inputs, const FunctionCallExpr& call) {
+    if (!call.namedArgs.empty() || hasAggregateSyntax(call) ||
+        !(isDeclaredStringTransform(name) || isTrimScalarName(name) ||
+          isStringLengthScalarName(name) || isCharacterCodeScalarName(name) ||
+          name == "starts_with" || name == "strpos")) return {};
+    for (const auto& signature : scalarSignatures(name)) {
+        if (inputs.size() != signature.inputs.size()) continue;
+        size_t i = 0;
+        for (; i < inputs.size(); ++i) {
+            if (inputs[i] == signature.inputs[i]) continue;
+            if (inputs[i] != "unknown" || signature.inputs[i] != "text") break;
+            const auto* literal = dynamic_cast<const LiteralExpr*>(call.args[i].get());
+            if (!literal || literal->preparedSubquery || literal->arraySubquery ||
+                !literal->typeName.empty() || !isQuotedString(literal->value)) break;
+        }
+        if (i != inputs.size()) continue;
+        ResolvedScalarFunction selected;
+        selected.found = true;
+        selected.schema = "pg_catalog";
+        selected.name = name;
+        selected.inputs = signature.inputs;
+        selected.output = signature.output;
+        selected.declaredVolatility = signature.volatility;
+        return selected;
+    }
+    return {};
+}
+
 ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     const std::vector<std::string>& inputs,const FunctionCallExpr* call,
     const std::vector<std::string>& path,StorageEngine* engine,const std::string& database,
     const std::optional<ArraySortArgumentOrder>& sortOrder = std::nullopt) {
-    // The first namespace wins an exact concrete signature. No later
-    // overload can improve that match. UNKNOWN, domain coercion and
-    // user-first paths still need the full candidate comparison below.
-    const bool transform = isDeclaredStringTransform(name);
-    const bool aggregateSyntax = call->hasOver || call->distinct || call->filter ||
-        !call->orderBy.empty() || !call->aggregateOrderKeys.empty();
-    if (transform && !aggregateSyntax && call->namedArgs.empty() &&
-        !path.empty() && path.front() == "pg_catalog") {
-        for (const auto& signature : scalarSignatures(name)) {
-            if (signature.inputs != inputs) continue;
-            ResolvedScalarFunction exact;
-            exact.found = true;
-            exact.schema = path.front();
-            exact.name = name;
-            exact.inputs = inputs;
-            exact.output = signature.output;
-            exact.declaredVolatility = signature.volatility;
-            return exact;
-        }
-    }
     std::map<std::string, std::string> domainBases;
     const auto baseType = [&](const std::string& declaration) -> const std::string& {
         if (declaration.empty() || declaration.front() != '"' || declaration.find("\".\"") == std::string::npos ||
@@ -8804,11 +8826,9 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[](const auto& candidate){return candidate.polymorphic;}),candidates.end());
     if(candidates.size()>1)throw DbError("42725","function "+name+" is not unique");
     if(candidates.empty())return {};
-    if((transform || name=="text" || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc" ||
-        name=="format_type" || name=="pg_get_expr" || name=="pg_get_constraintdef" || name=="pg_get_indexdef" ||
-        name=="obj_description" || name=="col_description" || name=="array_fill" || name=="array_sort" ||
-        isSessionSettingFunction(name) || isWalPositionFunction(name) || name=="pg_wal_lsn_diff") && !candidates.front().stored &&
-       aggregateSyntax)
+    // All declarations considered here are scalar. Validate that role only
+    // after resolving missing and ambiguous calls, before converting literals.
+    if (hasAggregateSyntax(*call))
         throw DbError("42809",name+" is not an aggregate or window function");
     // After signature selection, an invalid scalar OVER role precedes input
     // conversion. Ordinary UNKNOWN literal conversion still belongs to
@@ -9043,17 +9063,17 @@ ResolvedScalarFunction resolveScalarFunction(
         schema = decoded.name;
     }
     result.name = name.name;
-    const auto typeOfCallback=registry.find(result.name);
-    const bool polymorphicTypeOf=typeOfCallback!=registry.end() && typeOfCallback->second.target<SqlTypeOfFunction>();
-    const bool builtinClock = typeOfCallback != registry.end() &&
-        typeOfCallback->second.target<ContextBuiltin>() && isClockFunction(result.name);
+    const auto signatureCallback=registry.find(result.name);
+    const bool polymorphicTypeOf=signatureCallback!=registry.end() && signatureCallback->second.target<SqlTypeOfFunction>();
+    const bool builtinClock = signatureCallback != registry.end() &&
+        signatureCallback->second.target<ContextBuiltin>() && isClockFunction(result.name);
     const bool invalidClockArgs = builtinClock && (!call->args.empty() || !call->namedArgs.empty());
     bool typeOfCandidate=false;
     engine = engine ? engine : &g_engine;
-    const auto path=functionNamespaceSearchPath(*engine,database,schema);
-    const auto signatureCallback=registry.find(result.name);
-    if(!scalarSignatures(result.name).empty() &&
-       ownsScalarSignatures(result.name,signatureCallback==registry.end()?nullptr:&signatureCallback->second)) {
+    auto path = schema.empty() ? configuredFunctionNamespaces() : std::vector<std::string>{schema};
+    const bool declared = !scalarSignatures(result.name).empty() &&
+        ownsScalarSignatures(result.name, signatureCallback == registry.end() ? nullptr : &signatureCallback->second);
+    if (declared) {
         // Legacy row-context consumers do not yet own column declarations.
         // Whole-query binding always supplies those declarations and takes
         // the strict path. Runtime coercion uses the row's actual types.
@@ -9068,21 +9088,27 @@ ResolvedScalarFunction resolveScalarFunction(
                 ? arraySortArgumentOrder(*call) : std::nullopt;
             std::vector<std::string> inputs;
             const size_t count = call->args.size() + (sortOrder ? call->namedArgs.size() : 0);
+            inputs.reserve(count);
             for (size_t i = 0; i < count; ++i) {
                 const auto* argument = scalarArgument(*call, sortOrder ? (*sortOrder)[i] : i);
                 inputs.push_back(scalarArgumentType(argument, database, engine, evaluator, inputType));
             }
+            if (!path.empty() && path.front() == "pg_catalog") {
+                auto builtin = leadingStringBuiltin(result.name, inputs, *call);
+                if (builtin.found) return builtin;
+            }
+            if (schema.empty()) filterFunctionNamespaces(*engine, database, path);
             return resolveTypedScalar(result.name, inputs, call, path, engine, database, sortOrder);
         }
-        // A legacy projection can still have unbound column names here.
-        // Do not commit to pg_catalog before seeing the actual column
-        // types: a later schema may own an exact overload for those types.
-        if (schema.empty() && !database.empty() && isDeclaredStringTransform(result.name)) {
-            auto pending = resolveGenericStoredScalar(result.name, call, path,
-                engine, database, evaluator, inputType, signatureCallback->second,
-                evaluator.volatility(result.name));
-            if (pending.found) return pending;
-        }
+    }
+    if (schema.empty()) filterFunctionNamespaces(*engine, database, path);
+    // When column types are still unknown a later schema can own an
+    // exact overload. Defer selection until the row has actual types.
+    if (declared && schema.empty() && !database.empty() && isDeclaredStringTransform(result.name)) {
+        auto pending = resolveGenericStoredScalar(result.name, call, path,
+            engine, database, evaluator, inputType, signatureCallback->second,
+            evaluator.volatility(result.name));
+        if (pending.found) return pending;
     }
     const QueryHostSetReturningProvider* provider=nullptr;
     for(const auto& candidateSchema:path) {
@@ -17282,6 +17308,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
     volatility_["right"] = 'i';
     volatility_["repeat"] = 'i';
     volatility_["reverse"] = 'i';
+    volatility_["initcap"] = 'i';
     volatility_["translate"] = 'i';
     volatility_["split_part"] = 'i';
     volatility_["array_position"] = 'i';

@@ -601,7 +601,7 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
             const bool dateTrunc = builtin == "date_trunc";
             const auto target=builtin=="factorial" ? std::string{"bigint"} :
                 (builtin=="abs" || builtin=="gcd" || builtin=="lcm" ||
-                 isLogarithmScalarName(builtin) || isDegreeTrigScalarName(builtin) || builtin=="date_bin" || dateTrunc)
+                 isLogarithmScalarName(builtin) || builtin=="sqrt" || isDegreeTrigScalarName(builtin) || builtin=="date_bin" || dateTrunc)
                     ?roles->resultType(call):std::string{};
             for(size_t i=0;i<constants.size();++i) {
                 auto value=constants[i];
@@ -1708,12 +1708,14 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
         [&](const FunctionCallExpr* call)->std::string {
             CatalogManager::QualifiedName name;
             if(!CatalogManager::parseQualifiedName(call->funcName,name,true))return {};
-            const bool logarithm = isLogarithmScalarName(name.name);
+            // Both families have numeric and double precision overloads
+            // whose argument types match their result type.
+            const bool numericMath = isLogarithmScalarName(name.name) || name.name == "sqrt";
             const bool degreeTrig = isDegreeTrigScalarName(name.name);
             const bool dateBin = name.name=="date_bin";
             const bool dateTrunc = name.name=="date_trunc";
-            if((!logarithm && !degreeTrig && !dateBin && !dateTrunc && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
-               (logarithm && call->args.size()!=1 && !(name.name=="log" && call->args.size()==2)) ||
+            if((!numericMath && !degreeTrig && !dateBin && !dateTrunc && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
+               (numericMath && call->args.size()!=1 && !(name.name=="log" && call->args.size()==2)) ||
                (degreeTrig && call->args.size()!=(name.name=="atan2d" ? 2u : 1u)) ||
                (dateBin && call->args.size()!=3) ||
                (dateTrunc && call->args.size()!=2 && call->args.size()!=3) ||
@@ -1730,8 +1732,8 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
                 declaration->declaredType=ExprHelper::inferParsedInputType(argument.get(),{},database_,engine_);
                 declaration->origin=ParameterOrigin::MetadataPlaceholder;builtin.args.push_back(std::move(declaration));
             }
-            if((logarithm || degreeTrig || dateBin || dateTrunc || name.name=="array_position" || name.name=="array_positions" || name.name=="gcd" || name.name=="lcm" || name.name=="factorial") &&
-               evaluator_.scalarFunctionIdentity(call,engine_).rfind("builtin",0)!=0)return {};
+            const auto identity = evaluator_.scalarFunctionIdentity(call, engine_);
+            if (name.name != "abs" && identity.rfind("builtin", 0) != 0) return {};
             if (dateTrunc) {
                 if (evaluator_.scalarFunctionVolatility(call,engine_) != 'i') return {};
                 // An implicit date/timestamp to timestamptz cast uses the
@@ -1747,10 +1749,10 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
                 if((type!="timestamp" && type!="timestamptz") ||
                    evaluator_.scalarFunctionVolatility(call,engine_)!='i')return {};
             }
-            if(logarithm || degreeTrig) {
+            if(numericMath || degreeTrig) {
                 const auto type=ExprHelper::canonicalResultTypeName(
                     ExprHelper::inferParsedResultType(call,{},database_,engine_));
-                if((type!="double precision" && (!logarithm || type!="numeric")) ||
+                if((type!="double precision" && (!numericMath || type!="numeric")) ||
                    evaluator_.scalarFunctionVolatility(call,engine_)!='i')return {};
             }
             if(name.name=="gcd" || name.name=="lcm") {
@@ -1763,7 +1765,7 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
                (ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedResultType(call,{},database_,engine_))!="numeric" ||
                 evaluator_.scalarFunctionVolatility(call,engine_)!='i'))return {};
             if(!evaluator_.hasScalarFunction(&builtin,engine_) ||
-               evaluator_.scalarFunctionIdentity(call,engine_)!=evaluator_.scalarFunctionIdentity(&builtin,engine_))return {};
+               identity != evaluator_.scalarFunctionIdentity(&builtin,engine_))return {};
             return name.name;
         },
         [&](const FunctionCallExpr* call) { return evaluator_.strictStringResultType(call, engine_); },

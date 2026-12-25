@@ -163,7 +163,7 @@ static void test_text_edges() {
 
 static void test_transform_boundaries() {
     dbms::ExprEvaluator eval;
-    for (const std::string name : {"repeat", "split_part", "reverse", "translate"}) {
+    for (const std::string name : {"repeat", "split_part", "reverse", "translate", "initcap", "sqrt"}) {
         assert(eval.volatility(name) == 'i');
         dbms::ExprEvaluator custom;
         int calls = 0;

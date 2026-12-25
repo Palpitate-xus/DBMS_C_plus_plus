@@ -164,6 +164,64 @@ def check_string_transforms(client, sock, schema):
     print("String transform signatures passed", flush=True)
 
 
+def check_scalar_selection(client, sock, schema):
+    from session_setting_functions_protocol_e2e_test import Wire
+
+    # Reject aggregate syntax after argument resolution, even for empty results.
+    scalars = ("ascii('abc')", "chr(90)", "strpos('ab','b')", "starts_with('ab','b')",
+               "octet_length('ab')", "char_length('ab')", "character_length('ab')",
+               "bit_length('ab')", "btrim(' a ')", "rtrim(' x ')", "ltrim(' x ')",
+               "initcap('hello world')", "abs(1)", "pi()", "log(100)", "sqrt(9)",
+               "array_position(ARRAY[1,2],2)", "array_positions(ARRAY[1,2],2)")
+    for extended in (False, True):
+        wire = Wire(client, sock, extended)
+        for suffix in ("", " LIMIT 0"):
+            for expr in scalars:
+                for clause in (" FILTER (WHERE true)", " OVER()"):
+                    sql = "SELECT " + expr + clause + suffix
+                    frames = wire.send_statements(sql)
+                    wire.check(sql, frames, tag=None, state="42809")
+                    assert not any(kind in (b"T", b"D") for kind, _ in frames), (sql, frames)
+            for expr, state in (("initcap(2)", "42883"), ("initcap()", "42883"),
+                                ("initcap(NULL::integer)", "42883"), ("initcap('a','b')", "42883"),
+                                ("ascii(1) FILTER (WHERE true)", "42883"),
+                                ("chr('bad') FILTER (WHERE true)", "42809"),
+                                ("chr(1) FILTER (WHERE 1)", "42804"),
+                                ("ascii('a') FILTER (WHERE missing)", "42703"),
+                                ("sqrt(1::text)", "42883"), ("sqrt(1,2)", "42883"),
+                                ("sqrt('bad') FILTER (WHERE true)", "42809")):
+                wire.query("SELECT " + expr + suffix, tag=None, state=state)
+        wire.value("initcap('hi THERE')", "Hi There")
+        wire.value("initcap('a'::char(4))", "A")
+        wire.value("initcap(NULL)", None)
+        wire.query("SELECT count(*) FILTER (WHERE true) AS n", rows=[("1",)], fields=[("n", 20)])
+        wire.query("SELECT row_number() OVER() AS n", rows=[("1",)], fields=[("n", 20)])
+        wire.query(f"SELECT initcap({schema}.effect()) AS v LIMIT 0", tag="SELECT 0", fields=[("v", 25)])
+    wire.query(f"SELECT nextval('{schema}.effects')", rows=[("4",)])
+
+    # A matching text overload is hidden only when pg_catalog comes first.
+    # Exact non-text overloads in later schemas can still beat implicit casts.
+    for name, args, result in (("initcap", "v text", 101), ("initcap", "v integer", 102),
+                               ("reverse", "v varchar", 103), ("repeat", "v text,n text", 104),
+                               ("sqrt", "v integer", 105)):
+        wire.command(f"CREATE FUNCTION {schema}.{name}({args}) RETURNS integer "
+                     f"LANGUAGE SQL AS $$ SELECT {result} $$", "CREATE FUNCTION")
+    for extended in (False, True):
+        wire = Wire(client, sock, extended)
+        for path, shadow in ((schema, False), (schema + ",pg_catalog", True),
+                             ("pg_catalog," + schema, False)):
+            wire.command("SET search_path=" + path, "SET")
+            for expr, result, oid in (("initcap('ab')", "101" if shadow else "Ab", 23 if shadow else 25),
+                                      ("initcap(NULL)", "101" if shadow else None, 23 if shadow else 25),
+                                      ("initcap(1)", "102", 23), ("pg_catalog.initcap('ab')", "Ab", 25),
+                                      ("reverse('ab'::varchar)", "103", 23), ("reverse('ab')", "ba", 25),
+                                      ("repeat('x','2')", "104", 23), ("repeat('x',2)", "xx", 25),
+                                      ("sqrt(4)", "105", 23), ("pg_catalog.sqrt(4)", "2", 701)):
+                wire.query("SELECT " + expr + " AS v", rows=[(result,)], fields=[("v", oid)])
+            wire.query("SELECT initcap(1) FILTER (WHERE true)", tag=None, state="42809")
+    print("Scalar syntax and search path passed", flush=True)
+
+
 def main():
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location("length_signature_runner", root / "tests/compat/pg_diff_runner.py")
@@ -293,6 +351,7 @@ def main():
         assert checks == 654 and not failures, failures
         check_text_edges(c, sock, schema)
         check_string_transforms(c, sock, schema)
+        check_scalar_selection(c, sock, schema)
     finally:
         if created:
             c.simple_query(sock, "RESET search_path")

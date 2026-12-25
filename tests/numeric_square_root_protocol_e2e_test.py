@@ -116,6 +116,25 @@ def main():
         assert controls == 46, controls
         assert not failures, failures
         print("[NUMERIC SQRT PROTOCOL] all 46 typed controls passed")
+        # In ordinary SQL, invalid constant input is diagnosed before
+        # any row description, including when no output is demanded.
+        for expr, state in (("sqrt(-1)", "2201F"), ("sqrt(-1::numeric)", "2201F"),
+                            ("sqrt('bad')", "22P02"), ("sqrt(1::text)", "42883"),
+                            ("sqrt(false)", "42883"), ("sqrt(NULL::boolean)", "42883"),
+                            ("sqrt()", "42883"), ("sqrt(1,2)", "42883"),
+                            ("sqrt('bad') FILTER (WHERE true)", "42809")):
+            for suffix in ("", " LIMIT 0", " WHERE false"):
+                if reference:
+                    setup("SAVEPOINT sqrt_role")
+                sql = "SELECT " + expr + suffix
+                messages = client.simple_query(sock, sql)
+                result = runner.decode_wire_result(messages, include_types=True)
+                assert result[1] == state and not result[0], (sql, result)
+                assert not any(k in (b"T", b"D") for k, _ in messages), (sql, messages)
+                if reference:
+                    setup("ROLLBACK TO sqrt_role")
+                    setup("RELEASE sqrt_role")
+        print("[NUMERIC SQRT PROTOCOL] constant and signature errors passed")
     finally:
         if server:
             runner.stop_ours(server)
