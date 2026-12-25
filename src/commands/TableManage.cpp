@@ -8633,7 +8633,10 @@ bool StorageEngine::callUDFWithCtx(const std::string& dbname,
     }
     std::optional<UDFInfo> uncached;
     if (!cached) {
-        auto candidates = getUDFOverloads(dbname, funcname);
+        CatalogManager::QualifiedName routine;
+        if (!CatalogManager::parseQualifiedName(funcname, routine, true)) return false;
+        auto candidates = getUDFOverloads(dbname, routine.name,
+            routine.schema.empty() ? "public" : routine.schema);
         if (routineExists) *routineExists = !candidates.empty();
         for (auto& value : candidates) {
             if (value.paramNames.size() != argValues.size()) continue;
@@ -8650,7 +8653,7 @@ bool StorageEngine::callUDFWithCtx(const std::string& dbname,
     // A nested firing can replace the pending trigger context. Keep the
     // invocation's owning relations alive and distinct from that slot.
     const auto transitions = ctx.namedTransitionRows;
-    return evalUDFBody(udf, funcname, argValues,
+    return evalUDFBody(udf, udf.name, argValues,
                        const_cast<StorageEngine*>(this), dbname, returnValue,
                        &ctx.vars, returnIsNull, argNulls, nullptr, &transitions, nullptr, &ctx);
 }

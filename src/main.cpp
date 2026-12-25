@@ -43903,15 +43903,20 @@ int main(int argc, char* argv[]) {
         // EXECUTE FUNCTION actions are stored as "name(args)".  Those are
         // not executable SQL: dispatch them through the UDF runtime (SQL
         // expression or PL/pgSQL interpreter) instead of the SQL pipeline.
-        const size_t lp = actionSql.find('(');
-        if (lp != std::string::npos && actionSql.back() == ')' && lp > 0 &&
+        // Legacy trigger actions may instead contain a full SQL statement.
+        // Only accept an identifier or a qualified pair before the call.
+        size_t lp = 0;
+        bool quoted = false;
+        while (lp < actionSql.size()) {
+            const auto ch = static_cast<unsigned char>(actionSql[lp]);
+            if (ch == '"') quoted = !quoted;
+            else if (!quoted && !std::isalnum(ch) && ch != '_' && ch != '.' && ch != '$' && ch < 128)
+                break;
+            ++lp;
+        }
+        if (lp > 0 && lp < actionSql.size() && actionSql[lp] == '(' && actionSql.back() == ')' &&
             actionSql.find(' ', lp) == std::string::npos) {
-            bool nameOk = true;
-            for (size_t i = 0; i < lp; ++i) {
-                if (!std::isalnum(static_cast<unsigned char>(actionSql[i])) &&
-                    actionSql[i] != '_') { nameOk = false; break; }
-            }
-            if (nameOk && !activeSession->currentDB.empty()) {
+            if (!activeSession->currentDB.empty()) {
                 // Literal arguments only: split on top-level commas and
                 // strip surrounding quotes.
                 const std::string_view inner(actionSql.data() + lp + 1, actionSql.size() - lp - 2);

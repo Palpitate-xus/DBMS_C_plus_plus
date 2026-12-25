@@ -133,3 +133,26 @@ def check_domain_array_columns(review, sql):
     sql("UPDATE orders SET q='{0,4}' WHERE id=1", state='23514')
     sql("UPDATE orders SET q='{3,4}'", state='23514')
     sql("SELECT q FROM orders ORDER BY id", rows=[['{9.00,8.00}'], ['{4.00,5.00}']])
+
+    # Each qualified trigger function keeps its own schema, including when
+    # two functions have the same name and are cached in one statement.
+    sql('DROP TRIGGER change_qty ON orders')
+    sql("""CREATE FUNCTION inventory.change_qty() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.id=2 THEN NEW.q := '{7,8}'; END IF;
+            RETURN NEW;
+        END $$""")
+    sql("""CREATE TRIGGER adjust BEFORE UPDATE ON orders
+           FOR EACH ROW EXECUTE PROCEDURE inventory.change_qty()""")
+    sql("UPDATE orders SET q='{2,3}'")
+    sql("SELECT q FROM orders ORDER BY id", rows=[['{2.00,3.00}'], ['{7.00,8.00}']])
+    sql("""CREATE TRIGGER check_qty BEFORE UPDATE ON orders
+           FOR EACH ROW EXECUTE FUNCTION public.change_qty()""")
+    sql("UPDATE orders SET q='{2,3}'", state='23514')
+    sql("SELECT q FROM orders ORDER BY id", rows=[['{2.00,3.00}'], ['{7.00,8.00}']])
+    sql('DROP TRIGGER check_qty ON orders')
+    sql('CHECKPOINT')
+    if review.server:
+        review.runner.restart_ours_after_crash(review.server, client)
+        review.sock = review.server['sock']
+    sql("UPDATE orders SET q='{1,1}' WHERE id=2 RETURNING q", rows=[['{7.00,8.00}']])

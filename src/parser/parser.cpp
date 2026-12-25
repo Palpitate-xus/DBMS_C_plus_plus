@@ -10797,28 +10797,24 @@ StmtPtr SQLParser::parseCreateTrigger(const std::vector<std::string>& tokens, si
     if (match(tokens, pos, "execute")) {
         ++pos;
         if (match(tokens, pos, "function") || match(tokens, pos, "procedure")) ++pos;
-        if (pos < tokens.size()) {
-            stmt->functionName = tokens[pos];
-            // If next token is '(', consume args as raw string for now.
-            if (pos + 1 < tokens.size() && tokens[pos + 1] == "(") {
-                pos += 2;
-                std::string args;
-                int depth = 1;
-                while (pos < tokens.size() && depth > 0) {
-                    if (tokens[pos] == "(") ++depth;
-                    else if (tokens[pos] == ")") --depth;
-                    if (depth > 0) {
-                        if (!args.empty()) args += " ";
-                        args += tokens[pos];
-                    }
-                    ++pos;
-                }
-                // Store raw args as action for compatibility with the legacy trigger engine.
-                stmt->action = stmt->functionName + "(" + args + ")";
-            } else {
-                ++pos;
+        // Keep both components. Consuming only the schema left the action
+        // empty and made a qualified trigger silently do nothing.
+        if (!parseQualifiedIdentifier(tokens, pos, stmt->functionName, true, true) ||
+            pos == tokens.size() || tokens[pos] != "(") return nullptr;
+        ++pos;
+        std::string args;
+        int depth = 1;
+        while (pos < tokens.size() && depth > 0) {
+            if (tokens[pos] == "(") ++depth;
+            else if (tokens[pos] == ")") --depth;
+            if (depth > 0) {
+                if (!args.empty()) args += " ";
+                args += tokens[pos];
             }
+            ++pos;
         }
+        if (depth != 0) return nullptr;
+        stmt->action = stmt->functionName + "(" + args + ")";
     } else {
         // Remaining tokens form the action SQL (legacy style).  Qualified
         // references (NEW.col / OLD.col) must survive storage with their
