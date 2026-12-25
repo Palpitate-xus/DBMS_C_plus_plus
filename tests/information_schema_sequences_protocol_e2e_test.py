@@ -28,6 +28,24 @@ def check(w, oid, rows, ready=b'I'):
     assert actual == expected, (actual, expected)
 
 
+def check_sequence_errors(w):
+    for expr, state, fields in [
+        ("currval('east.seq_invoice')", '55000', [('currval', 20)]),
+        ("lastval()", '55000', [('lastval', 20)]),
+        ("currval('east.seq_invoice') AS n, 2 AS y", '55000', [('n', 20), ('y', 23)]),
+        ("abs(currval('east.seq_invoice'))", '55000', [('abs', 20)]),
+        ("setval('east.seq_invoice', 40000, false)", '22003', [('setval', 20)]),
+        ("setval('east.seq_invoice', 0)", '22003', [('setval', 20)]),
+        ("nextval('absent_seq')", '42P01', []),
+        ("currval('absent_seq')", '42P01', []),
+        ("setval('absent_seq', 12, true)", '42P01', []),
+    ]:
+        frames = w.send_statements('SELECT ' + expr)
+        w.check(expr, frames, fields=fields, state=state, tag=None)
+        expected = (b'12TEZ' if w.extended else b'TEZ') if fields else b'EZ'
+        assert b''.join(k for k, _ in frames) == expected, (expr, frames)
+
+
 def check_binary(w, oid, rows):
     frames = w.exchange(w.parse(QUERY) + w.bind(result_format=1) +
                         w.describe_portal() + w.execute() + w.packet(b'S'))
@@ -101,6 +119,7 @@ def main():
         for extended in [False, True]:
             w = Wire(r.client, r.sock, extended)
             check(w, oid, rows)
+            check_sequence_errors(w)
             w.query('SELECT i FROM sequences', rows=[['42']])
             w.command('SET search_path=information_schema,public', 'SET')
             w.query("SELECT count(*) FROM sequences WHERE sequence_name='seq_invoice'", rows=[['2']])

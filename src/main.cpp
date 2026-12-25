@@ -21562,13 +21562,21 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
     // for volatile routines and nontransactional sequence allocation.
     // Even a single implicit row must bind its sort keys before evaluating
     // volatile targets. A key can reference a target slot or add work of its own.
-    // A sequence may be exhausted while projecting the implicit row. The
-    // typed receiver owns the output description even if no row is produced.
+    // Sequence calls can fail while projecting the implicit row. Bind the
+    // entire target list so the receiver also describes a failed first row.
     const auto sequenceTarget = [](const auto& visit, const dbms::Expr* expr) -> bool {
         if (!expr || expr->preparedSubquery) return false;
-        if (const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(expr))
-            return (call->schema.empty() || call->schema == "pg_catalog") &&
-                   call->funcName == "nextval" && call->args.size() == 1;
+        if (const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(expr)) {
+            if (call->schema.empty() || call->schema == "pg_catalog") {
+                const auto& name = call->funcName;
+                const auto count = call->args.size();
+                if (((name == "nextval" || name == "currval") && count == 1) ||
+                    (name == "lastval" && count == 0) ||
+                    (name == "setval" && (count == 2 || count == 3))) return true;
+            }
+            return any_of(call->args.begin(), call->args.end(),
+                [&](const auto& arg) { return visit(visit, arg.get()); });
+        }
         if (const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(expr))
             return visit(visit, binary->left.get()) ||
                    (binary->op != "::" && visit(visit, binary->right.get()));

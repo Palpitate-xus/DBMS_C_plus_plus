@@ -7,6 +7,7 @@
 #include "catalog/type_catalog.h"
 #include "catalog/SystemCatalogRows.h"
 #include "expression/StoredRegtypeValue.h"
+#include "expression/regclass_input.h"
 #include "common/OidInput.h"
 #include "common/PgLsnCodec.h"
 #include "common/PgNameCodec.h"
@@ -3843,6 +3844,30 @@ static void validateDirectZonedClockInput(const Expr* expr, Session& session) {
         throw DbError(state, "invalid time with time zone: '" + value.value + "'");
 }
 
+// PostgreSQL resolves an unknown literal passed to a regclass input
+// before publishing ParseComplete. Resolve only the builtin overload and
+// decode just the string leaf, never the function or its other arguments.
+static void validateSequenceLiteral(const Expr* expr, Session& session) {
+    const auto* call = dynamic_cast<const FunctionCallExpr*>(expr);
+    if (!call || call->preparedSubquery || call->hasOver || call->filter ||
+        !call->namedArgs.empty() || (!call->schema.empty() && call->schema != "pg_catalog")) return;
+    const auto count = call->args.size();
+    if (!(((call->funcName == "nextval" || call->funcName == "currval") && count == 1) ||
+          (call->funcName == "setval" && (count == 2 || count == 3)))) return;
+    const auto* leaf = dynamic_cast<const LiteralExpr*>(call->args.front().get());
+    if (!leaf || leaf->preparedSubquery || leaf->arraySubquery || leaf->parenthesizedQuery() ||
+        !leaf->typeName.empty() || leaf->value.size() < 2 ||
+        leaf->value.front() != '\'' || leaf->value.back() != '\'') return;
+    ExprEvaluator evaluator;
+    evaluator.setCurrentDB(session.currentDB);
+    if (evaluator.scalarFunctionIdentity(call, &g_engine).rfind("builtin", 0) != 0) return;
+    LiteralExpr raw;
+    raw.value = leaf->value;
+    const auto value = evaluator.eval(&raw, RowContext{});
+    const auto metadata = g_engine.catalogService().declarationSnapshot(session.currentDB);
+    (void)regclass_detail::inputOid(value.value, *metadata, &session, session.currentDB);
+}
+
 void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Session& session,
                                      const std::vector<uint32_t>& parameterOids) {
     const auto& sql = querySyntax.sql();
@@ -3853,8 +3878,10 @@ void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Ses
     auto* previous=currentSession();setCurrentSession(&session);
     struct Restore {Session* previous;~Restore(){setCurrentSession(previous);}} restore{previous};
     if (!select->fromClause && select->ctes.empty() && select->setOp == SetOp::None) {
-        for (const auto& item : select->selectList)
+        for (const auto& item : select->selectList) {
             validateDirectZonedClockInput(item.expr.get(), session);
+            validateSequenceLiteral(item.expr.get(), session);
+        }
         for (const auto& row : select->valuesRows)
             for (const auto& value : row) validateDirectZonedClockInput(value.get(), session);
     }
