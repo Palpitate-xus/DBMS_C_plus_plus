@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -194,7 +195,7 @@ struct CatalogPersistenceState {
     // Changes and borrows invalidate reuse under the catalog mutex. The
     // saved image still goes through the same physical generation checks.
     struct Reuse {
-        CatalogImageReuse descriptions, attributes, relations, dependencies;
+        CatalogImageReuse descriptions, attributes, relations, dependencies, defaults;
         CatalogImageReuse types, routines;
         CatalogManager::Declarations declarations;
         bool borrowedNamespace = false;
@@ -204,6 +205,7 @@ struct CatalogPersistenceState {
             if (name == "attribute") return &attributes;
             if (name == "class") return &relations;
             if (name == "depend") return &dependencies;
+            if (name == "attrdef") return &defaults;
             if (name == "type") return &types;
             if (name == "proc") return &routines;
             return nullptr;
@@ -1987,6 +1989,7 @@ bool CatalogManager::dropColumnMetadata(Oid relOid, int32_t number) {
     }
     if (defaultOid) {
         attrdefs_.erase(definition);
+        persistence_->reuse.defaults.change();
         if (oidGen_) oidGen_->deallocate(defaultOid);
     }
     attribute->attname = std::move(droppedName);
@@ -2611,6 +2614,7 @@ Oid CatalogManager::storeAttrdef(const PgAttrdefRow& row,
     const auto additions = dependenciesFor(replacement.oid);
     defaults.push_back(replacement); dependencies.insert(dependencies.end(), additions.begin(), additions.end());
     attrdefs_.swap(defaults); depends_.swap(dependencies);
+    persistence_->reuse.defaults.change();
     persistence_->reuse.dependencies.change();
     if (!attribute->atthasdef) {
         attribute->atthasdef = true;
@@ -2648,7 +2652,9 @@ bool CatalogManager::dropAttrdefUnlocked(Oid oid, bool deferOidWrites) {
         a.atthasdef = false;
         persistence_->reuse.attributes.change();
     }
-    attrdefs_.erase(found); removeDependRecordsUnlocked(PgClassOid_Attrdef, oid);
+    attrdefs_.erase(found);
+    persistence_->reuse.defaults.change();
+    removeDependRecordsUnlocked(PgClassOid_Attrdef, oid);
     if (oidGen_) oidGen_->deallocate(oid, deferOidWrites);
     return true;
 }
@@ -2657,7 +2663,13 @@ bool CatalogManager::dropAttrdef(Oid oid, bool deferOidWrites) {
     std::lock_guard<std::mutex> lock(mutex_); return dropAttrdefUnlocked(oid, deferOidWrites);
 }
 
+// PostgreSQL dependency kinds plus the legacy pin stored by this engine.
+static bool validDependencyKind(char kind) {
+    return std::string_view("naiepxPS").find(kind) != std::string_view::npos;
+}
+
 void CatalogManager::addDepend(const PgDependRow& row) {
+    if (!validDependencyKind(row.deptype)) throw DbError("XX001", "invalid pg_depend dependency kind");
     std::lock_guard<std::mutex> lock(mutex_);
     depends_.push_back(row);
     persistence_->reuse.dependencies.change();
@@ -4271,11 +4283,21 @@ void CatalogManager::loadAllLocked() {
         return input;
     };
 
+    // getline can absorb a failed string allocation into badbit. Only
+    // normal EOF or an explicitly absent bootstrap image ends a scan.
+    const auto readCatalogLine = [](std::ifstream& input, std::string& line) {
+        if (!input.is_open()) return false;
+        if (std::getline(input, line)) return true;
+        if (input.bad() || !input.eof())
+            throw DbError("58030", "failed while reading catalog image");
+        return false;
+    };
+
     // pg_namespace
     {
-        std::ifstream in(catalogFilePath("namespace"));
+        auto in = openRelationImage("namespace");
         std::string line;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             if (line.empty()) continue;
             std::istringstream iss(line);
             PgNamespaceRow r;
@@ -4290,7 +4312,7 @@ void CatalogManager::loadAllLocked() {
     {
         auto in = openRelationImage("class");
         std::string line;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             if (line.empty()) continue;
             std::istringstream iss(line);
             PgClassRow r;
@@ -4368,15 +4390,13 @@ void CatalogManager::loadAllLocked() {
             }
             classes_.push_back(r);
         }
-        if (in.is_open() && (in.bad() || !in.eof()))
-            throw DbError("58030", "failed while reading pg_class catalog");
     }
 
     // pg_attribute
     {
         auto in = openRelationImage("attribute");
         std::string line;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             if (line.empty()) continue;
             std::istringstream iss(line);
             PgAttributeRow r;
@@ -4439,15 +4459,13 @@ void CatalogManager::loadAllLocked() {
             }
             attributes_.push_back(r);
         }
-        if (in.is_open() && (in.bad() || !in.eof()))
-            throw DbError("58030", "failed while reading pg_attribute catalog");
     }
 
     // pg_type
     {
-        std::ifstream in(catalogFilePath("type"));
+        auto in = openRelationImage("type");
         std::string line;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             if (line.empty()) continue;
             std::istringstream iss(line);
             PgTypeRow r;
@@ -4513,9 +4531,9 @@ void CatalogManager::loadAllLocked() {
 
     // pg_enum
     {
-        std::ifstream in(catalogFilePath("enum"));
+        auto in = openRelationImage("enum");
         std::string line;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             if (line.empty()) continue;
             std::istringstream iss(line);
             PgEnumRow r;
@@ -4538,9 +4556,9 @@ void CatalogManager::loadAllLocked() {
 
     // pg_proc
     {
-        std::ifstream in(catalogFilePath("proc"));
+        auto in = openRelationImage("proc");
         std::string line;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             if (line.empty()) continue;
             if(line.rfind("P3,",0)==0) {
                 std::istringstream encoded(line.substr(3));PgProcRow row;
@@ -4567,21 +4585,28 @@ void CatalogManager::loadAllLocked() {
     }
 
     // pg_depend
+    // A missing field must not silently become a zero object number or
+    // the default normal dependency. Check all six delimiters and the tail.
     {
-        std::ifstream in(catalogFilePath("depend"));
+        auto in = openRelationImage("depend");
         std::string line;
-        while (std::getline(in, line)) {
-            if (line.empty()) continue;
-            std::istringstream iss(line);
-            PgDependRow r;
-            iss >> r.classid; iss.ignore(1);
-            iss >> r.objid; iss.ignore(1);
-            iss >> r.objsubid; iss.ignore(1);
-            iss >> r.refclassid; iss.ignore(1);
-            iss >> r.refobjid; iss.ignore(1);
-            iss >> r.refobjsubid; iss.ignore(1);
-            iss >> r.deptype;
-            depends_.push_back(r);
+        while (readCatalogLine(in, line)) {
+            std::string_view input(line);
+            if (!input.empty() && input.back() == '\r') input.remove_suffix(1);
+            PgDependRow row;
+            const auto number = [&](auto& field) {
+                const auto end = input.data() + input.size();
+                const auto result = std::from_chars(input.data(), end, field);
+                if (result.ec != std::errc{} || result.ptr == end || *result.ptr != ',') return false;
+                input.remove_prefix(result.ptr - input.data() + 1);
+                return true;
+            };
+            if (!number(row.classid) || !number(row.objid) || !number(row.objsubid) ||
+                !number(row.refclassid) || !number(row.refobjid) || !number(row.refobjsubid) ||
+                input.size() != 1 || !validDependencyKind(input.front()))
+                throw DbError("XX001", "invalid pg_depend catalog record");
+            row.deptype = input.front();
+            depends_.push_back(row);
         }
     }
 
@@ -4590,9 +4615,7 @@ void CatalogManager::loadAllLocked() {
     {
         auto in = openRelationImage("attrdef");
         std::string line;
-        std::set<Oid> identities;
-        std::set<std::pair<Oid, int16_t>> owners;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             if (line.empty()) throw DbError("XX001", "empty attribute default catalog row");
             std::istringstream input(line);
             std::string version, expression, node;
@@ -4604,12 +4627,10 @@ void CatalogManager::loadAllLocked() {
                 expression[0] != 'X' || node[0] != 'X' ||
                 !hexDecode(expression.substr(1), row.expression) || !hexDecode(node.substr(1), row.adbin) ||
                 !row.oid || !row.adrelid || row.adnum <= 0 || row.expression.empty() ||
-                row.expression.find('\0') != std::string::npos || row.adbin.find('\0') != std::string::npos ||
-                !identities.insert(row.oid).second || !owners.emplace(row.adrelid, row.adnum).second)
+                row.expression.find('\0') != std::string::npos || row.adbin.find('\0') != std::string::npos)
                 throw DbError("XX001", "invalid attribute default catalog row");
             attrdefs_.push_back(std::move(row));
         }
-        if (in.bad()) throw DbError("58030", "cannot read attribute default catalog");
     }
 
     {
@@ -4618,7 +4639,7 @@ void CatalogManager::loadAllLocked() {
             throw DbError("58030", "published foreign key identity file is missing");
         std::set<Oid> identities;
         std::string line;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             std::istringstream input(line);
             std::string version, encoded, name;
             Oid oid = INVALID_OID, owner = INVALID_OID, backing = INVALID_OID;
@@ -4637,14 +4658,13 @@ void CatalogManager::loadAllLocked() {
                     throw DbError("XX001", "invalid foreign key identity row");
             }
         }
-        if (in.bad()) throw DbError("58030", "cannot read constraint identities");
     }
 
     // pg_authid
     {
-        std::ifstream in(catalogFilePath("authid"));
+        auto in = openRelationImage("authid");
         std::string line;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             if (line.empty()) continue;
             std::istringstream iss(line);
             PgAuthIdRow r;
@@ -4667,9 +4687,9 @@ void CatalogManager::loadAllLocked() {
 
     // pg_auth_members
     {
-        std::ifstream in(catalogFilePath("authmembers"));
+        auto in = openRelationImage("authmembers");
         std::string line;
-        while (std::getline(in, line)) {
+        while (readCatalogLine(in, line)) {
             if (line.empty()) continue;
             std::istringstream iss(line);
             PgAuthMembersRow r;
@@ -4737,22 +4757,51 @@ void CatalogManager::loadAllLocked() {
                 throw DbError("XX001", "primary key identity has no valid table and index");
         }
     }
-    for (const auto& row : attrdefs_) {
-        const auto owner = std::find_if(attributes_.begin(), attributes_.end(), [&](const auto& a) {
-            return a.attrelid == row.adrelid && a.attnum == row.adnum && !a.attisdropped;
-        });
-        if (classByOid_.count(row.adrelid) == 0 || owner == attributes_.end() || !owner->atthasdef)
-            throw DbError("XX001", "attribute default has no actual owning field");
-        size_t owners = 0;
-        for (const auto& edge : depends_) if (edge.classid == PgClassOid_Attrdef && edge.objid == row.oid) {
-            if (edge.objsubid != 0) throw DbError("XX001", "invalid attribute default subobject");
-            if (edge.deptype == 'a' || edge.deptype == 'i') {
-                if (++owners != 1 || edge.refclassid != PgClassOid_Class || edge.refobjid != row.adrelid ||
-                    edge.refobjsubid != row.adnum || edge.deptype != (owner->attgenerated ? 'i' : 'a'))
-                    throw DbError("XX001", "conflicting attribute default ownership dependency");
+    // Check defaults against this load's columns and edges only. Index
+    // the defaults, so the temporary space depends on their count even
+    // when the rest of the catalog is large.
+    {
+        const auto columnKey = [](Oid table, int16_t number) {
+            return (uint64_t{table} << 16) | static_cast<uint16_t>(number);
+        };
+        std::unordered_map<uint64_t, const PgAttributeRow*> columns;
+        std::unordered_map<Oid, const PgDependRow*> ownership;
+        if (!attrdefs_.empty()) {
+            columns.reserve(attrdefs_.size());
+            ownership.reserve(attrdefs_.size());
+        }
+        for (const auto& row : attrdefs_) {
+            if (!columns.emplace(columnKey(row.adrelid, row.adnum), nullptr).second ||
+                !ownership.emplace(row.oid, nullptr).second)
+                throw DbError("XX001", "duplicate attribute default identity or owner");
+        }
+        if (!columns.empty()) {
+            for (const auto& field : attributes_) {
+                if (field.attisdropped || field.attnum <= 0) continue;
+                const auto it = columns.find(columnKey(field.attrelid, field.attnum));
+                if (it != columns.end() && !it->second) it->second = &field;
             }
         }
-        if (owners != 1) throw DbError("XX001", "missing attribute default ownership dependency");
+        for (const auto& edge : depends_) {
+            if (edge.classid != PgClassOid_Attrdef) continue;
+            const auto owner = ownership.find(edge.objid);
+            if (owner == ownership.end())
+                throw DbError("XX001", "dependency refers to a missing attribute default");
+            if (edge.objsubid != 0) throw DbError("XX001", "invalid attribute default subobject");
+            if (edge.deptype != 'a' && edge.deptype != 'i') continue;
+            if (owner->second) throw DbError("XX001", "conflicting attribute default ownership dependency");
+            owner->second = &edge;
+        }
+        for (const auto& row : attrdefs_) {
+            const auto* field = columns.at(columnKey(row.adrelid, row.adnum));
+            if (!classByOid_.count(row.adrelid) || !field || !field->atthasdef)
+                throw DbError("XX001", "attribute default has no actual owning field");
+            const auto* edge = ownership.at(row.oid);
+            if (!edge) throw DbError("XX001", "missing attribute default ownership dependency");
+            if (edge->refclassid != PgClassOid_Class || edge->refobjid != row.adrelid ||
+                edge->refobjsubid != row.adnum || edge->deptype != (field->attgenerated ? 'i' : 'a'))
+                throw DbError("XX001", "conflicting attribute default ownership dependency");
+        }
     }
     // Legacy tables have no reltype. A published identity, however, must
     // resolve in both directions even in cold, read-only snapshots.
@@ -4825,6 +4874,7 @@ void CatalogManager::loadAllLocked() {
         persistence_->reuse.attributes.save();
         persistence_->reuse.relations.save();
         persistence_->reuse.dependencies.save();
+        persistence_->reuse.defaults.save();
         persistence_->reuse.types.save();
         persistence_->reuse.routines.save();
         invalidateNamespaceReads();

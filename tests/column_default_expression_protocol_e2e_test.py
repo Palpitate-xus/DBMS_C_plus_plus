@@ -135,6 +135,38 @@ def check_default_functions(wire):
                rows=[("7",)], tag="INSERT 0 1")
 
 
+def check_default_recovery(review, wire):
+    def restart():
+        review.runner.restart_ours_after_crash(review.server, review.client)
+        review.sock = review.server["sock"]
+        return Wire(review.client, review.sock, True)
+
+    wire.command("CREATE TABLE parcels(id integer, zone integer DEFAULT 2, fee integer DEFAULT 3)",
+                 "CREATE TABLE")
+    query = ("SELECT adnum, pg_get_expr(adbin,adrelid) FROM pg_attrdef "
+             "WHERE adrelid='parcels'::regclass ORDER BY adnum")
+    wire.query(query, rows=[("2", "2"), ("3", "3")], tag="SELECT 2")
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("ALTER TABLE parcels ALTER COLUMN zone SET DEFAULT 21", "ALTER TABLE", b"T")
+    wire.command("ALTER TABLE parcels ALTER COLUMN fee SET DEFAULT 31", "ALTER TABLE", b"T")
+    wire.command("COMMIT", "COMMIT")
+    wire = restart()
+    committed = [("2", "21"), ("3", "31")]
+    wire.query(query, rows=committed, tag="SELECT 2")
+
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("ALTER TABLE parcels ALTER COLUMN zone SET DEFAULT 22", "ALTER TABLE", b"T")
+    wire.command("SAVEPOINT prior", "SAVEPOINT", b"T")
+    wire.command("ALTER TABLE parcels DROP COLUMN fee", "ALTER TABLE", b"T")
+    wire.query(query, rows=[("2", "22")], ready=b"T")
+    wire = restart()
+    wire.query(query, rows=committed, tag="SELECT 2")
+    wire.command("ALTER TABLE parcels DROP COLUMN zone", "ALTER TABLE")
+    wire = restart()
+    wire.query(query, rows=[("3", "31")])
+    wire.query("INSERT INTO parcels(id) VALUES (1) RETURNING id,fee", rows=[("1", "31")], tag="INSERT 0 1")
+
+
 def main():
     review = Review("COLUMN_DEFAULT_EXPRESSION_PROTOCOL")
     client, sock = review.client, review.sock
@@ -228,6 +260,7 @@ def main():
             wire.query(identity_sql.replace("d.adnum", "d.adbin"), state="0A000", tag=None)
             wire.query(identity_sql.replace("d.adnum", "*"), state="0A000", tag=None)
             wire.query(identity_sql.replace("d.adnum", "d.*"), state="0A000", tag=None)
+            check_default_recovery(review, wire)
         print("COLUMN_DEFAULT_EXPRESSION_PROTOCOL_COMPLETE")
     finally:
         if review.server is None and owns_schema:

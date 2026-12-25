@@ -104,13 +104,9 @@ int main() {
                 armed = false;
                 const size_t count = allocations;
                 need(count > 0, "actual allocation sites exercised");
-                // Exhaust short paths; for large complete loads, select up to
-                // 64 evenly spaced sites including both ends. No OOM equality
-                // across different APIs or allocation counts is assumed.
-                std::vector<size_t> points;
-                for (size_t i = 0; i < std::min<size_t>(count, 64); ++i)
-                    points.push_back(count <= 64 ? i : i * (count - 1) / 63);
-                for (size_t point : points) {
+                // Sampling skipped failures absorbed by getline while loading
+                // cold catalogs. Exercise each allocation and retry the read.
+                for (size_t point = 0; point < count; ++point) {
                     allocations = 0;
                     selected = point;
                     fired = false;
@@ -138,7 +134,7 @@ int main() {
                     ++injected;
                 }
                 std::cout << "namespace-read complete=" << complete << " cold=" << (engine == &cold)
-                          << " sites=" << count << " injected=" << points.size() << '\n';
+                          << " sites=" << count << " injected=" << count << '\n';
             }
         }
         need(!cold.catalogService().has(database), "faulted cold reads never populate cache");

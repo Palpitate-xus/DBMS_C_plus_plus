@@ -36,9 +36,44 @@ template<class Action> void corrupt(Action action, const std::string& reason) {
     try { action(); } catch (const DbError& error) { rejected = error.sqlState() == "XX001"; }
     need(rejected, reason);
 }
+void checkDefaultPublication() {
+    const auto directory = testDbPath("attribute_default_publication");
+    cleanupTestDb("attribute_default_publication");
+    CatalogManager catalog(directory, false);
+    catalog.bootstrapSystemNamespaces();
+    catalog.bootstrapSystemTypes();
+    relation(catalog, 50003, "defaults");
+    need(catalog.persistAll(), "publish initial catalog before scoped writes");
+    // Exercise every mutation after the previous bytes are eligible for reuse.
+    PgAttrdefRow cached;
+    cached.adrelid = 50003; cached.adnum = 1; cached.expression = "1";
+    const auto added = catalog.storeAttrdef(cached, {});
+    need(catalog.persistColumnDefinitions(), "publish newly added default");
+    const auto firstImage = bytes(directory).at("pg_attrdef.cat");
+    cached.expression = "2";
+    const auto changed = catalog.storeAttrdef(cached, {});
+    need(changed != added && catalog.hasUnpublishedChanges() && catalog.persistColumnDefinitions(),
+         "replace previously saved default");
+    const auto secondImage = bytes(directory).at("pg_attrdef.cat");
+    need(secondImage != firstImage && catalog.persistAll() &&
+         bytes(directory).at("pg_attrdef.cat") == secondImage, "unchanged full publication retains replacement");
+    need(catalog.dropAttrdef(changed) && catalog.persistColumnDefinitions() &&
+         bytes(directory).at("pg_attrdef.cat").empty(), "remove saved default");
+    need(catalog.storeAttrdef(cached, {}) && catalog.persistAll(),
+         "publish a default before dropping its column");
+    cached.adnum = 3;
+    const auto survivor = catalog.storeAttrdef(cached, {});
+    need(survivor && catalog.persistAll() && catalog.dropColumnMetadata(50003, 1),
+         "drop one of two columns with persisted defaults");
+    need(catalog.persistAll(), "publish dropped column and surviving default");
+    const auto remaining = CatalogManager::readMetadataSnapshot(directory);
+    need(remaining.defaults.size() == 1 && remaining.defaults.front().oid == survivor,
+         "dropped column removes only its own default from disk");
+}
 }
 int main() {
     try {
+        checkDefaultPublication();
         const auto directory = testDbPath("attribute_default_catalog");
         cleanupTestDb("attribute_default_catalog");
         CatalogManager catalog(directory, false);
@@ -72,6 +107,40 @@ int main() {
         need(reloaded.getAttrdefForColumn(50001, 2)->oid == replaced &&
              reloaded.storeAttrdef(definition, targets, false) == replaced,
              "default identity and graph survive actual reload");
+        const auto edgePath = std::filesystem::path(directory) / "pg_depend.cat";
+        const auto& valid = persisted.at("pg_depend.cat");
+        const auto owner = "2604," + std::to_string(replaced) + ",0,1259,50001,2,a\n";
+        const auto offset = valid.find(owner);
+        need(offset != std::string::npos, "owner edge present in the persisted file");
+        const auto without = std::string(valid).erase(offset, owner.size());
+        const auto rejectEdges = [&](const std::string& bad, const std::string& reason) {
+            { std::ofstream file(edgePath, std::ios::binary | std::ios::trunc); file << bad; }
+            corrupt([&] { reloaded.loadAll(); }, reason + " on refresh");
+            corrupt([&] { (void)CatalogManager::readMetadataSnapshot(directory); }, reason + " on cold read");
+            need(reloaded.getAttrdefForColumn(50001, 2) && reloaded.getAttrdefForColumn(50001, 2)->oid == replaced &&
+                 reloaded.findDepends(PgClassOid_Attrdef, replaced).size() == 2,
+                 "failed refresh retains the previously validated default and dependencies");
+        };
+        rejectEdges(without, "missing default owner");
+        rejectEdges(valid + owner, "duplicate default owner");
+        rejectEdges(without + "2604," + std::to_string(replaced) + ",0,1259,50001,2,i\n",
+                    "ordinary column cannot own a generated default");
+        rejectEdges(valid + "2604,99999999,0,1259,50001,1,a\n", "absent default");
+        for (const auto& row : {"1259,1,0,1259,2,0,", "1259,1,0,1259,2,0,n,1", "1259,1,0,1259,2,0,?",
+                                "1259;1,0,1259,2,0,n", "-1,1,0,1259,2,0,n", "4294967296,1,0,1259,2,0,n",
+                                "1259,1,0,1259,2,2147483648,n", "1259,1,0,1259,2", ""})
+            rejectEdges(valid + row + "\n", "malformed dependency");
+        { std::ofstream file(edgePath, std::ios::binary | std::ios::trunc); file << valid; }
+        const auto defaultPath = std::filesystem::path(directory) / "pg_attrdef.cat";
+        for (const auto& extra : {"A1," + std::to_string(replaced) + ",50001,3,X32,X\n",
+                                  std::string("A1,99999999,50001,2,X32,X\n")}) {
+            { std::ofstream file(defaultPath, std::ios::trunc); file << persisted.at("pg_attrdef.cat") << extra; }
+            corrupt([&] { reloaded.loadAll(); }, "duplicate default number or owner");
+            corrupt([&] { (void)CatalogManager::readMetadataSnapshot(directory); }, "duplicate on cold read");
+        }
+        { std::ofstream file(defaultPath, std::ios::trunc); file << persisted.at("pg_attrdef.cat"); }
+        reloaded.loadAll();
+        need(bytes(directory) == persisted, "valid files accepted again after a failed refresh");
         const auto beforeFailure = reloaded.findAttrdefs(50001);
         corrupt([&] { reloaded.storeAttrdef(definition, {{PgClassOid_Class, 77777}}); }, "missing target rejected during complete preflight");
         auto wrong = definition; wrong.adnum = 9;
