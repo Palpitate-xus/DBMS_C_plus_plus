@@ -20182,7 +20182,9 @@ static double estimateEqualityIndexRows(StorageEngine* engine,const std::string&
 // Costs can exceed the integer display range even for a valid row count.
 static std::string explainInteger(double value) {
     if (!(value > 0)) return "0";
-    return std::to_string(static_cast<int>(std::min(value, double(std::numeric_limits<int>::max()))));
+    constexpr auto largest = std::numeric_limits<int64_t>::max();
+    if (value >= static_cast<double>(largest)) return std::to_string(largest);
+    return std::to_string(static_cast<int64_t>(value));
 }
 
 static std::string costRowsStr(const CostEstimate& est, const QueryPlanner::ExplainOptions& opts) {
@@ -20526,8 +20528,8 @@ std::string QueryPlanner::explain(OpPtr& plan, StorageEngine* engine,
         result += ", checkpoint_interval=" + std::to_string(cfg.checkpointInterval) + "\n";
     }
     if (opts.costs) {
-        result += "\nTotal estimated cost: " + std::to_string(static_cast<int>(total.cost));
-        result += ", estimated rows: " + std::to_string(static_cast<int>(total.rows)) + "\n";
+        result += "\nTotal estimated cost: " + explainInteger(total.cost);
+        result += ", estimated rows: " + explainInteger(total.rows) + "\n";
     }
     if (opts.buffers) {
         auto bpStats = engine->getBufferPoolStats();
@@ -20864,8 +20866,8 @@ static std::string explainJsonDocument(Operator* plan, StorageEngine* engine,
     std::string result = "{\n";
     result += "  \"plan\": " + planJson;
     if (opts.costs) {
-        result += ",\n  \"totalCost\": " + std::to_string(static_cast<int>(total.cost)) + ",\n";
-        result += "  \"totalRows\": " + std::to_string(static_cast<int>(total.rows));
+        result += ",\n  \"totalCost\": " + explainInteger(total.cost) + ",\n";
+        result += "  \"totalRows\": " + explainInteger(total.rows);
     }
     if (opts.settings) {
         auto cfg = g_config;

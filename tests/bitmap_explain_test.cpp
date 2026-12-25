@@ -50,6 +50,20 @@ int main() {
         assert(json.find("\"rows\":3") != std::string::npos);
         assert(json.find("Unknown") == std::string::npos);
 
+        // The cost model may legitimately exceed the signed 32-bit range.
+        // Keep the per-node and summary values equal in both output formats.
+        const auto original = dbms::QueryPlanner::costModel();
+        auto expensive = original;
+        expensive.customCost = [](const std::string&, double, double, bool) { return 4000000000.0; };
+        dbms::QueryPlanner::setCostModel(expensive);
+        const auto highText = dbms::QueryPlanner::explain(plan, &g_engine, database);
+        const auto highJson = dbms::QueryPlanner::explainJson(plan, &g_engine, database, options);
+        dbms::QueryPlanner::setCostModel(original);
+        assert(highText.find("cost=4000000000 ") != std::string::npos);
+        assert(highText.find("Total estimated cost: 4000000000,") != std::string::npos);
+        assert(highJson.find("\"cost\":4000000000,") != std::string::npos);
+        assert(highJson.find("\"totalCost\": 4000000000,") != std::string::npos);
+
         assert(plan->open());
         std::string row;
         size_t rows = 0;
