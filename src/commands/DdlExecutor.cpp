@@ -8441,9 +8441,13 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
     txn.markSnapshotDirty();
     for(size_t i=0;i<tbl.len();++i)if(system_attributes::reserved(tbl.cols[i].dataName))
         throw DbError("42701","column name conflicts with a system column: "+tbl.cols[i].dataName);
-    DBStatus res = g_engine.createTable(s.currentDB, tbl);
+    std::string createError, createState;
+    DBStatus res = g_engine.createTable(s.currentDB, tbl, &createError, &createState);
     if (res != DBStatus::OK) {
-        std::cout << "CREATE TABLE failed" << std::endl;
+        if (!createState.empty())
+            std::cout << "ERROR: " << createError << " (SQLSTATE " << createState << ")" << std::endl;
+        else
+            std::cout << "CREATE TABLE failed" << std::endl;
         return true;
     }
     // Constraint metadata and catalog registration happen after the physical

@@ -116,6 +116,8 @@ public:
 
     // Table operations
     DBStatus createTable(const std::string& dbname, const TableSchema& tbl, std::string* error = nullptr);
+    DBStatus createTable(const std::string& dbname, const TableSchema& tbl,
+                         std::string* error, std::string* sqlState);
     DBStatus createTable(const std::string& dbname, const std::string& tablename, const TableSchema& tbl, std::string* error = nullptr);
     DBStatus dropTable(const std::string& dbname, const std::string& tablename);
     // Autocommit applies only to a standalone SQL statement with a durable

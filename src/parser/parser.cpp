@@ -599,7 +599,8 @@ static bool parseQualifiedIdentifier(const std::vector<std::string>& tokens,
 
 static bool parseForeignKeyTarget(
     const std::vector<std::string>& tokens, size_t& pos,
-    std::string& name) {
+    TableConstraint& constraint) {
+    auto& name = constraint.refTable;
     const size_t first = pos;
     std::string raw;
     if (!parseQualifiedObjectName(tokens, pos, raw)) return false;
@@ -614,7 +615,21 @@ static bool parseForeignKeyTarget(
     if (pos > first + 1) {
         name += "." + relationPart(tokens[first + 2]);
     }
-    return true;
+    if (pos == tokens.size() || tokens[pos] != "(") return true;
+    ++pos;
+    // Keep the complete list even for an inline REFERENCES clause. The
+    // definition validator must see both arities to report invalid keys.
+    while (pos < tokens.size()) {
+        if (!identifierToken(tokens[pos])) return false;
+        auto column = parseRoutineIdentifier(tokens[pos++]);
+        if (column.empty()) return false;
+        constraint.refColumns.push_back(std::move(column));
+        if (pos == tokens.size()) return false;
+        const auto& separator = tokens[pos++];
+        if (separator == ")") return true;
+        if (separator != ",") return false;
+    }
+    return false;
 }
 static ExprPtr parseExpr(const std::vector<std::string>& tokens, size_t& pos);
 static SelectItem parseSelectItem(const std::vector<std::string>& tokens, size_t& pos);
@@ -9264,14 +9279,7 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                         }
                         if (pos < tokens.size() && toLower(tokens[pos]) == "references") {
                             ++pos;
-                            if (!parseForeignKeyTarget(
-                                    tokens, pos, tc.refTable)) return nullptr;
-                            if (pos < tokens.size() && tokens[pos] == "(") {
-                                auto refcols = collectParenthesized(tokens, pos);
-                                for (const auto& c : refcols) {
-                                    if (c != ",") tc.refColumns.push_back(parseRoutineIdentifier(c));
-                                }
-                            }
+                            if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
                             parseReferentialActions(tokens, pos, tc);
                         }
                         parseConstraintDeferrability(tokens, pos, tc);
@@ -9334,14 +9342,7 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                 }
                 if (pos < tokens.size() && toLower(tokens[pos]) == "references") {
                     ++pos;
-                    if (!parseForeignKeyTarget(
-                            tokens, pos, tc.refTable)) return nullptr;
-                    if (pos < tokens.size() && tokens[pos] == "(") {
-                        auto refcols = collectParenthesized(tokens, pos);
-                        for (const auto& c : refcols) {
-                            if (c != ",") tc.refColumns.push_back(parseRoutineIdentifier(c));
-                        }
-                    }
+                    if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
                     parseReferentialActions(tokens, pos, tc);
                 }
                 parseConstraintDeferrability(tokens, pos, tc);
@@ -9583,20 +9584,10 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                     } else if (ckw == "references") {
                         ++pos;
                         if (pos < tokens.size()) {
-                            std::string refTable;
-                            if (!parseForeignKeyTarget(
-                                    tokens, pos, refTable)) return nullptr;
-                            std::string refCol;
-                            if (pos < tokens.size() && tokens[pos] == "(") {
-                                auto refcols = collectParenthesized(tokens, pos);
-                                if (!refcols.empty()) refCol = parseRoutineIdentifier(refcols[0]);
-                            }
-                            // Store as a simple foreign key constraint on this column
                             TableConstraint tc;
                             tc.type = "FOREIGN KEY";
                             tc.columns.push_back(col.name);
-                            tc.refTable = refTable;
-                            if (!refCol.empty()) tc.refColumns.push_back(refCol);
+                            if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
                             parseReferentialActions(tokens, pos, tc);
                             parseConstraintDeferrability(tokens, pos, tc);
                             stmt->constraints.push_back(std::move(tc));
@@ -12707,12 +12698,7 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
             }
             if (pos < tokens.size() && toLower(tokens[pos]) == "references") {
                 ++pos;
-                if (!parseForeignKeyTarget(
-                        tokens, pos, sub.constraint.refTable)) return nullptr;
-                if (pos < tokens.size() && tokens[pos] == "(") {
-                    auto refcols = collectParenthesized(tokens, pos);
-                    for (const auto& c : refcols) if (c != ",") sub.constraint.refColumns.push_back(parseRoutineIdentifier(c));
-                }
+                if (!parseForeignKeyTarget(tokens, pos, sub.constraint)) return nullptr;
             }
             while (pos < tokens.size() && tokens[pos] != "," && tokens[pos] != ";") {
                 const std::string option = toLower(tokens[pos]);

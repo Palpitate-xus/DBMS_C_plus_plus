@@ -24807,6 +24807,14 @@ struct ValidatedForeignKeyDefinition {
     std::vector<size_t> localColumnIndices;
     std::vector<size_t> referencedColumnIndices;
     std::vector<std::string> referencedColumnNames;
+
+    // REFERENCES can read the same local column twice. A referential
+    // UPDATE cannot assign that column twice, even for SET NULL.
+    bool repeatsAssignmentTarget() const {
+        for (auto i = localColumnIndices.begin(); i != localColumnIndices.end(); ++i)
+            if (std::find(localColumnIndices.begin(), i, *i) != i) return true;
+        return false;
+    }
 };
 
 bool collectPrimaryKeyColumns(const TableSchema& table,
@@ -24895,7 +24903,6 @@ DBStatus validateForeignKeyDefinition(
     }
 
     result = {};
-    std::set<size_t> distinctLocalColumns;
     for (const auto& columnName : localColumnNames) {
         size_t columnIndex = localTable.len();
         for (size_t candidate = 0; candidate < localTable.len(); ++candidate) {
@@ -24908,10 +24915,8 @@ DBStatus validateForeignKeyDefinition(
             return reject("foreign key local column does not exist: " +
                           columnName, "42703");
         }
-        if (!distinctLocalColumns.insert(columnIndex).second) {
-            return reject("foreign key local column appears more than once: " +
-                          columnName, "42701");
-        }
+        // A child column may supply multiple positions of a composite key.
+        // The referenced unique key, in contrast, must use distinct columns.
         result.localColumnIndices.push_back(columnIndex);
     }
 
@@ -24953,7 +24958,7 @@ DBStatus validateForeignKeyDefinition(
         if (!distinctReferencedColumns.insert(columnIndex).second) {
             return reject(
                 "foreign key referenced column appears more than once: " +
-                columnName, "42701");
+                columnName, "42830");
         }
         result.referencedColumnIndices.push_back(columnIndex);
     }
@@ -24997,6 +25002,12 @@ DBStatus validateForeignKeyDefinition(
 }  // namespace
 
 DBStatus StorageEngine::createTable(const std::string& dbname, const TableSchema& tbl, std::string* error) {
+    return createTable(dbname, tbl, error, nullptr);
+}
+
+DBStatus StorageEngine::createTable(const std::string& dbname, const TableSchema& tbl,
+                                    std::string* error, std::string* sqlState) {
+    if (sqlState) sqlState->clear();
     const DatabaseMetadataWrite metadataWrite(dbPath(dbname));
     if (!metadataWrite.acquired()) return DBStatus::LOCK_CONFLICT;
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
@@ -25149,6 +25160,7 @@ DBStatus StorageEngine::createTable(const std::string& dbname, const TableSchema
             referencedTable = &tblWithVersion;
         } else {
             if (!tableExists(dbname, foreignKey.refTable)) {
+                if (sqlState) *sqlState = "42P01";
                 if (error) {
                     *error = "foreign key referenced table does not exist: " +
                              foreignKey.refTable;
@@ -25161,10 +25173,14 @@ DBStatus StorageEngine::createTable(const std::string& dbname, const TableSchema
         }
 
         ValidatedForeignKeyDefinition definition;
+        ForeignKeyDefinitionDiagnostic diagnostic;
         const DBStatus validationStatus = validateForeignKeyDefinition(
             tblWithVersion, *referencedTable, foreignKey.colNames,
-            foreignKey.refCols, definition, error);
-        if (validationStatus != DBStatus::OK) return validationStatus;
+            foreignKey.refCols, definition, error, sqlState ? &diagnostic : nullptr);
+        if (validationStatus != DBStatus::OK) {
+            if (sqlState) *sqlState = std::move(diagnostic.sqlState);
+            return validationStatus;
+        }
         foreignKey.refCols = std::move(definition.referencedColumnNames);
     }
 
@@ -41820,6 +41836,14 @@ DBStatus StorageEngine::removeInternal(
                         const auto& referencedColumnIndices =
                             definition.referencedColumnIndices;
 
+                        if (fk.onDelete == "setnull" && definition.repeatsAssignmentTarget() &&
+                            std::any_of(deletedReferencedRows.begin(), deletedReferencedRows.end(), [&](const auto& row) {
+                                return std::none_of(referencedColumnIndices.begin(), referencedColumnIndices.end(),
+                                    [&](size_t i) { return i < row.nullColumns.size() && row.nullColumns[i]; });
+                            })) {
+                            dependencyScanStatus = DBStatus::SYNTAX_ERROR;
+                            break;
+                        }
                         const bool guarded = fk.onDelete == "noaction" && canDeferForeignKey(otherTbl, fk);
                         const bool deferred = guarded && isConstraintCurrentlyDeferred(dbname, otherTable, fk.name);
                         if (guarded) {
@@ -44498,6 +44522,11 @@ DBStatus StorageEngine::updateInternal(
                 oldReferencedValues.push_back(oldReferencedValue);
             }
             if (!referencedKeyChanged || !oldRowReferencesOldKey) continue;
+            if ((foreignKey.onUpdate == "cascade" || foreignKey.onUpdate == "setnull") &&
+                definition.repeatsAssignmentTarget()) {
+                lockManager_.unlock(tablename);
+                return DBStatus::SYNTAX_ERROR;
+            }
             if (foreignKey.onUpdate == "noaction" &&
                 isConstraintCurrentlyDeferred(dbname, tablename, foreignKey.name)) continue;
 
@@ -45533,6 +45562,11 @@ DBStatus StorageEngine::updateInternal(
                             continue;
                         }
 
+                        if ((fk.onUpdate == "cascade" || fk.onUpdate == "setnull") &&
+                            definition.repeatsAssignmentTarget()) {
+                            dependencyScanStatus = DBStatus::SYNTAX_ERROR;
+                            break;
+                        }
                         const bool guarded = fk.onUpdate == "noaction" && canDeferForeignKey(otherTbl, fk);
                         if (guarded) {
                             dependencyScanStatus = lockConstraintKey(lockManager_, tbl, referencedColumnIndices,
