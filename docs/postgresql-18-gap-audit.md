@@ -1,5 +1,19 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="sequence-cache-20261225"></a>
+
+## 2026-12-25 · 各连接分别预留号码
+
+[PostgreSQL 的 CACHE 说明](https://www.postgresql.org/docs/18/sql-createsequence.html)规定各连接分别预留号码。[pg_sequences](https://www.postgresql.org/docs/18/view-pg-sequences.html)列出序列设置和最后预留的值。[18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/sequence.c)在修改序列时丢弃当前连接的余号，在取号时检查序列存储是否已被替换。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/function/table/system/duckdb_sequences.cpp)通过表函数读取序列目录。[SQLite](https://sqlite.org/autoinc.html)在 `sqlite_sequence` 中记录自增表的行号进度。
+
+本库先把下一批的起点或用尽标记写入文件，再返回本批的第一个号码。SQL 连接按序列编号保存余号，每次请求检查存储版本。改变步长或执行 `RESTART` 会替换版本。`OWNED BY` 只修改依赖，当前连接仍会放弃余号。无 SQL 连接的原生调用继续使用原有游标。缓存命中时仍读文件验证版本。
+
+`pg_sequences` 的 11 个字段按系统目录登记，包含 `regtype` 类型标识、缓存数量和可空的末值。按名称查询时可先从目录找到同名对象，再打开匹配的序列文件。查全部序列仍会逐个读取。视图与 `pg_sequence_last_value(regclass)` 都按现有会话和权限读取。未登记所有者的序列仍显示 `unknown (OID=0)`，尚未补齐角色和权限差异。未改变[用户暂缓的范围](deferred-scope.md)。
+
+`CAT-15` 保持部分实现。尚未验证多服务进程共享同一数据目录取号、备库读取、完整的预写日志及断电恢复语义。`QRY-01` 也保持部分实现。这次按需取行只覆盖现有执行器支持、外层有行数限制的普通非 LATERAL 派生表，不包括所有关联子查询和窗口用法。
+
+[用法](MANUAL.md#sequence-cache-20261225) · [测试](test-report.md#sequence-cache-20261225) · [性能](performance-report-2026-10-30.md#sequence-cache-20261225)
+
 <a id="sequence-view-20261225"></a>
 
 ## 2026-12-25 · 序列的声明与当前取值

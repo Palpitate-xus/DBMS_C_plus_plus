@@ -154,6 +154,40 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="sequence-cache-20261225"></a>
+
+## 多个连接怎样分批取号
+
+假设两个收银台共用一个订单号序列。用两个连接打开同一个数据库，按注释中的顺序执行，每条语句自动提交。
+
+```sql
+-- 连接 A
+CREATE SEQUENCE checkout_no AS integer START 7 INCREMENT 3 CACHE 4;
+SELECT pg_sequence_last_value('checkout_no');  -- NULL
+SELECT nextval('checkout_no');                 -- 7
+
+-- 连接 B
+SELECT nextval('checkout_no');                 -- 19
+
+-- 连接 A
+SELECT currval('checkout_no');                 -- 7
+SELECT nextval('checkout_no');                 -- 10
+SELECT schemaname, sequencename, data_type, cache_size, last_value
+FROM pg_catalog.pg_sequences
+WHERE sequencename = 'checkout_no' AND schemaname = 'public';
+-- public | checkout_no | integer | 4 | 28
+DROP SEQUENCE checkout_no;
+```
+
+连接 A 先预留 7、10、13、16。连接 B 随后预留 19、22、25、28。`currval` 只看本连接最近取到的值。`pg_sequences.last_value` 和 `pg_sequence_last_value` 显示已经预留到的值，查询本身不会取号。新建序列、执行 `RESTART` 或 `setval(..., false)` 后，在首次取号前这两处都显示 `NULL`。直接[读序列本身](#sequence-read-20261225)时，还能用 `is_called` 区分尚未取号的情况。
+
+- 应用不能依赖号码连续或按请求时间递增。回滚不会收回已经发出的号码。关闭连接、重启服务或执行 `DISCARD SEQUENCES` 会丢弃未用完的号码。
+- `setval` 会丢弃调用连接的余号。其他连接仍能用完先前预留的号码。重新设置序列时请考虑仍在取号的连接。
+- `pg_sequences` 包括 `IDENTITY` 列使用的序列。只查起始值和步长也可使用[标准视图](#sequence-view-20261225)。如果目录没有记录序列所有者，`sequenceowner` 会显示 `unknown (OID=0)`。
+- 对支持的普通派生表查询，外层 `LIMIT 0` 只检查列和表达式，不执行内层取号。`LIMIT 1` 只读取需要的行。但如果内层要按生成的号码排序，数据库仍可能需要为全部输入行取号。
+
+[升级与重启测试](test-report.md#sequence-cache-20261225) · [查询耗时](performance-report-2026-10-30.md#sequence-cache-20261225)
+
 <a id="sequence-view-20261225"></a>
 
 ## 查询序列从几号开始

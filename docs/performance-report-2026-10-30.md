@@ -4,6 +4,104 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="sequence-cache-20261225"></a>
+
+## 2026-12-25 · 多连接取号修复后的单连接耗时
+
+在 97 个序列中按名查一个，启用名称筛选后，两轮中位耗时从 17.056 / 18.609 毫秒降至 6.520 / 7.503 毫秒。查询 16 行派生表并只取一行，从旧版的 30.564 / 30.024 毫秒降至 7.065 / 7.315 毫秒。本库使用 `-O0`，PostgreSQL 18.6 使用 `-O2`，不能据此推断发布版本间的差距。
+
+表内单位为毫秒，每格是两轮各自的中位数，越低越好。旧版为 `3af0f837`，新版为 `cdf7c1c2`。旧版没有 `pg_sequences` 或 `pg_sequence_last_value`。横线表示旧版无法运行该查询。
+
+### 每条语句取 16 个号码，或限制返回的行数
+
+| 查询 | 旧版 | 新版 | PostgreSQL 18.6 |
+| --- | ---: | ---: | ---: |
+| 取 16 个号码，每次预留 1 个 | 19.932 / 19.550 | 19.673 / 19.669 | 0.526 / 0.577 |
+| 取 16 个号码，每次预留 16 个 | 20.434 / 19.828 | 19.751 / 18.743 | 0.572 / 0.587 |
+| 16 行派生表，LIMIT 1 | 30.564 / 30.024 | 7.065 / 7.315 | 0.460 / 0.456 |
+| 16 行派生表，LIMIT 0 | 33.728 / 28.710 | 6.660 / 5.809 | 0.434 / 0.389 |
+
+派生表只取一行时，两轮耗时分别减少约 77% 和 76%。一次取 16 个号码且每次预留 16 个时，新版比旧版快约 3% 和 5%。缓存命中仍要检查存储版本。这组数据只说明在这台机器上执行这些查询的耗时。
+
+有 97 个序列时，按名查一个的耗时减少约 60% 至 62%。统计全部序列时，启用筛选的构建两轮分别慢约 4% 和 6%，两组都要读取全部文件。只有一个序列时，按名查没有稳定收益。普通表主键查询在 97 个序列的第二轮也慢了约 11%。现有样本不足以确定这些波动的原因。
+
+### 查询 pg_sequences
+
+仅本节采用同一新版的两份构建。对照组只在本地将 [getPgSequences](../src/commands/TableManage.cpp) 内的 `if (names.usable(*metadata))` 改为 `if (false && names.usable(*metadata))` 并重新编译链接。两组都执行原始 WHERE 条件。
+
+**97 个序列**
+
+| 查询 | 关闭名称筛选 | 新版 | PostgreSQL 18.6 |
+| --- | ---: | ---: | ---: |
+| 按名查起始值、步长、缓存数和末值 | 17.056 / 18.609 | 6.520 / 7.503 | 1.071 / 1.149 |
+| 同一查询，扩展协议 | 23.788 / 25.671 | 12.996 / 14.030 | 0.997 / 1.185 |
+| 按名查不存在的序列 | 16.533 / 15.862 | 5.668 / 4.669 | 1.059 / 0.765 |
+| 统计全部序列 | 15.646 / 18.845 | 16.315 / 19.956 | 1.597 / 1.790 |
+
+**1 个序列**
+
+| 查询 | 关闭名称筛选 | 新版 | PostgreSQL 18.6 |
+| --- | ---: | ---: | ---: |
+| 按名查起始值、步长、缓存数和末值 | 6.146 / 5.643 | 5.949 / 5.909 | 1.065 / 0.929 |
+| 同一查询，扩展协议 | 12.345 / 12.109 | 12.254 / 12.395 | 0.941 / 1.116 |
+| 按名查不存在的序列 | 4.563 / 5.426 | 4.170 / 5.287 | 0.917 / 1.035 |
+| 统计全部序列 | 5.094 / 6.761 | 5.309 / 6.887 | 0.919 / 1.169 |
+
+### 直接读取与普通表查询
+
+**97 个序列**
+
+| 查询 | 旧版 | 新版 | PostgreSQL 18.6 |
+| --- | ---: | ---: | ---: |
+| 按名称调用 pg_sequence_last_value | — | 9.628 / 9.714 | 0.283 / 0.233 |
+| 按编号调用 pg_sequence_last_value | — | 11.085 / 12.658 | 0.261 / 0.246 |
+| 直接查询序列的 last_value | 3.882 / 5.707 | 3.884 / 5.295 | 0.294 / 0.440 |
+| 按编号查询 pg_sequence 的三列 | 5.414 / 5.236 | 5.204 / 5.017 | 0.393 / 0.430 |
+| 普通表按主键查一行 | 7.192 / 5.632 | 7.123 / 6.263 | 0.521 / 0.462 |
+
+**1 个序列**
+
+| 查询 | 旧版 | 新版 | PostgreSQL 18.6 |
+| --- | ---: | ---: | ---: |
+| 按名称调用 pg_sequence_last_value | — | 9.006 / 8.387 | 0.276 / 0.228 |
+| 按编号调用 pg_sequence_last_value | — | 10.354 / 9.562 | 0.237 / 0.222 |
+| 直接查询序列的 last_value | 4.516 / 4.347 | 4.529 / 4.179 | 0.384 / 0.322 |
+| 按编号查询 pg_sequence 的三列 | 5.524 / 6.045 | 5.651 / 5.882 | 0.437 / 0.448 |
+| 普通表按主键查一行 | 5.700 / 6.079 | 5.595 / 5.995 | 0.385 / 0.403 |
+
+### 怎样复测
+
+使用 Intel Xeon E5-2678 v3，服务和 Python 客户端都固定在逻辑 CPU 45。数据库使用独立的内存文件系统目录。用同一个本机 TCP 连接发送请求，关闭 Nagle 算法。每条查询各预热 5 次、再测 36 次，各库轮流先执行。第二轮反转本库三个进程的启动顺序。计时从构造请求到客户端完成解码，每次核对行值、列类型和完成标签。扩展查询逐次发送 Parse、Bind、Describe、Execute 和 Sync。其余为普通查询。
+
+```sql
+CREATE TABLE price(a integer PRIMARY KEY, b integer);
+INSERT INTO price VALUES (1,2);
+CREATE SEQUENCE ticket0 AS integer START 7 INCREMENT 3 CACHE 4;
+SELECT 'ticket0'::regclass::oid;
+SELECT nextval('ticket0');
+
+SELECT start_value,increment_by,cache_size,last_value
+FROM pg_sequences WHERE sequencename='ticket0';
+SELECT last_value FROM pg_sequences WHERE sequencename='no_ticket';
+SELECT count(*) FROM pg_sequences;
+SELECT pg_sequence_last_value('ticket0');
+SELECT pg_sequence_last_value(<oid>::oid);
+SELECT last_value FROM ticket0;
+SELECT seqstart,seqincrement,seqcache FROM pg_sequence WHERE seqrelid=<oid>;
+SELECT b FROM price WHERE a=1;
+```
+
+`<oid>` 换成各库实际返回的对象编号。第一次取号返回 7，末值为 16。先测一个序列。进行批量取号与派生表测试时，临时建 `requests(id integer)`，按顺序插入 0 至 15。再建 `batch1` 和 `batch16` 两个序列，分别设置 `CACHE 1` 和 `CACHE 16`，其余使用默认值。
+
+```sql
+SELECT nextval('batch1') FROM requests;
+SELECT * FROM (SELECT id+2 AS n FROM requests) q LIMIT 1;
+SELECT * FROM (SELECT id+2 AS n FROM requests) q LIMIT 0;
+SELECT nextval('batch16') FROM requests;
+```
+
+每个批量取号序列的 41 次请求共返回 656 个号码。删掉上述两个序列和 `requests`，再按 `ticket0` 的定义创建 `ticket1` 到 `ticket96`，重复第一组查询，无需再次调用 `nextval`。没有测量并发吞吐或真实磁盘的写入延迟。[多连接正确性和重启](test-report.md#sequence-cache-20261225)
+
 <a id="sequence-view-20261225"></a>
 
 ## 2026-12-25 · 按编号查序列设置
