@@ -1,6 +1,17 @@
 # 更新日志
 
 <details>
+<summary>部分联表查询只需读取一次右表 · 2026-12-25</summary>
+
+在这次测试中，左表有 64 行，右边的子查询只读取一列文字。以前要读 64 次右表，现在读一次就够了。
+
+也修复了两处查询错误。复制订单日期时会保留原日期。没有订单时，依赖订单编号的子查询不会再白白用掉一个序列号。
+
+[查询示例](docs/MANUAL.md#lateral-columns-20261225) · [测试结果](docs/test-report.md#lateral-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#lateral-20261225)
+
+</details>
+
+<details>
 <summary>可以一次查出连续几个货架的库存了 · 2026-12-25</summary>
 
 `stock[2:3]` 会取出第二、第三个货架的库存。也可以把起点和终点存在表里，每行按自己的范围查询。
@@ -19,17 +30,6 @@
 **升级提醒**　修复了部分新表写不进大数组的问题。旧表如果遇到 `58030`，请先看[旧表处理说明](docs/test-report.md#array-update-20261225)。
 
 [库存示例](docs/MANUAL.md#array-update-20261225) · [更新耗时](docs/performance-report-2026-10-30.md#array-update-20261225)
-
-</details>
-
-<details>
-<summary>保存订单时可以逐项检查件数了 · 2026-12-25</summary>
-
-现在能把一笔订单里各商品的件数存进同一列。设置件数必须大于零后，写入 `{4,0}` 会报错，原来的数据保持不变。用二进制文件导入时也会检查每一项。
-
-**升级提醒**　如果旧版触发器调用了 `inventory.change_qty()` 这类带模式名的函数，请核对它是否生效。旧版可能没有保存这次调用，受影响的触发器需要重建。
-
-[订单示例](docs/MANUAL.md#stored-domain-elements-20261225) · [测试结果](docs/test-report.md#stored-domain-elements-20261225) · [读写耗时](docs/performance-report-2026-10-30.md#stored-domain-elements-20261225)
 
 </details>
 

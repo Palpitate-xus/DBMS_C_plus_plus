@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · LATERAL 子查询需要读几次
+
+[PostgreSQL 的执行计划](https://www.postgresql.org/docs/18/using-explain.html)展示了如何把内表结果保存起来供多次读取。[SQLite](https://www.sqlite.org/eqp.html#subqueries)区分需要外层值的子查询和可以独立求值的子查询。[DuckDB](https://duckdb.org/2023/05/26/correlated-subqueries-in-sql)介绍了如何把相关子查询改写为联表查询。
+
+本库按列实际来自哪张表来判断。左边是单表，右边只取普通列时，独立的右表可以只读一次。如果还要输出左表的列，就逐行填入左表的原值。没有内表且只取左表列时，部分简单查询可以直接从左表返回结果。排序用的列可能和输出别名冲突时，保留两边各自的列。带关联筛选、锁定、抽样或函数调用的子查询不套用这项优化。
+
+`QRY-02`、`QRY-03` 和 `PROTO-04` 保持部分实现。空表下避免调用函数的修复只覆盖已验证的相关表达式。直接用 `SELECT last_value,is_called FROM lseq` 读序列仍报 `42P01`，记在 `CAT-15`。本次未改动序列的会话状态。[测试结果](test-report.md#lateral-20261225) · [耗时和复测方法](performance-report-2026-10-30.md#lateral-20261225)
+
 ## 2026-12-25 · 数组切片、排序和查询结果的来源
 
 [PostgreSQL 的切片](https://www.postgresql.org/docs/18/arrays.html#ARRAYS-ACCESSING)使用数组自身的下界。只要有切片，其他维度的单个下标也表示一段范围。[DuckDB 的列表](https://duckdb.org/docs/current/sql/functions/list)允许用负数从末尾计数。[SQLite 的 JSON 路径](https://www.sqlite.org/json1.html#path_arguments)从 0 开始。这里按 PostgreSQL 处理，保留原数组的实际下界进行计算，非空切片结果的每一维从 1 开始。

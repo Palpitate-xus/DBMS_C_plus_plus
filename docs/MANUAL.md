@@ -44,6 +44,17 @@ CROSS JOIN LATERAL (SELECT a.label FROM labels AS a) AS q;
 
 两种写法都能用 `q.label` 读取结果。实际业务中建议用不同的别名，让读代码的人一眼看出列来自哪张表。
 
+如果想让子查询返回订单的全部列，可以写 `a.*`。下面的子查询没有自己的 `FROM`，所以 `a` 指向左边的订单表。
+
+```sql
+SELECT q.id, q.label
+FROM orders AS a
+CROSS JOIN LATERAL (SELECT a.*) AS q;
+-- 7   order
+```
+
+如果只需要订单本身，直接写 `SELECT id, label FROM orders` 更简单。需要在子查询里引用当前订单时，再用 `LATERAL`。
+
 <a id="array-update-20261225"></a>
 
 ## 只改数组中的一项或连续几项
