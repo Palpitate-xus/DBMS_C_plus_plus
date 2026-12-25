@@ -46760,14 +46760,22 @@ std::vector<std::string> StorageEngine::queryInformationSchema(
 
 std::shared_ptr<const analyzed_statistics::Column> StorageEngine::getAnalyzedColumnStatistics(
     const std::string& dbname, const std::string& table, const std::string& column) const {
+    return getAnalyzedColumnStatisticsBatch(dbname, table, {column}).front();
+}
+
+std::vector<std::shared_ptr<const analyzed_statistics::Column>> StorageEngine::getAnalyzedColumnStatisticsBatch(
+        const std::string& dbname, const std::string& table, const std::vector<std::string>& columns) const {
+    using Lease = std::shared_ptr<const analyzed_statistics::Column>;
+    std::vector<Lease> result(columns.size());
+    if (columns.empty()) return result;
     const auto ownership = catalogReadOwnership(dbname);
-    if (!ownership.mayReadCurrentFiles) return {};
+    if (!ownership.mayReadCurrentFiles) return result;
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     try {
         if (!analyzedStatisticsReadCache_)
             analyzedStatisticsReadCache_ = std::make_unique<analyzed_statistics::ReadCache>();
         const auto snapshot = analyzedStatisticsReadCache_->snapshot(dbPath(dbname)/".analyzed_statistics");
-        if (!snapshot) return {};
+        if (!snapshot) return result;
         auto logical = CatalogService::logicalName(table);
         const auto* session = currentSession();
         if (session) {
@@ -46781,52 +46789,71 @@ std::shared_ptr<const analyzed_statistics::Column> StorageEngine::getAnalyzedCol
             !ownership.writeTransaction && !catalogService_->has(dbname),
             [&] { return catalogService_->acquire(dbname); });
         const auto space = catalog->getNamespaceByName(logical.schema.empty()?"public":logical.schema);
-        if (!space) return {};
+        if (!space) return result;
         const auto relation = catalog->getClassByName(logical.name, space->oid);
         if (!relation || (relation->relkind != 'r' && relation->relkind != 'm') || relation->relrowsecurity)
-            return {};
-        const auto attribute = catalog->getAttribute(relation->oid, column);
-        if (!attribute || attribute->attisdropped || attribute->attnum <= 0 || attribute->attstattarget == 0)
-            return {};
-        const auto found = snapshot->columns.find({relation->oid, attribute->attnum, false});
-        if (found == snapshot->columns.end()) return {};
-        const auto& statistics = found->second;
-        // Only genuine builtin scalar declarations are currently consumed by
-        // these scan estimates. Domain, compound and extension roles retain
-        // their existing estimators instead of borrowing a basename's codec.
-        const auto declaration = catalog->getType(attribute->atttypid);
-        const auto& builtins = CatalogManager::builtinTypeRows();
-        if (!declaration || declaration->typnamespace != 11 || declaration->typtype != 'b' ||
-            std::none_of(builtins.begin(), builtins.end(), [&](const auto& row) {
-                return row.oid == declaration->oid && row.typnamespace == 11 &&
-                    row.typname == declaration->typname && row.typtype == declaration->typtype;
-            }) || !statistics.attributeType || statistics.attributeType->kind != DatumKind::Scalar ||
-            statistics.attributeType->actualOid != attribute->atttypid ||
-            statistics.attributeType->codecOid != attribute->atttypid ||
-            statistics.attributeType->effectiveTypeMod != attribute->atttypmod ||
-            statistics.collation != attribute->attcollation ||
-            statistics.target != (attribute->attstattarget < 0 ? 100 : attribute->attstattarget))
-            return {};
-        const auto operators = analyzed_statistics::capture_detail::scalarOperators(attribute->atttypid);
-        if (!operators.first) return {};
-        for (const auto& slot : statistics.slots) {
-            if ((slot.kind == analyzed_statistics::Kind::MostCommon && slot.comparisonOperator != operators.first) ||
-                (slot.kind == analyzed_statistics::Kind::Histogram && slot.comparisonOperator != operators.second) ||
-                slot.collation != statistics.collation) return {};
+            return result;
+        // Validate each attribute independently. A grant on one column must
+        // never expose another column's distribution to a cost estimate.
+        const auto eligible = [&](const std::string& column) -> const analyzed_statistics::Column* {
+            const auto attribute = catalog->getAttribute(relation->oid, column);
+            if (!attribute || attribute->attisdropped || attribute->attnum <= 0 || attribute->attstattarget == 0)
+                return {};
+            const auto found = snapshot->columns.find({relation->oid, attribute->attnum, false});
+            if (found == snapshot->columns.end()) return {};
+            const auto& statistics = found->second;
+            // Only genuine builtin scalar declarations are currently consumed by
+            // these scan estimates. Domain, compound and extension roles retain
+            // their existing estimators instead of borrowing a basename's codec.
+            const auto declaration = catalog->getType(attribute->atttypid);
+            const auto& builtins = CatalogManager::builtinTypeRows();
+            if (!declaration || declaration->typnamespace != 11 || declaration->typtype != 'b' ||
+                std::none_of(builtins.begin(), builtins.end(), [&](const auto& row) {
+                    return row.oid == declaration->oid && row.typnamespace == 11 &&
+                        row.typname == declaration->typname && row.typtype == declaration->typtype;
+                }) || !statistics.attributeType || statistics.attributeType->kind != DatumKind::Scalar ||
+                statistics.attributeType->actualOid != attribute->atttypid ||
+                statistics.attributeType->codecOid != attribute->atttypid ||
+                statistics.attributeType->effectiveTypeMod != attribute->atttypmod ||
+                statistics.collation != attribute->attcollation ||
+                statistics.target != (attribute->attstattarget < 0 ? 100 : attribute->attstattarget))
+                return {};
+            const auto operators = analyzed_statistics::capture_detail::scalarOperators(attribute->atttypid);
+            if (!operators.first) return {};
+            for (const auto& slot : statistics.slots) {
+                if ((slot.kind == analyzed_statistics::Kind::MostCommon && slot.comparisonOperator != operators.first) ||
+                    (slot.kind == analyzed_statistics::Kind::Histogram && slot.comparisonOperator != operators.second) ||
+                    slot.collation != statistics.collation) return {};
+            }
+            if (session && !sessionIsAdmin(*session) && !hasColumnPermission(dbname, table,
+                    effectiveSessionRole(*session), TablePrivilege::Select, {column})) return {};
+            return &statistics;
+        };
+        std::optional<uint64_t> digest;
+        uint64_t physical = 0;
+        for (size_t i = 0; i < columns.size(); ++i) {
+            if (i) checkForQueryInterrupt();
+            const auto* statistics = eligible(columns[i]);
+            if (!statistics) continue;
+            // Defer table I/O until the first eligible column, and keep the
+            // read ownership and cache lock through every identity check.
+            if (!digest) {
+                const auto schema = getTableSchema(dbname, table);
+                if (!schema.len() || schema.partitionType != TableSchema::PartitionType::None) return result;
+                physical = schema.physicalRelationId;
+                digest = analyzedStatisticsReadCache_->schemaDigest(schemaPath(dbname, table));
+                if (!digest) return result;
+            }
+            if (statistics->matchesRelation(physical, *digest))
+                result[i] = Lease(snapshot, statistics);
         }
-        if (session && !sessionIsAdmin(*session) && !hasColumnPermission(dbname, table,
-                effectiveSessionRole(*session), TablePrivilege::Select, {column})) return {};
-        const auto schema = getTableSchema(dbname, table);
-        if (!schema.len() || schema.partitionType != TableSchema::PartitionType::None) return {};
-        const auto digest = analyzedStatisticsReadCache_->schemaDigest(schemaPath(dbname, table));
-        if (!digest || !statistics.matchesRelation(schema.physicalRelationId, *digest)) return {};
-        return std::shared_ptr<const analyzed_statistics::Column>(snapshot, &statistics);
+        return result;
     } catch (const DbError& error) {
         // Optional cost evidence cannot turn corrupt/missing statistics into
         // a new SQL input-analysis phase. Cancellation and other errors keep
         // their existing owners. pg_stats still reports its strict read error.
         if (error.sqlState() == "58030" || error.sqlState() == "XX001" ||
-            error.sqlState() == "54000" || error.sqlState() == "55P03") return {};
+            error.sqlState() == "54000" || error.sqlState() == "55P03") return std::vector<Lease>(columns.size());
         throw;
     }
 }

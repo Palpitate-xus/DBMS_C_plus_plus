@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack
 from pathlib import Path
+import json
 import socket
 import struct
 import sys
@@ -197,6 +198,36 @@ def check(wire, peer, reference):
 CHOICE = "SELECT count(*) AS n FROM deliveries WHERE id BETWEEN 100 AND 800 AND ticket=725"
 
 
+def check_estimate(wire, sql, column, candidates):
+    def output(options):
+        frames = wire.send_statements(f"EXPLAIN {options} {sql}")
+        rows, state, error, _, tag = runner.decode_wire_result(frames)
+        assert state is None and tag == "EXPLAIN", (sql, state, error, tag)
+        return "\n".join(row[0] for row in rows)
+
+    def nodes(node):
+        yield node
+        for child in node.get("children", []):
+            yield from nodes(child)
+
+    kind = "IntegerPrimaryKeyRange" if column == "id" else "IntegerSecondaryIndexKeys"
+    plan = json.loads(output("(FORMAT JSON)"))["plan"]
+    scan, = (n for n in nodes(plan) if n["nodeType"] == kind)
+    assert scan["keyColumn"] == column and scan["cost"] > 0, plan
+    assert "usedSecondaryKeys" not in scan and "usedPrimaryKeyRange" not in scan, plan
+    assert abs(scan["rows"] - candidates) <= (1 if candidates > 1 else 0), plan
+    count, = (n for n in nodes(plan) if n["nodeType"] == "StoredCount")
+    assert count["rows"] == plan["rows"] == 1, plan
+    text = output("")
+    line, = (line for line in text.splitlines() if kind in line)
+    assert f"keyColumn={column}" in line and "used" not in line, text
+    assert f'cost={scan["cost"]}  rows={scan["rows"]}' in line, text
+    actual = json.loads(output("(ANALYZE,TIMING OFF,FORMAT JSON)"))["plan"]
+    measured, = (n for n in nodes(actual) if n["nodeType"] == kind)
+    assert measured["rows"] == scan["rows"] and measured["cost"] == scan["cost"], actual
+    assert measured["actualRows"] == candidates and actual["actualRows"] == 1, actual
+
+
 def competing_indexes(wire, peer, reference):
     wire.command("CREATE TABLE deliveries(id integer PRIMARY KEY, region integer, ticket integer)", "CREATE TABLE")
     for start in range(0, 2048, 128):
@@ -226,6 +257,10 @@ def competing_indexes(wire, peer, reference):
     # matches half the table, so the range still visits fewer rows.
     condition = "region=1 AND ticket BETWEEN 680 AND 1060"
     verify(prefix + condition, 190, "ticket", 381)
+    if not reference:
+        check_estimate(wire, CHOICE, "ticket", 1)
+        check_estimate(wire, prefix + condition, "ticket", 381)
+        check_estimate(wire, prefix + "id=425 AND ticket=725", "id", 1)
     verify(prefix + "region=1 AND (ticket<306 OR ticket>=2344)", 5, "ticket", 10)
     verify("SELECT count(*) FILTER (WHERE ticket=725) AS n FROM deliveries "
            "WHERE id BETWEEN 100 AND 800", 1, "ticket", 1)
@@ -266,6 +301,7 @@ def changed_distribution(wire, reference):
         if not reference:
             plan = explain(wire, CHOICE)
             assert "usedPrimaryKeyRange=true" in plan and "heapRowsFetched=701," in plan, plan
+            check_estimate(wire, CHOICE, "id", 701)
 
 
 def recovery(wire, server):

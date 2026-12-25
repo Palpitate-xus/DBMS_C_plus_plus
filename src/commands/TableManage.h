@@ -669,6 +669,10 @@ public:
     // validation. Returned columns own their immutable decoded generation.
     std::shared_ptr<const analyzed_statistics::Column> getAnalyzedColumnStatistics(
         const std::string& dbname, const std::string& table, const std::string& column) const;
+    // One immutable statistics generation per lookup. Results correspond
+    // to the requested columns in order, with null for unavailable evidence.
+    std::vector<std::shared_ptr<const analyzed_statistics::Column>> getAnalyzedColumnStatisticsBatch(
+        const std::string& dbname, const std::string& table, const std::vector<std::string>& columns) const;
     // Canonicalize a tsvector literal (used by to_tsvector and insert paths).
     bool normalizeTsVectorText(const std::string& in, std::string& out) const;
     // ---- PL/pgSQL support (helpers for the plpgsql interpreter) ----

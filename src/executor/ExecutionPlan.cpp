@@ -7057,6 +7057,11 @@ struct SecondaryKeyPageSpec {
     bool truncated = false;
 };
 
+struct CostEstimate {
+    double rows = 0;
+    double cost = 0;
+};
+
 class IntegerKeyReadOp final : public Operator {
     StorageEngine* engine_;
     std::string database_;
@@ -7076,7 +7081,8 @@ class IntegerKeyReadOp final : public Operator {
     size_t lookupKeys_ = 0;
     std::optional<OrderedPrimaryKeyReadPage> page_;
     size_t position_ = 0, indexEntries_ = 0, indexNodesVisited_ = 0, heapRows_ = 0;
-    bool fallbackOpen_ = false, usedPage_ = false, orderedIndex_ = false;
+    std::optional<CostEstimate> estimate_;
+    bool attempted_ = false, fallbackOpen_ = false, usedPage_ = false, orderedIndex_ = false;
     int64_t lastRid_ = 0;
     std::vector<bool> lastNulls_;
     bool readsSecondaryKeys() const { return !secondaryKeys_.empty() || !secondaryRanges_.empty(); }
@@ -7099,6 +7105,8 @@ public:
         secondaryPage_ = std::move(page);
     }
     Operator* heapFallback() const { return fallback_.get(); }
+    void setEstimate(std::optional<CostEstimate> estimate) { estimate_ = estimate; }
+    const std::optional<CostEstimate>& estimate() const { return estimate_; }
     bool completePrimaryRange() const { return completeRange_; }
     bool hasIndexRows() const { return page_.has_value(); }
     const std::vector<bool>& storedNulls() const { return lastNulls_; }
@@ -7112,6 +7120,7 @@ public:
         OpenInstrument instrument(this);
         clearError();
         close();
+        attempted_ = true;
         usedPage_ = orderedIndex_ = false;
         indexEntries_ = indexNodesVisited_ = heapRows_ = 0;
         const auto read = [&](bool descending) {
@@ -7222,6 +7231,7 @@ public:
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         const char* used = readsSecondaryKeys() ? "usedSecondaryKeys" :
             (completeRange_ ? "usedPrimaryKeyRange" : "usedPrimaryKeyPage");
+        if (!attempted_) return {{"keyColumn", schema_.cols[keyColumn_].dataName}};
         if (!usedPage_) return {{used, "false"}};
         std::map<std::string, std::string> attributes{{used, "true"},
             {"orderedIndex", orderedIndex_ ? "true" : "false"}, {"indexEntries", std::to_string(indexEntries_)},
@@ -9364,11 +9374,23 @@ static std::optional<GroupedPrimaryKeyRead> groupedPrimaryKeyRead(
     return GroupedPrimaryKeyRead{key->columnOrdinal, std::nullopt, std::move(*bounds)};
 }
 
+struct AggregatePrimaryRead {
+    size_t column;
+    IntegerPageBounds bounds;
+    std::optional<CostEstimate> estimate;
+    bool broad = false;
+    bool point() const {
+        const auto& ranges = bounds.ranges->intervals;
+        return ranges.size() == 1 && ranges.front().first == ranges.front().second;
+    }
+};
+
 struct SecondaryKeyRead {
     size_t column;
     std::vector<int64_t> keys;
     std::vector<IntegerInterval> ranges;
     std::optional<SecondaryKeyPageSpec> page = std::nullopt;
+    std::optional<CostEstimate> estimate = std::nullopt;
 };
 
 static std::vector<int64_t> enumerateSecondaryKeys(const std::vector<IntegerInterval>& intervals,
@@ -9422,10 +9444,15 @@ static std::optional<double> integerRangeFraction(const Column& field,
         });
 }
 
-static std::optional<double> secondaryKeyCost(StorageEngine& engine, const std::string& database,
-        const TableSchema& schema, const SecondaryKeyRead& read) {
+static std::optional<CostEstimate> integerScanCost(double rows, size_t seeks) {
+    const double cost = QueryPlanner::costScan("index_scan", rows + seeks, 0);
+    if (!std::isfinite(cost)) return {};
+    return CostEstimate{rows, cost};
+}
+
+static std::optional<CostEstimate> secondaryKeyCost(const TableSchema& schema, const SecondaryKeyRead& read,
+        const std::shared_ptr<const analyzed_statistics::Column>& stats) {
     const auto& field = schema.cols[read.column];
-    const auto stats = engine.getAnalyzedColumnStatistics(database, schema.tablename, field.dataName);
     if (!stats || stats->totalRows <= 0) return {};
     // The bounded key list for an ordered page may be only a prefix.
     // Cost the full intervals, never just the first enumerated keys. The
@@ -9434,7 +9461,7 @@ static std::optional<double> secondaryKeyCost(StorageEngine& engine, const std::
         if (read.ranges.empty()) return {};
         const auto fraction = integerRangeFraction(field, *stats, read.ranges);
         if (!fraction) return {};
-        return QueryPlanner::costScan("index_scan", *fraction * stats->totalRows + read.ranges.size(), 0);
+        return integerScanCost(*fraction * stats->totalRows, read.ranges.size());
     }
     double fraction = 0;
     for (const auto key : read.keys) {
@@ -9445,12 +9472,12 @@ static std::optional<double> secondaryKeyCost(StorageEngine& engine, const std::
     }
     const double matches = std::min(1.0, fraction) * stats->totalRows;
     // Charge one probe per distinct key in addition to estimated heap visits.
-    return QueryPlanner::costScan("index_scan", matches + read.keys.size(), 0);
+    return integerScanCost(matches, read.keys.size());
 }
 
 static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, const std::string& database,
         const TableSchema& schema, IntegerRestrictions columns, std::optional<SecondaryKeyPageSpec> page = {},
-        std::optional<double> primaryCost = {}) {
+        AggregatePrimaryRead* primary = nullptr) {
     std::optional<std::vector<StorageEngine::IndexMetadata>> indexes;
     std::vector<SecondaryKeyRead> choices;
     for (auto& [ordinal, values] : columns) {
@@ -9473,16 +9500,40 @@ static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, c
                                ordered ? std::move(page) : std::nullopt});
         }
     }
-    if (choices.empty()) return {};
-    if (!primaryCost && choices.size() == 1) return std::move(choices.front());
+    // Keep the single secondary path free of extra catalog reads. When
+    // comparing scans, read all candidate columns from the same generation.
+    if (!primary && choices.empty()) return {};
+    if (!primary && choices.size() == 1) return std::move(choices.front());
+    std::vector<std::string> names;
+    for (const auto& choice : choices) names.push_back(schema.cols[choice.column].dataName);
+    if (primary) names.push_back(schema.cols[primary->column].dataName);
+    const auto stats = engine.getAnalyzedColumnStatisticsBatch(database, schema.tablename, names);
+    std::optional<double> primaryCost;
+    if (primary) {
+        const auto& evidence = stats.back();
+        if (!evidence || evidence->totalRows <= 0) return {};
+        const auto& ranges = primary->bounds.ranges->intervals;
+        const auto fraction = integerRangeFraction(schema.cols[primary->column], *evidence, ranges);
+        if (!fraction) return {};
+        // Broad primary ranges were never eligible for the heap shortcut.
+        if (*fraction >= 0.5) {
+            primary->broad = true;
+            if (choices.empty()) return {};
+            if (choices.size() == 1) return std::move(choices.front());
+        } else {
+            primary->estimate = integerScanCost(*fraction * evidence->totalRows, ranges.size());
+            if (!primary->estimate || choices.empty()) return {};
+            primaryCost = primary->estimate->cost;
+        }
+    }
 
     // Compare like estimates only. Without statistics for all candidates,
     // prefer fewer seeks and let the reader check actual page coverage.
     auto best = choices.begin();
     double bestCost = std::numeric_limits<double>::infinity();
     for (auto it = choices.begin(); it != choices.end(); ++it) {
-        const auto cost = secondaryKeyCost(engine, database, schema, *it);
-        if (!cost || !std::isfinite(*cost)) {
+        it->estimate = secondaryKeyCost(schema, *it, stats[it - choices.begin()]);
+        if (!it->estimate) {
             if (primaryCost) return {};
             best = std::min_element(choices.begin(), choices.end(), [](const auto& a, const auto& b) {
                 if (a.keys.empty() != b.keys.empty()) return !a.keys.empty();
@@ -9490,9 +9541,9 @@ static std::optional<SecondaryKeyRead> secondaryKeyRead(StorageEngine& engine, c
             });
             break;
         }
-        if (*cost < bestCost) {
+        if (it->estimate->cost < bestCost) {
             best = it;
-            bestCost = *cost;
+            bestCost = it->estimate->cost;
         }
     }
     if (primaryCost && bestCost >= *primaryCost) return {};
@@ -9620,14 +9671,8 @@ static IntegerRestrictions aggregateKeyRestrictions(const StoredPredicates& wher
     return required;
 }
 
-struct AggregatePrimaryRead {
-    size_t column;
-    IntegerPageBounds bounds;
-    std::optional<double> cost;
-};
-
-static std::optional<AggregatePrimaryRead> aggregatePrimaryRead(StorageEngine& engine,
-        const std::string& database, const TableSchema& schema, IntegerRestrictions& required) {
+static std::optional<AggregatePrimaryRead> aggregatePrimaryRead(
+        const TableSchema& schema, IntegerRestrictions& required) {
     const auto key = primary_key_index::singleKeyColumn(schema);
     if (!key || *key >= schema.len()) return {};
     auto restriction = required.extract(*key);
@@ -9638,20 +9683,7 @@ static std::optional<AggregatePrimaryRead> aggregatePrimaryRead(StorageEngine& e
     AggregatePrimaryRead read{*key, {}, {}};
     read.bounds.intersect(std::move(restriction.mapped()));
     if (!read.bounds.applyRanges(schema, *key) || !read.bounds.bounded()) return {};
-    const auto& intervals = read.bounds.ranges->intervals;
-    if (intervals.empty()) return {};
-    // A primary key point needs at most one heap visit. Without usable
-    // statistics prefer the primary range and let storage check page coverage.
-    if (intervals.size() == 1 && intervals.front().first == intervals.front().second) return read;
-    const auto stats = engine.getAnalyzedColumnStatistics(database, schema.tablename, column.dataName);
-    if (!stats || stats->totalRows <= 0) return read;
-    const auto fraction = integerRangeFraction(column, *stats, intervals);
-    if (!fraction) return read;
-    if (*fraction >= 0.5) return {};
-    if (!required.empty()) {
-        const double cost = QueryPlanner::costScan("index_scan", *fraction * stats->totalRows + intervals.size(), 0);
-        if (std::isfinite(cost)) read.cost = cost;
-    }
+    if (read.bounds.ranges->intervals.empty()) return {};
     return read;
 }
 
@@ -9666,19 +9698,26 @@ static std::unique_ptr<IntegerKeyReadOp> aggregateKeyRead(StorageEngine& engine,
     for (const auto& aggregate : aggregates)
         if (aggregate.input) projected[aggregate.input->ordinal] = true;
 
-    auto primary = aggregatePrimaryRead(engine, database, schema, required);
+    auto primary = aggregatePrimaryRead(schema, required);
     std::optional<SecondaryKeyRead> read;
-    if (!primary || primary->cost)
-        read = secondaryKeyRead(engine, database, schema, std::move(required), {},
-                                primary ? primary->cost : std::nullopt);
+    // A primary point needs at most one heap visit, regardless of statistics.
+    if (primary && primary->point())
+        primary->estimate = integerScanCost(1, 1);
+    else
+        read = secondaryKeyRead(engine, database, schema, std::move(required), {}, primary ? &*primary : nullptr);
     // Both paths fetch candidates only. Recheck WHERE and every FILTER.
-    if (primary && !read)
-        return std::make_unique<IntegerKeyReadOp>(&engine, database, schema, primary->column,
+    if (primary && !primary->broad && !read) {
+        auto lookup = std::make_unique<IntegerKeyReadOp>(&engine, database, schema, primary->column,
             std::numeric_limits<size_t>::max(), false, std::move(primary->bounds),
             std::move(source), projected, true);
+        lookup->setEstimate(primary->estimate);
+        return lookup;
+    }
     if (!read) return {};
-    return std::make_unique<IntegerKeyReadOp>(&engine, database, schema, read->column,
+    auto lookup = std::make_unique<IntegerKeyReadOp>(&engine, database, schema, read->column,
         std::move(read->keys), std::move(read->ranges), std::move(source), projected);
+    lookup->setEstimate(read->estimate);
+    return lookup;
 }
 
 static std::optional<SecondaryKeyRead> groupedSecondaryKeyRead(StorageEngine& engine,
@@ -10756,9 +10795,11 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
                 if (!state->groupSets.empty())
                     state->projectedPhysicalColumns =
                         storedGroupingColumns(*select, sourceSchema, state->sourceOrdinal, &state->groupKeys);
-                source = std::make_unique<IntegerKeyReadOp>(engine, dbname, sourceSchema, read->column,
+                auto lookup = std::make_unique<IntegerKeyReadOp>(engine, dbname, sourceSchema, read->column,
                     std::move(read->keys), std::move(read->ranges), std::move(source),
                     state->projectedPhysicalColumns, std::move(read->page));
+                lookup->setEstimate(read->estimate);
+                source = std::move(lookup);
                 secondaryFallback = heap;
             }
         }
@@ -18828,12 +18869,16 @@ static std::optional<size_t> chooseEqualityIndexCondition(
     size_t analyzedRows=0;
     double analyzedPopulation=0;
     std::map<std::string,std::shared_ptr<const analyzed_statistics::Column>> typed;
+    std::vector<std::string> names;
     for (const auto position : candidates) {
         const auto& name=context.conds[position].colName;
-        if (isSingleColumnPrimaryKey(table,name)) continue;
-        const auto entry=typed.emplace(name,nullptr);
-        if(entry.second)entry.first->second=engine->getAnalyzedColumnStatistics(context.dbname,context.tablename,name);
-        if(!analyzedPopulation && entry.first->second)analyzedPopulation=entry.first->second->totalRows;
+        if (!isSingleColumnPrimaryKey(table,name) && typed.emplace(name,nullptr).second)
+            names.push_back(name);
+    }
+    const auto evidence=engine->getAnalyzedColumnStatisticsBatch(context.dbname,context.tablename,names);
+    for (size_t i=0;i<names.size();++i) {
+        typed.at(names[i])=evidence[i];
+        if(!analyzedPopulation && evidence[i])analyzedPopulation=evidence[i]->totalRows;
     }
     if(!analyzedPopulation) {
         if(!engine->tryGetTableRowCount(context.dbname,context.tablename,analyzedRows) || !analyzedRows)
@@ -19815,10 +19860,16 @@ OpPtr QueryPlanner::buildJoinPlan(StorageEngine* engine, const std::string& dbna
 // EXPLAIN with cost estimation
 // ========================================================================
 
-struct CostEstimate {
-    double rows = 0;
-    double cost = 0;
-};
+static void estimatePreparedNode(const Operator* op, CostEstimate& est) {
+    if (const auto* scan = dynamic_cast<const IntegerKeyReadOp*>(op); scan && scan->estimate()) {
+        // Its child describes the heap fallback, not an additional scan.
+        est = *scan->estimate();
+        est.rows = std::max(1.0, std::round(est.rows));
+        return;
+    }
+    est.cost += est.rows * 0.1;
+    if (dynamic_cast<const PreparedStoredAggregateOp*>(op)) est.rows = 1;
+}
 
 // Numeric-aware comparison for histogram bucketing (text compare falls back
 // to lexicographic, which is correct for ISO dates and zero-padded numbers).
@@ -20128,10 +20179,16 @@ static double estimateEqualityIndexRows(StorageEngine* engine,const std::string&
     return statistics.cardinality?std::max(1.0,rows/statistics.cardinality):fallback;
 }
 
+// Costs can exceed the integer display range even for a valid row count.
+static std::string explainInteger(double value) {
+    if (!(value > 0)) return "0";
+    return std::to_string(static_cast<int>(std::min(value, double(std::numeric_limits<int>::max()))));
+}
+
 static std::string costRowsStr(const CostEstimate& est, const QueryPlanner::ExplainOptions& opts) {
     if (!opts.costs) return "";
-    return "  cost=" + std::to_string(static_cast<int>(est.cost)) +
-           "  rows=" + std::to_string(static_cast<int>(est.rows));
+    return "  cost=" + explainInteger(est.cost) +
+           "  rows=" + explainInteger(est.rows);
 }
 
 // Append EXPLAIN ANALYZE actuals to the last emitted plan line: PG-style
@@ -20193,7 +20250,7 @@ static CostEstimate explainOp(Operator* op, int indent,
             const auto estimate = explainOp(child, indent + 1, engine, dbname, out, opts);
             est.rows += estimate.rows; est.cost += estimate.cost;
         }
-        est.cost += est.rows * 0.1;
+        estimatePreparedNode(op, est);
         out += prefix + name;
         const auto attributes=op->preparedPlanAttributes();
         if(!attributes.empty()) {
@@ -20508,8 +20565,8 @@ static std::string jsonEscape(const std::string& s) {
 
 static std::string jsonCostRows(const CostEstimate& est, const QueryPlanner::ExplainOptions& opts) {
     if (!opts.costs) return "";
-    return "\"cost\":" + std::to_string(static_cast<int>(est.cost)) + ","
-         + "\"rows\":" + std::to_string(static_cast<int>(est.rows)) + ",";
+    return "\"cost\":" + explainInteger(est.cost) + ","
+         + "\"rows\":" + explainInteger(est.rows) + ",";
 }
 
 static std::pair<std::string, CostEstimate> explainOpJson(Operator* op,
@@ -20543,7 +20600,7 @@ static std::pair<std::string, CostEstimate> explainOpJson(Operator* op,
             if (!childJson.empty()) childJson += ",";
             childJson += text; est.rows += estimate.rows; est.cost += estimate.cost;
         }
-        est.cost += est.rows * 0.1;
+        estimatePreparedNode(op, est);
         json += "\"nodeType\":\"" + jsonEscape(name) + "\"," + jsonCostRows(est, opts);
         for(const auto& field:op->preparedPlanAttributes())
             json += "\""+jsonEscape(field.first)+"\":\""+jsonEscape(field.second)+"\",";

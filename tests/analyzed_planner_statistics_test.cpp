@@ -37,6 +37,12 @@ void full(const std::string& db) {
     need(first->attributeType->actualOid==25&&first->attributeType->codecOid==25,"genuine text declaration");
     const auto again=g_engine.getAnalyzedColumnStatistics(db,"typed_cost","k");
     need(first.get()==again.get(),"same decoded owning generation reused");
+    need(g_engine.getAnalyzedColumnStatisticsBatch(db,"typed_cost",{}).empty(),"empty statistics request");
+    const auto batch=g_engine.getAnalyzedColumnStatisticsBatch(db,"typed_cost",{"n","missing","k","k"});
+    need(batch.size()==4&&batch[0]&&!batch[1]&&batch[2]==first&&batch[3]==first,
+         "mixed lookup preserves column positions, unavailable columns and duplicates");
+    need(batch[0]->attributeType->actualOid==23&&!batch[0].owner_before(batch[2])&&!batch[2].owner_before(batch[0]),
+         "integer and text share the same immutable statistics generation");
     const auto legacy=g_engine.getColumnStats(db,"typed_cost","k");
     need(legacy.mcv.empty(),"unchanged legacy parser actually loses newline MCVs");
     auto hotPlan=plan(db,"k LIKE 'hot%界'");
@@ -95,6 +101,10 @@ int main(int argc,char** argv) try {
         return peer.getAnalyzedColumnStatistics(db,"typed_cost","k");
     }).get();
     need(!foreign,"foreign active writer fence declines optional planner evidence");
+    const auto blocked=std::async(std::launch::async,[&] {
+        return peer.getAnalyzedColumnStatisticsBatch(db,"typed_cost",{"n","k"});
+    }).get();
+    need(blocked.size()==2&&!blocked[0]&&!blocked[1],"a foreign writer fences every requested column");
     need(g_engine.rollbackTransaction()==DBStatus::OK,"release actual exclusive owner");
     const auto path=g_engine.dbPath(db)/".analyzed_statistics";
     const auto original=stats::read(path);need(bool(original),"durable owned snapshot exists");
@@ -114,6 +124,8 @@ int main(int argc,char** argv) try {
         }
         need(stats::replace(path,changed)!=StatsSnapshotPublication::NotPublished,"publish actual invalid-identity control image");
         need(!g_engine.getAnalyzedColumnStatistics(db,"typed_cost","k"),"mismatched relation/column/declaration/operator declines");
+        const auto mixed=g_engine.getAnalyzedColumnStatisticsBatch(db,"typed_cost",{"k","n","k"});
+        need(mixed.size()==3&&!mixed[0]&&mixed[1]&&!mixed[2],"ineligible statistics cannot taint another column");
         need(prior->physicalRelation!=0&&prior->totalRows==320,"prior owning column survives cache replacement");
         need(stats::replace(path,*original)!=StatsSnapshotPublication::NotPublished,"restore exact typed image");
     }
