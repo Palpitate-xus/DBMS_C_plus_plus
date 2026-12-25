@@ -6,7 +6,7 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[最近一次全量测试](test-report.md#catalog-sharing-20261225)列出通过和失败的程序，也记录了用 PostgreSQL 18.6 做的对照。[查询与写入计时](performance-report-2026-10-30.md#catalog-sharing-20261225)比较库里有 1 张和 49 张业务表时的耗时。
+[最近一次全量测试](test-report.md#class-lookup-20261225)通过 2120/2144 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[表名查询计时](performance-report-2026-10-30.md#class-lookup-20261225)比较库中有 1 张和 97 张业务表时的耗时。[上一轮读写计时](performance-report-2026-10-30.md#catalog-sharing-20261225)包括主键查询、更新和插入。
 
 ## 2026-12-25 · 查看索引定义
 

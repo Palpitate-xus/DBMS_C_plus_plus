@@ -93,6 +93,8 @@ CREATE TABLE orders(shop_id integer, product_id integer,
 
 <a id="normal-oid-20261225"></a>
 
+<a id="class-lookup-20261225"></a>
+
 ## 查看表的编号
 
 数据库用对象编号（OID）标识表。可以在空库里依次执行下面的语句，比较改名前后的编号。
@@ -103,6 +105,10 @@ SELECT oid FROM pg_class WHERE relname = 'books';
 ALTER TABLE books RENAME TO titles;
 SELECT 'titles'::regclass::oid;
 ```
+
+如果多个模式里都有名为 `books` 的表，第二条语句会返回多个编号。只想查某一个模式时，可以写 `SELECT 'public.books'::regclass::oid;`。请在改名之前执行。
+
+`relname` 的类型是 `name`。用 `relname = '…'` 比较时，数据库只保留字符串开头能放进 63 字节的完整字符。写成 `relname = '…'::text` 时，比较的是完整文本。这个区别会影响超长名称的查询结果。[测试示例](test-report.md#class-lookup-20261225)
 
 两次查询应返回同一个编号。删除表后重建同名表会得到新编号。客户端如果需要识别某列来自哪张表，可以用查询结果里标注的来源表编号查找 `pg_class.oid`。
 

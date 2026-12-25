@@ -1,5 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="class-lookup-20261225"></a>
+
+## 2026-12-25 · 按名称和编号查找表
+
+[PostgreSQL 18.6 的 pg_class](https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_class.h#L158-L163) 分别按对象编号、名称与模式的组合建立唯一索引。[SQLite](https://www.sqlite.org/optoverview.html#where_clause_analysis) 将 AND 连接的条件拆开，判断哪些能用索引。[DuckDB](https://duckdb.org/docs/stable/guides/performance/indexing) 可以对单列索引使用等值和 IN 查询。
+
+本库在第一次按名称或编号读取某一版目录时建立两张内存查找表。不同模式里的同名对象会按原顺序全部保留。只有确认条件直接比较 `pg_class.relname` 和未指定类型的字符串，并且它是第一个判断时，才按名称缩小查找范围。之后仍会检查原条件。使用 OR、函数或显式类型转换时走原来的查询流程。第一次建立查找表仍要遍历目录，正在使用的每版目录都会占用额外内存。
+
+[PostgreSQL 的运算符选择规则](https://www.postgresql.org/docs/18/typeconv-oper.html)和 [name 的输入处理](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/name.c#L48-L61)解释了为什么同一串文字加上 `::text` 后比较结果会变。多项 IN 还要按[列表中常量的共同类型](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L1125-L1211)判断。本轮处理了直接比较、单项和多项文字列表、BETWEEN 及 NULLIF 的长名称。复杂表达式列表没有全面验证。
+
+`CAT-02` 和 `TYPE-21` 仍是部分实现。按名查找仅限上述条件，普通表中声明和保存 `name` 列的工作仍按[原范围暂缓](deferred-scope.md)。[测试结果](test-report.md#class-lookup-20261225) · [耗时](performance-report-2026-10-30.md#class-lookup-20261225)
+
 <a id="catalog-sharing-20261225"></a>
 
 ## 2026-12-25 · 多次查询共用同一版表结构

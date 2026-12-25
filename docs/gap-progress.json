@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Look up pg_class by name and OID and compare long NAME operands",
+      "gap_ids": ["CAT-02", "TYPE-21"],
+      "status": "partial",
+      "evidence": ["src/catalog/CatalogClassScan.h", "src/catalog/catalog.cpp", "src/catalog/SystemCatalogRows.h", "src/expression/NameComparison.h", "src/expression/ExprEvaluator.cpp", "src/expression/expr_helper.cpp", "src/parser/query_binding.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/catalog_declaration_snapshot_test.cpp", "tests/system_catalog_source_test.cpp", "tests/pg_class_lookup_protocol_e2e_test.py"],
+      "verification": ["f0df91eb passed 1222/1225 native, 4/4 frontend, 894/915 Python and 512 SQL comparisons. All 2464 long-name values and types matched PostgreSQL 18.6. Concurrent first reads, rollback, drop and recreation, and a local crash before commit passed.", "With 97 application tables, median lookup latency changed from 32.623 / 34.377 ms to 7.694 / 7.983 ms in two runs. The name filter requires a leading direct equality. Arbitrary IN expressions and stored NAME columns are outside this result."]
+    },
+    {
       "issue": "2026-12-25 Reuse immutable declarations across query binding and catalog reads",
       "gap_ids": ["CAT-02"],
       "status": "partial",

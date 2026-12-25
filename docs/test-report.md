@@ -2,6 +2,62 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="class-lookup-20261225"></a>
+
+## 2026-12-25 · 按表名查编号和比较长名称
+
+**第二轮 `f0df91eb` 通过 2120/2144 个测试程序，24 个仍失败。** 与[上次全量测试](#catalog-sharing-20261225)相比，新增的表名查询测试通过，失败程序没有变化。[原有失败清单](#index-vectors-20261225)中的 3 份 C++ 失败输出逐字节相同，21 个 Python 程序去掉随机模式名后的最后一条报错相同。测试程序数量不等于缺陷数量。
+
+| 测试程序 | 第一轮 f4a1fdc8 | 第二轮 f0df91eb |
+| --- | ---: | ---: |
+| C++ | 1221/1225 | 1222/1225 |
+| 命令行 | 4/4 | 4/4 |
+| Python | 893/915 | 894/915 |
+| 合计 | 2118/2144 | 2120/2144 |
+
+另外，512 条 SQL 在两轮中都与 PostgreSQL 18.6 对照通过。第一轮一个对照实例未能启动，该组 64 条重新启动实例后通过。第二轮全部一次通过。表中每轮每个程序只计一次，专项复测和额外对照单独记录。
+
+### 第一轮多出的两个失败
+
+- [枚举测试](../tests/enum_test.cpp)在数据库进程退出前删除数据目录，遇到目录非空。现在先检查每个测试库都不存在，进程退出后由测试框架清理。数据读写、备份和恢复断言全部保留。用 20 个独立工作目录连续运行 20 次，均通过。
+- [建议锁测试](../tests/advisory_lock_e2e_test.py)在执行 `DROP DATABASE advisory_scope` 时失败。第二轮通过。相关工作仍在[暂缓范围](deferred-scope.md)内，不能据此认定偶发失败已修复。
+
+### 查询与恢复
+
+[目录读取测试](../tests/system_catalog_source_test.cpp)的 169 项检查通过，包含条件顺序、引号转义、OR 和类型转换。[并发测试](../tests/catalog_declaration_snapshot_test.cpp)用 8 个线程同时按编号和名称查找，改名和删除后核对新旧两版目录。
+
+[协议测试](../tests/pg_class_lookup_protocol_e2e_test.py)在本库与 PostgreSQL 18.6 上都通过，覆盖普通和扩展查询、不同模式的同名表、空结果、事务回滚、删表重建及返回列的来源和类型。本库还在删表未提交时强制停机，重启后两张同名表及已提交的编号都能查到。手册中的改名示例也在两库分别运行过。
+
+全量测试后，给上述协议测试补了清理步骤。PostgreSQL 对照成功后会删除本次创建的表和模式。随后在同一 PostgreSQL 测试库连续执行两次，另在本库复测一次，均通过。使用手册中的 CMake 构建目录时，可以在项目根目录复测。
+
+```sh
+DBMS_MAIN="$PWD/build/cmake/dbms_main" python3 tests/pg_class_lookup_protocol_e2e_test.py
+```
+
+如需与 PostgreSQL 18.6 对照，请按[连接设置](../tests/compat/pg_diff_runner.py)指定独立的空测试库，执行 `python3 tests/pg_class_lookup_protocol_e2e_test.py --reference18`。
+
+额外的双连接对照交替使用两种协议。一个连接改表名 36 次，其中提交 24 次、回滚 12 次。另一个连接在每次事务结束后按名称和编号核对。每 6 次删表并同名重建一次。两个库都能查到新编号，旧编号返回空结果。
+
+### 长名称的值和类型
+
+比较 7 组接近 63 字节的字符串，包括中文、四字节字符和单引号。交换操作数顺序，分别测试不声明类型及显式转换为 `text`、`varchar`、`name` 的情况。每个结果都在普通和扩展协议下与 PostgreSQL 18.6 比较。
+
+| 表达式 | 核对结果数 | 旧版 5f1892c0 不一致 | 第二轮不一致 |
+| --- | ---: | ---: | ---: |
+| 9 种相等、大小和空值比较 | 1008 | 196 | 0 |
+| IN、NOT IN、BETWEEN、NULLIF 和 CASE 等 13 种写法 | 1456 | 504 | 0 |
+
+以上数字按返回列计数，同时检查值和类型编号。示例中，第一列返回真，第二列返回假。未声明类型的字符串按名称长度处理，显式转换为文本后则保留最后一个字符。
+
+```sql
+SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'::name =
+       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaax' AS as_name,
+       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'::name =
+       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaax'::text AS as_text;
+```
+
+[查询示例](MANUAL.md#class-lookup-20261225) · [性能对照](performance-report-2026-10-30.md#class-lookup-20261225) · [支持范围](postgresql-18-gap-audit.md#class-lookup-20261225)
+
 <a id="catalog-sharing-20261225"></a>
 
 ## 2026-12-25 · 表结构变化后，查询能否读到正确的列
