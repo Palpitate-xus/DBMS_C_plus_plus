@@ -58,10 +58,22 @@ def check_array_updates(review, sql):
     sql('UPDATE crates SET q[1]=2-id', state='23514')
     sql('UPDATE crates SET q[1]=NULL', state='23502')
     sql('SELECT q FROM crates ORDER BY id', rows=[['{7,8}'], ['{7,8}']])
+    # No other variable-length column may mask missing external storage
+    # for arrays whose elements use fixed-width storage.
+    sql('CREATE TABLE samples(id integer PRIMARY KEY, readings integer[])')
+    values = [str(i) for i in range(1, 2049)]
+    original = '{' + ','.join(values) + '}'
+    sql(f"INSERT INTO samples VALUES(1,'{original}'),(2,'{{1}}')")
+    sql('UPDATE samples SET readings[2048]=91 WHERE id=1')
+    values[-1] = '91'
+    saved = '{' + ','.join(values) + '}'
+    sql('UPDATE samples SET readings[2048]=92 WHERE id=2')
+    sql('SELECT readings FROM samples WHERE id=1', rows=[[saved]])
     sql('CHECKPOINT')
     sql('UPDATE crates SET q[4]=9 WHERE id=1')
     sql('BEGIN', ready=b'T')
     sql('UPDATE crates SET q[2]=99 WHERE id=1', ready=b'T')
+    sql('UPDATE samples SET readings[1:2]=ARRAY[98,99]', ready=b'T')
     if review.server:
         review.runner.restart_ours_after_crash(review.server, review.client)
         review.sock = review.server['sock']
@@ -69,3 +81,6 @@ def check_array_updates(review, sql):
         sql('ROLLBACK')
     sql('SELECT q FROM crates WHERE id=1', rows=[['{7,8,NULL,9}']])
     sql('SELECT a FROM bins WHERE id=2', rows=[['[-3:3]={-1,NULL,12,9,10,NULL,100}']])
+    sql('SELECT readings FROM samples WHERE id=1', rows=[[saved]])
+    sql('SELECT readings[1],readings[2047],readings[2048] FROM samples WHERE id=2',
+        rows=[['1', None, '92']])

@@ -25363,12 +25363,9 @@ DBStatus StorageEngine::createTable(const std::string& dbname, const TableSchema
     }
     invalidateCatalogTableList(dbname);
     invalidateCatalogSchema(dbname, tbl.tablename);
-    // Create TOAST relation and index if table has variable-length columns
-    bool hasVarLen = false;
-    for (size_t i = 0; i < tbl.len(); ++i) {
-        if (tbl.cols[i].isVariableLength) { hasVarLen = true; break; }
-    }
-    if (hasVarLen) {
+    // Use the same validated schema that was written to disk. An array
+    // of fixed-width scalars becomes variable-length during validation.
+    if (tblWithVersion.hasVariableLength()) {
         // TOAST has its own fixed page/format declaration, not the user's
         // row format. Its owners must close before failed-CREATE cleanup.
         bool toastInitialized = false;
