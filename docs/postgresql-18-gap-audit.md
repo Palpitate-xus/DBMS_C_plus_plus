@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 区分索引扫描和计数结果的行数
+
+[PostgreSQL 18 的 EXPLAIN](https://www.postgresql.org/docs/18/sql-explain.html)区分节点的预计输出与执行时统计。[SQLite 的查询计划](https://www.sqlite.org/eqp.html)指出使用的索引和查找条件。[DuckDB](https://duckdb.org/docs/2.0/guides/meta/explain_analyze.html)在执行后列出各节点实际输出的行数。三者都能帮助判断查询在哪一步减少了数据量。
+
+本库比较同一张表上的多个索引时，一次读取相关列的 `ANALYZE` 统计。每列仍分别检查类型、比较操作、可见性和表的版本。统计缺失或不可用时保留原来的选择规则。没有引入跨查询的执行计划缓存。
+
+在已经估算过的整数索引路径上，文本和 JSON 计划沿用选择索引时计算的行数和代价。没有分组的 `StoredCount` 和 `StoredIntegerAggregate` 预计输出一行。运行后再报告索引是否生效。`OPT-05` 与 `OPT-16` 仍为部分实现。单独的普通索引可以跳过代价比较，多个条件的相关性、分页提前结束和分组数量还没有统一估算。计划格式也与 PostgreSQL 不同。[手册](MANUAL.md#scan-estimates-20261225) · [测试](test-report.md#scan-estimates-20261225) · [耗时](performance-report-2026-10-30.md#scan-estimates-20261225)
+
 ## 2026-12-25 · 比较多个整数索引
 
 [PostgreSQL 18](https://www.postgresql.org/docs/18/row-estimation-examples.html)分别估算常见值和直方图覆盖的行数。[SQLite](https://www.sqlite.org/queryplanner.html)在多个索引可用时利用 `ANALYZE` 结果判断哪个索引通常能把查找范围缩得更小。[DuckDB](https://duckdb.org/docs/2.0/guides/performance/indexing.html)还按估计行数限制索引扫描，并建议查看实际执行计划。
@@ -8,7 +16,7 @@
 
 带排序和行数限制的查询会保留完整范围。为旧格式索引预先列出的键最多 256 个。超过这个数量时，规划器会用原始范围估算代价。读取时仍检查全部条件，并读完排序键相同的一组记录。旧格式索引尝试完这批键后若仍找不到足够的匹配项，会改用完整扫描。
 
-`OPT-05` 仍为部分实现。这一轮改进了整数范围估算，取代了上轮仅统计落入范围的直方图分界值的办法。统计缺失时保留原先的选择规则。没有实际执行的 `EXPLAIN` 仍可能显示表的总行数，需用 `EXPLAIN ANALYZE` 核对实际取回的行数。多个条件之间的相关性、数据在物理页上的分布和其他类型仍需改进。[使用示例](MANUAL.md#index-choice-20261225) · [对照数据](performance-report-2026-10-30.md#index-choice-20261225)
+`OPT-05` 仍为部分实现。这一轮改进了整数范围估算，取代了上轮仅统计落入范围的直方图分界值的办法。统计缺失时保留原先的选择规则。这一版的 `EXPLAIN` 仍可能显示表的总行数，后续已改进[有代价估计的扫描](MANUAL.md#scan-estimates-20261225)。多个条件之间的相关性、数据在物理页上的分布和其他类型仍需改进。[使用示例](MANUAL.md#index-choice-20261225) · [对照数据](performance-report-2026-10-30.md#index-choice-20261225)
 
 ## 2026-12-25 · 按整数主键范围计数和汇总
 

@@ -2,6 +2,16 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Share ANALYZE evidence across candidate indexes and report estimated scan and aggregate rows",
+      "gap_ids": ["OPT-05", "OPT-16"],
+      "status": "partial",
+      "evidence": ["src/commands/TableManage.cpp", "src/executor/ExecutionPlan.cpp", "docs/performance-report-2026-10-30.md", "docs/test-report.md"],
+      "tests": ["tests/analyzed_planner_statistics_test.cpp", "tests/secondary_key_select_protocol_e2e_test.py", "tests/bitmap_explain_test.cpp"],
+      "verification": [
+        "Check mixed and missing attributes, immutable generations, writer exclusion, text and JSON node estimates, actual rows, reanalysis, restart and costs exceeding 32 bits. Uncosted scans and correlated predicates still need work."
+      ]
+    },
+    {
       "issue": "2026-12-25 Compare alternative integer range and point scans using typed statistics",
       "gap_ids": ["OPT-05"],
       "status": "partial",

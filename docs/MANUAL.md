@@ -4,6 +4,36 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="scan-estimates-20261225"></a>
+
+## 怎样看懂计数查询的行数
+
+同一次计数可能出现三个不同的数字。下面用一个有 16,384 张配送单的例子来说明。在空数据库里执行以下语句。
+
+```sql
+CREATE TABLE stock (id integer PRIMARY KEY, region integer, ticket integer);
+INSERT INTO stock SELECT i, i % 2, i + 300
+FROM generate_series(0, 16383) AS g(i) ORDER BY i;
+CREATE INDEX stock_region ON stock(region);
+CREATE INDEX stock_ticket ON stock(ticket);
+ANALYZE stock;
+
+EXPLAIN SELECT count(*) FROM stock WHERE region = 1 AND ticket BETWEEN 680 AND 1060;
+EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+SELECT count(*) FROM stock WHERE region = 1 AND ticket BETWEEN 680 AND 1060;
+SELECT count(*) FROM stock WHERE region = 1 AND ticket BETWEEN 680 AND 1060;
+```
+
+| 看到的数字 | 含义 |
+| --- | --- |
+| 381 | `IntegerSecondaryIndexKeys` 选择 `keyColumn=ticket`，预计读取 381 行。运行后 `heapRowsFetched` 也为 381。 |
+| 190 | 检查 `region = 1` 后有 190 行符合条件，这是最后一条查询返回的数值。 |
+| 1 | `StoredCount` 的输出只有一行。JSON 中 `rows` 是估计行数，`actualRows` 是实际输出行数。 |
+
+`EXPLAIN` 只展示计划。`EXPLAIN ANALYZE` 会执行这条查询，届时可查看 `usedSecondaryKeys` 是否为 `true`。计划中还列出了索引不可用时可以执行的全表扫描。两条路径的行数不用相加。
+
+统计信息可能过时。大量修改数据后可重新运行 `ANALYZE stock`。目前只对部分整数索引查询保留了选择索引时的估计。只有一个普通索引可用时，计划仍可能显示全表行数。[索引选择示例](#index-choice-20261225) · [性能对照](performance-report-2026-10-30.md#scan-estimates-20261225)
+
 <a id="index-choice-20261225"></a>
 
 ## 多个索引都能用时，怎样查看选了哪一个
