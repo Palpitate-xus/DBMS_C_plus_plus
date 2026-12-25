@@ -460,6 +460,19 @@ def check_primary_ranges(wire, peer, *, check_plan):
     count(point, 0)
     count(narrow, 26)
 
+    wire.command("CREATE ROLE range_reader", "CREATE ROLE")
+    wire.command("GRANT SELECT ON range_items TO range_reader", "GRANT")
+    wire.command("ALTER TABLE range_items ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    wire.command("CREATE POLICY read_one ON range_items FOR SELECT USING (id=430)", "CREATE POLICY")
+    wire.command("SET ROLE range_reader", "SET")
+    count(narrow, 1)
+    count("SELECT count(*) AS n FROM range_items WHERE id=429", 0)
+    wire.query("SELECT sum(id) AS total FROM range_items WHERE id BETWEEN 424 AND 450",
+               rows=[("430",)], fields=[("total", 20)])
+    wire.command("RESET ROLE", "RESET")
+    wire.command("ALTER TABLE range_items DISABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    count(narrow, 26)
+
 
 def check_heap_batches(wire, peer, server):
     wire.command("CREATE TABLE batch_items(id integer, qty integer, label text)", "CREATE TABLE")
