@@ -89,10 +89,16 @@ def main():
               "WITH (fillfactor=61);", ready=b"T", tag="CREATE TABLE")
         query(server, "INSERT INTO ordinary_pending VALUES(99,'uncommitted');",
               ready=b"T", tag="INSERT 0 1")
+        query(server, "SELECT count(*) FROM pg_type WHERE typname IN ('ordinary_pending','_ordinary_pending');",
+              [["2"]], ready=b"T", tag="SELECT 1")
         assert b"fillfactor=61" in (home / "ordinary_pending.params").read_bytes().splitlines()
         crash_and_reopen(server)
         committed_only(server)
         query(server, "SELECT id FROM ordinary_pending;", [], state="42P01")
+        query(server, "SELECT oid FROM pg_type WHERE typname IN ('ordinary_pending','_ordinary_pending');",
+              [], tag="SELECT 0")
+        query(server, "SELECT count(*) FROM pg_type WHERE typname IN ('ordinary_durable','_ordinary_durable');",
+              [["2"]], tag="SELECT 1")
         assert not list(home.glob("ordinary_pending.*")), "orphan relation files survived"
         query(server, "CREATE TABLE ordinary_pending(id INT PRIMARY KEY,payload TEXT) "
               "WITH (fillfactor=80);", tag="CREATE TABLE")
@@ -101,6 +107,8 @@ def main():
         committed_only(server)
         query(server, "SELECT id,payload FROM ordinary_pending;",
               [["27", "reused"]], tag="SELECT 1")
+        query(server, "SELECT count(*) FROM pg_type WHERE typname IN ('ordinary_pending','_ordinary_pending');",
+              [["2"]], tag="SELECT 1")
         assert b"fillfactor=80" in (home / "ordinary_pending.params").read_bytes().splitlines()
 
     def shared_name_prefix(server):

@@ -2347,14 +2347,19 @@ constexpr const char* kAnalyzedStatisticsPath = ".analyzed_statistics";
 constexpr size_t kCreateUndoImageLimit = 256 * 1024 * 1024;
 // Keep allocator counters out of the undo image. They must never move
 // backwards after recovery even if the objects using those IDs disappear.
-const std::array<const char*, 12> kCreateUndoCatalogPaths = {
+// V2 and V3 store the first 10 and 11 files. V4 appended descriptions.
+// V5 and V6 always include table-owned types, even when the optional
+// description image cannot be captured. Preserve the V4 slot on replay.
+const std::array<const char*, 13> kCreateUndoCatalogPaths = {
     "tlist.lst", ".inherits", kCommentsPath, ".exclusions", ".permissions",
     ".grant_chain", kClassPath, kAttributePath,
     kAttrdefPath, kDependPath, "pg_catalog/pg_constraint.cat",
-    kDescriptionPath};
+    "pg_catalog/pg_type.cat", kDescriptionPath};
 constexpr std::array<const char*, 2> kCommentUndoPaths = {kCommentsPath, kDescriptionPath};
 constexpr size_t kCreateUndoV2PathCount = 10;
 constexpr size_t kCreateUndoV3PathCount = 11;
+constexpr size_t kCreateUndoV4PathCount = 12;
+constexpr size_t kCreateUndoV5PathCount = 12;
 
 std::string createUndoBinding(const std::filesystem::path& database,
                               const std::string& header) {
@@ -2403,10 +2408,10 @@ bool captureCreateUndoFiles(const std::filesystem::path& database,
 
 bool captureCreateUndoCatalog(const std::filesystem::path& database,
                               const std::string& header, std::string& image) {
-    return captureCreateUndoFiles(database, header, "CTUC4", kCreateUndoCatalogPaths.data(),
+    return captureCreateUndoFiles(database, header, "CTUC6", kCreateUndoCatalogPaths.data(),
                                   kCreateUndoCatalogPaths.size(), image) ||
-           captureCreateUndoFiles(database, header, "CTUC3", kCreateUndoCatalogPaths.data(),
-                                  kCreateUndoV3PathCount, image);
+           captureCreateUndoFiles(database, header, "CTUC5", kCreateUndoCatalogPaths.data(),
+                                  kCreateUndoV5PathCount, image);
 }
 
 bool restoreCreateUndoPath(const std::filesystem::path& path, const std::optional<std::string>& bytes,
@@ -2598,11 +2603,16 @@ bool restoreCreateUndoFiles(const std::filesystem::path& database,
     }
     if (view) return !catalog && !comments && restoreViewUndo(database, *view, binding);
     CreateUndoFiles oldCatalog, oldComments;
+    bool legacyDescriptions = false;
     if (catalog) {
         size_t count = kCreateUndoCatalogPaths.size();
         if (catalog->compare(0, 69, "CTUC2" + binding) == 0) count = kCreateUndoV2PathCount;
         else if (catalog->compare(0, 69, "CTUC3" + binding) == 0) count = kCreateUndoV3PathCount;
-        else if (catalog->compare(0, 69, "CTUC4" + binding) != 0) return false;
+        else if (catalog->compare(0, 69, "CTUC4" + binding) == 0) {
+            count = kCreateUndoV4PathCount;
+            legacyDescriptions = true;
+        } else if (catalog->compare(0, 69, "CTUC5" + binding) == 0) count = kCreateUndoV5PathCount;
+        else if (catalog->compare(0, 69, "CTUC6" + binding) != 0) return false;
         if (!decodeCreateUndoFiles(*catalog, count, oldCatalog) ||
             !oldCatalog.front() || !relation_name_codec::decode(*oldCatalog.front())) return false;
     }
@@ -2612,7 +2622,8 @@ bool restoreCreateUndoFiles(const std::filesystem::path& database,
     // If comments started the journal, a later CREATE captured its catalog
     // after those edits. Use the earlier image for both overlapping files.
     for (size_t i = 0; i < oldCatalog.size(); ++i) {
-        const auto* path = kCreateUndoCatalogPaths[i];
+        const auto* path = legacyDescriptions && i + 1 == kCreateUndoV4PathCount
+            ? kDescriptionPath : kCreateUndoCatalogPaths[i];
         if ((!comments || !isCommentUndoPath(path)) &&
             !restoreCreateUndoPath(database / path, oldCatalog[i])) return false;
     }
@@ -66739,7 +66750,8 @@ std::function<bool()> StorageEngine::prepareCommentUndo(const std::string& dbnam
     const auto root = dbPath(dbname);
     const auto journal = root / kCreateUndo;
     if (!createUndoImageStartsWith(journal / kCommentUndoMember, "CTUA1") &&
-        !createUndoImageStartsWith(journal / "catalog", "CTUC4")) return {};
+        !createUndoImageStartsWith(journal / "catalog", "CTUC4") &&
+        !createUndoImageStartsWith(journal / "catalog", "CTUC6")) return {};
     transactionContext().hasScopedMetadataUndo = true;
     const auto description = root / kDescriptionPath;
     const auto compatibility = root / kCommentsPath;
