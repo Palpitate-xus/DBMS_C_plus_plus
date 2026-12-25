@@ -1,5 +1,5 @@
 #pragma once
-#include "catalog/catalog.h"
+#include "catalog/InformationSchema.h"
 #include "parser/ast.h"
 #include "parser/query_binding.h"
 #include "common/DbError.h"
@@ -12,7 +12,7 @@ inline constexpr std::string_view pgOwnedCatalogs[] = {
     "pg_constraint", "pg_roles", "pg_publication_tables", "pg_index", "pg_description"};
 
 inline bool catalogSourceName(std::string_view schema, std::string_view name) {
-    if (name == "attributes") return schema.empty() || schema == "information_schema";
+    if (information_schema::compiledView(name)) return schema.empty() || schema == information_schema::schema;
     if (!schema.empty() && schema != "pg_catalog") return false;
     return std::find(std::begin(pgOwnedCatalogs), std::end(pgOwnedCatalogs), name) !=
            std::end(pgOwnedCatalogs);
@@ -27,7 +27,7 @@ inline bool mentionsPgOwnedCatalog(std::string_view sql) {
             }) != sql.end();
     };
     return std::any_of(std::begin(pgOwnedCatalogs), std::end(pgOwnedCatalogs), mentions) ||
-           mentions("attributes");
+           mentions(information_schema::attributes) || mentions(information_schema::sequences);
 }
 
 // A metadata-only admission probe for FROM trees. CTE names/aliases are not

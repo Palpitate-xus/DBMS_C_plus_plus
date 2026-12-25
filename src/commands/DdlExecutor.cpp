@@ -40,7 +40,7 @@
 #include "catalog/PgIndexPredicate.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
-#include "catalog/InformationSchemaAttributes.h"
+#include "catalog/InformationSchema.h"
 #include "catalog/ExplicitIndexAttributes.h"
 #include "catalog/RelationSearchPath.h"
 #include "catalog/systables.h"
@@ -5917,7 +5917,7 @@ SchemaNamespaceResult dropSchemaNamespace(StorageEngine& engine,
     if (engine.inTransaction() && engine.transactionDatabase() != database)
         return {DBStatus::INVALID_VALUE, "namespace operation belongs to another transaction database", {}};
     if (engine.isReadOnly()) throw DbError("25006", "cannot drop schema in a read-only transaction");
-    if (name == information_attributes::schema)
+    if (name == information_schema::schema)
         return {DBStatus::INVALID_VALUE, "cannot drop a system schema", {}};
     if (!engine.schemaExists(database, name)) {
         bool catalogExists = false;
@@ -13896,7 +13896,7 @@ static std::vector<ViewRenamePlan> planCompositeFieldViewRenames(
     };
     for (const auto& view : metadata.relations) {
         if ((view.relkind != 'v' && view.relkind != 'm') || view.relnamespace == 11 ||
-            information_attributes::matches(catalog, view)) continue;
+            information_schema::matches(catalog, view)) continue;
         ViewRenamePlan plan;
         plan.oid = view.oid;
         plan.materialized = view.relkind == 'm';
@@ -14321,7 +14321,7 @@ static void dropColumnDependentViews(
     for (const auto& view : catalog.listClasses()) {
         if (view.relkind != 'v') continue;
         // These catalog views have compiled sources and no stored user query.
-        if (information_attributes::matches(catalog, view)) continue;
+        if (information_schema::matches(catalog, view)) continue;
         if (view.relnamespace == 11 &&
             (view.relname == "pg_stats" || view.relname == roles_catalog::name ||
              view.relname == publication_tables::name)) continue;
@@ -14478,7 +14478,7 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
                 dbms::expandSessionSearchPathEntry(rawSchema, s.username);
             if (candidate == "pg_catalog" || candidate == "pg_temp" ||
                 candidate.rfind("pg_temp_", 0) == 0 ||
-                (candidate != information_attributes::schema && !g_engine.schemaExists(s.currentDB, candidate))) {
+                (candidate != information_schema::schema && !g_engine.schemaExists(s.currentDB, candidate))) {
                 continue;
             }
             schemaName = candidate;
@@ -14492,7 +14492,7 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
     }
     viewname = schemaName == "public" ? qualifiedName.name
                                          : schemaName + "." + qualifiedName.name;
-    if (schemaName == information_attributes::schema && qualifiedName.name == information_attributes::name) {
+    if (schemaName == information_schema::schema && information_schema::compiledView(qualifiedName.name)) {
         if (stmt->replace)
             std::cout << "ERROR: cannot replace a system view (SQLSTATE 2BP01)" << std::endl;
         else
@@ -14854,7 +14854,7 @@ bool DdlExecutor::executeAlterView(const AlterObjectStmt* stmt, Session& s) {
 
         const auto space = catalog.getNamespace(relation->relnamespace);
         if (!space) throw DbError("XX001", "view namespace is missing");
-        if (space->nspname == "pg_catalog" || information_attributes::matches(catalog, *relation))
+        if (space->nspname == "pg_catalog" || information_schema::matches(catalog, *relation))
             throw DbError("42501", "permission denied: cannot change a system view");
 
         if (optionChange) {
@@ -15111,7 +15111,7 @@ bool DdlExecutor::executeDropView(const DropStmt* stmt, Session& s) {
         return true;
     }
 
-    if (relation && information_attributes::matches(*catalog, *relation)) {
+    if (relation && information_schema::matches(*catalog, *relation)) {
         std::cout << "ERROR: cannot drop a system view (SQLSTATE 2BP01)" << std::endl;
         return true;
     }

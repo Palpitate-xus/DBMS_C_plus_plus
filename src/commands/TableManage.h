@@ -38,6 +38,7 @@ struct SessionInterruptState;
 
 namespace dbms {
 struct ExpressionCollation;
+struct ClassNameFilter;
 struct BoundStoredRecordArrayLookup;
 struct QueryReturningOrigin;
 class PreparedQueryExecution;
@@ -670,7 +671,10 @@ public:
         const std::string& schema, const std::string& name, uint32_t expectedOid) const;
     // All eight declared pg_sequence values from actual catalog identities
     // and persisted native parameters in this database's read ownership.
-    std::vector<std::vector<ExprValue>> getSequenceCatalogRows(const std::string& dbname) const;
+    std::vector<std::vector<ExprValue>> getSequenceCatalogRows(
+        const std::string& dbname, std::optional<uint32_t> sequenceOid = std::nullopt) const;
+    std::vector<std::vector<ExprValue>> getInformationSchemaSequences(
+        const std::string& dbname, const ClassNameFilter& names) const;
     // Optional planner evidence, with current logical/physical declaration
     // validation. Returned columns own their immutable decoded generation.
     std::shared_ptr<const analyzed_statistics::Column> getAnalyzedColumnStatistics(

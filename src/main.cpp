@@ -24,6 +24,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/InformationSchema.h"
 #include "catalog/InformationSchemaAttributes.h"
 #include "catalog/PgDefaultCatalog.h"
 #include "expression/ArrayDatumInput.h"
@@ -22717,7 +22718,7 @@ class PreparedWithDmlRuntime {
                 virtualRows = make_shared<dbms::PreparedQueryRows>(g_engine.getSequenceRelationRows(
                     session_.currentDB, range.relationSchema, range.relationName, range.sequenceOid));
             } else if(range.relationSchema=="pg_catalog" && range.relationName=="pg_sequence") {
-                virtualRows=make_shared<dbms::PreparedQueryRows>(g_engine.getSequenceCatalogRows(session_.currentDB));
+                virtualRows=make_shared<dbms::PreparedQueryRows>(g_engine.getSequenceCatalogRows(session_.currentDB, catalogFilter(1)));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::inheritance_catalog::name) {
                 virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::inheritance_catalog::rows(g_engine, session_.currentDB));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::access_method_catalog::name) {
@@ -22729,8 +22730,12 @@ class PreparedWithDmlRuntime {
                     catalogFilter(dbms::foreign_key_catalog::ownerAttribute),
                     catalogFilter(dbms::foreign_key_catalog::referencedAttribute),
                     catalogFilter(dbms::foreign_key_catalog::oidAttribute)));
-            } else if (range.relationSchema == dbms::information_attributes::schema &&
-                       range.relationName == dbms::information_attributes::name) {
+            } else if (range.relationSchema == dbms::information_schema::schema &&
+                       range.relationName == dbms::information_schema::sequences) {
+                virtualRows = make_shared<dbms::PreparedQueryRows>(g_engine.getInformationSchemaSequences(
+                    session_.currentDB, dbms::catalogNameFilter(range, 3, "sequence_name")));
+            } else if (range.relationSchema == dbms::information_schema::schema &&
+                       range.relationName == dbms::information_schema::attributes) {
                 const auto metadata = g_engine.catalogService().declarationSnapshot(session_.currentDB);
                 virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::information_attributes::rows(
                     *metadata, session_.currentDB, dbms::catalogNameFilter(range, 3, "udt_name")));

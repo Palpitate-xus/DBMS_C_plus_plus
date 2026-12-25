@@ -4,15 +4,6 @@
 
 namespace dbms::information_attributes {
 
-inline constexpr char schema[] = "information_schema";
-inline constexpr char name[] = "attributes";
-
-inline bool matches(const CatalogManager& catalog, const PgClassRow& relation) {
-    if (relation.relkind != 'v' || relation.relname != name) return false;
-    const auto space = catalog.getNamespace(relation.relnamespace);
-    return space && space->nspname == schema;
-}
-
 // Use the native wire types of sql_identifier, cardinal_number,
 // character_data and yes_or_no. The two yes/no fields are varchar(3).
 inline constexpr std::array<system_catalog::Field, 31> fields{{
@@ -37,8 +28,6 @@ inline constexpr auto modifiers = [] {
     return result;
 }();
 
-bool bootstrap(CatalogManager& catalog);
-QueryRowDescriptor descriptor(const CatalogManager::MetadataSnapshot& metadata);
 std::vector<std::vector<ExprValue>> rows(const CatalogManager::DeclarationSnapshot& metadata,
                                          const std::string& database, const ClassNameFilter& filter);
 

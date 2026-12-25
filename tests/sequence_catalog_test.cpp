@@ -3,6 +3,7 @@
 #include "commands/TableManage.h"
 #include "catalog/CatalogService.h"
 #include "catalog/PgSequenceCatalog.h"
+#include "catalog/TypeCatalogScan.h"
 #include "catalog/type_registry.h"
 #include "parser/parser.h"
 #include "Session.h"
@@ -64,6 +65,28 @@ int main() {
         const std::vector<uint32_t> oids={26,26,20,20,20,20,20,16};
         need(prepared.output.size()==8,"complete bound descriptor");
         for(size_t i=0;i<oids.size();++i)need(prepared.output[i].typeOid==oids[i],"real catalog output type identity");
+        const auto& sourceColumns = prepared.sourceRanges.at(0).columns;
+        for (size_t i = 0; i < oids.size(); ++i)
+            need(sourceColumns.at(i).physicalRelationOid == sequence_catalog::relationOid &&
+                 sourceColumns.at(i).physicalAttributeNumber == static_cast<int16_t>(i + 1),
+                 "pg_sequence source preserves physical column identity");
+        const auto lookup = [&](const std::string& condition) {
+            const auto query = g_engine.prepareBoundQuery(database,
+                "SELECT seqstart FROM pg_catalog.pg_sequence s WHERE " + condition);
+            return catalogOidLiteralFilter(query.sourceRanges.at(0), true);
+        };
+        for (const auto* predicate : {"s.seqrelid = 16385", "16385 = s.seqrelid",
+                 "s.seqrelid = '16385'", "s.seqrelid = 16385 AND s.seqcycle"})
+            need(lookup(predicate) == 16385, std::string("leading OID lookup for ") + predicate);
+        need(lookup("s.seqrelid = 0") == 0, "zero OID is a lookup, not an absent filter");
+        for (const auto* predicate : {"s.seqtypid = 16385", "s.seqrelid = 16385 OR s.seqcycle",
+                 "s.seqcycle AND s.seqrelid = 16385", "s.seqrelid <> 16385"})
+            need(!lookup(predicate), std::string("full scan required for ") + predicate);
+        const auto selected = g_engine.getSequenceCatalogRows(database, originalOid);
+        need(selected.size() == 1 && selected[0][0].value == std::to_string(originalOid),
+             "single matching identity sequence by OID");
+        need(g_engine.getSequenceCatalogRows(database, sequence_catalog::relationOid).empty(),
+             "catalog table is not itself a sequence");
         const auto insert=[&](int key,const std::string& expected) {
             bool handled=false;clearLastDmlResult();
             const auto sql="INSERT INTO owner_rows(k) VALUES("+std::to_string(key)+") RETURNING id";

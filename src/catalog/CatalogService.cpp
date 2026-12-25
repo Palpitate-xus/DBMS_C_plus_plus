@@ -22,6 +22,7 @@
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/InformationSchema.h"
 #include "catalog/InformationSchemaAttributes.h"
 #include "common/SqlArrayText.h"
 #include "replication/LogicalDecoder.h"
@@ -501,7 +502,7 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     const bool initializedStatisticsView=analyzed_statistics::bootstrapView(*catalog);
     const bool initializedRoles=roles_catalog::bootstrap(*catalog);
     const bool initializedPublicationTables = publication_tables::bootstrap(*catalog);
-    const bool initializedAttributesView = information_attributes::bootstrap(*catalog);
+    const bool initializedInformationSchema = information_schema::bootstrap(*catalog);
     const bool publishedSystemAttributes=system_attributes::published(directory);
     const bool initializedSystemAttributes=catalog->bootstrapSystemAttributes(publishedSystemAttributes);
     (void)catalog->bootstrapSystemCatalogCollations(true);
@@ -556,7 +557,7 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     // Preserve init-time identities and legacy object numbers. Once all
     // built-in declarations exist, ordinary allocations use the normal range.
     const bool upgradedTableTypes = catalog->finishOidBootstrap();
-    if((upgradedTableTypes || initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedAttributesView || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
+    if((upgradedTableTypes || initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedInformationSchema || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
         throw DbError("58030","could not publish initialized system view identities");
     if (!publishedExplicitIndexAttributes && index_file::writeAtomicallyNoReplace(
             explicitIndexAttributesMarker, explicitIndexAttributesVersion) != index_file::WriteResult::OK)
@@ -2179,22 +2180,42 @@ bool bootstrapSystemView(CatalogManager& catalog, const std::string& name,
 
 } // namespace
 
-namespace information_attributes {
+namespace information_schema {
+
+namespace {
+constexpr std::array<system_catalog::Field, 12> sequenceFields{{
+    {"sequence_catalog",19,64,true}, {"sequence_schema",19,64,true}, {"sequence_name",19,64,true},
+    {"data_type",1043,-1,true}, {"numeric_precision",23,4,true}, {"numeric_precision_radix",23,4,true},
+    {"numeric_scale",23,4,true}, {"start_value",1043,-1,true}, {"minimum_value",1043,-1,true},
+    {"maximum_value",1043,-1,true}, {"increment",1043,-1,true}, {"cycle_option",1043,-1,true}
+}};
+constexpr std::array<int32_t, sequenceFields.size()> sequenceModifiers{{
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 7
+}};
+} // namespace
 
 bool bootstrap(CatalogManager& catalog) {
     const auto existing = catalog.getNamespaceByName(schema);
     const auto oid = existing ? existing->oid : catalog.createNamespace(schema, 10);
-    return bootstrapSystemView(catalog, name, fields, oid, &modifiers);
+    const bool createdAttributes = bootstrapSystemView(catalog, attributes, information_attributes::fields,
+                                                        oid, &information_attributes::modifiers);
+    const bool createdSequences = bootstrapSystemView(catalog, sequences, sequenceFields, oid, &sequenceModifiers);
+    return createdAttributes || createdSequences;
 }
 
-QueryRowDescriptor descriptor(const CatalogManager::MetadataSnapshot& metadata) {
+QueryRowDescriptor descriptor(const CatalogManager::MetadataSnapshot& metadata, std::string_view name) {
     const auto space = std::find_if(metadata.namespaces.begin(), metadata.namespaces.end(),
         [](const auto& entry) { return entry.nspname == schema; });
     if (space == metadata.namespaces.end()) throw DbError("XX001", "missing information_schema namespace");
-    return systemViewDescriptor(metadata, name, fields, space->oid, &modifiers);
+    if (name == sequences)
+        return systemViewDescriptor(metadata, sequences, sequenceFields, space->oid, &sequenceModifiers);
+    if (name == attributes)
+        return systemViewDescriptor(metadata, attributes, information_attributes::fields,
+                                    space->oid, &information_attributes::modifiers);
+    throw DbError("42P01", "unknown information_schema view");
 }
 
-} // namespace information_attributes
+} // namespace information_schema
 
 namespace publication_tables {
 

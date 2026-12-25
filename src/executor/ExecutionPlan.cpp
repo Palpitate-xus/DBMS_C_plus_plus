@@ -13,6 +13,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/InformationSchema.h"
 #include "catalog/InformationSchemaAttributes.h"
 #include "ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
@@ -12209,8 +12210,8 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
         } else if ((found->relationSchema == "pg_catalog" &&
                     (found->relationName == foreign_key_catalog::name || found->relationName == roles_catalog::name ||
                      found->relationName == publication_tables::name)) ||
-                   (found->relationSchema == information_attributes::schema &&
-                    found->relationName == information_attributes::name)) {
+                   (found->relationSchema == information_schema::schema &&
+                    information_schema::compiledView(found->relationName))) {
             for (const auto& output : found->columns) {
                 Column column;
                 column.dataName = output.name;
@@ -12219,7 +12220,12 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                 schema.append(column);
             }
             std::function<PreparedQueryRows()> readRows;
-            if (found->relationSchema == information_attributes::schema) {
+            if (found->relationSchema == information_schema::schema &&
+                found->relationName == information_schema::sequences) {
+                readRows = [engine, database, filter = catalogNameFilter(*found, 3, "sequence_name")] {
+                    return engine->getInformationSchemaSequences(database, filter);
+                };
+            } else if (found->relationSchema == information_schema::schema) {
                 readRows = [engine, database, filter = catalogNameFilter(*found, 3, "udt_name")] {
                     const auto metadata = engine->catalogService().declarationSnapshot(database);
                     return information_attributes::rows(*metadata, database, filter);
@@ -12325,10 +12331,11 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
             }
             auto rows=std::make_shared<std::optional<PreparedQueryRows>>();
             source=std::make_unique<PreparedSourceRowsOp>(found->columns,
-                [engine,database,rows,oid=found->sequenceOid,space=found->relationSchema,name=found->relationName]
+                [engine,database,rows,oid=found->sequenceOid,space=found->relationSchema,name=found->relationName,
+                 filter=catalogOidLiteralFilter(*found, true)]
                 (size_t index,std::vector<ExprValue>& row) {
                     if(!*rows)*rows=oid ? engine->getSequenceRelationRows(database, space, name, oid)
-                                        : engine->getSequenceCatalogRows(database);
+                                        : engine->getSequenceCatalogRows(database, filter);
                     if(index>=(**rows).size())return false;
                     row=(**rows)[index];return true;
                 });

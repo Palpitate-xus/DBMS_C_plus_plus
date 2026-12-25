@@ -47,6 +47,7 @@
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
+#include "catalog/InformationSchema.h"
 #include "catalog/InformationSchemaAttributes.h"
 #include "common/DataDirectory.h"
 #include "common/DirectoryReader.h"
@@ -47074,29 +47075,99 @@ std::vector<std::vector<ExprValue>> StorageEngine::getSequenceRelationRows(
              ExprValue("boolean", state.called ? "t" : "f")}};
 }
 
-std::vector<std::vector<ExprValue>> StorageEngine::getSequenceCatalogRows(const std::string& dbname) const {
-    const auto ownership=catalogReadOwnership(dbname);
-    if(!ownership.mayReadCurrentFiles)throw DbError("55P03","sequence catalog read conflicts with an active database writer");
+namespace {
+
+// Resolve the file using the captured namespace, never search_path. Both
+// catalog readers hold the database read lease and cache lock throughout.
+SequenceInfo sequenceParameters(const StorageEngine& engine, const std::string& database,
+                                const PgClassRow& relation, const std::string& schema) {
+    SequenceInfo info;
+    if (engine.getSequenceInfo(database, sequenceStorageName(schema, relation.relname), info) != DBStatus::OK)
+        throw DbError("XX001", "sequence catalog declaration cannot be read");
+    if (!SequenceInfo::validDataType(info.dataTypeOid))
+        throw DbError("XX001", "invalid persisted sequence type");
+    return info;
+}
+
+const std::string& sequenceNamespace(const CatalogManager::MetadataSnapshot& metadata, Oid oid) {
+    const auto space = std::find_if(metadata.namespaces.begin(), metadata.namespaces.end(),
+        [&](const auto& row) { return row.oid == oid; });
+    if (space == metadata.namespaces.end()) throw DbError("XX001", "sequence catalog namespace is missing");
+    return space->nspname;
+}
+
+} // namespace
+
+std::vector<std::vector<ExprValue>> StorageEngine::getSequenceCatalogRows(
+        const std::string& dbname, std::optional<uint32_t> sequenceOid) const {
+    const auto ownership = catalogReadOwnership(dbname);
+    if (!ownership.mayReadCurrentFiles)
+        throw DbError("55P03", "sequence catalog read conflicts with an active database writer");
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
-    const auto metadata=catalogService_->metadataSnapshot(dbname,false);
-    sequence_catalog::validateReadDeclaration(metadata);
-    std::map<Oid,std::string> namespaces;
-    for(const auto& row:metadata.namespaces)namespaces.emplace(row.oid,row.nspname);
+    const auto metadata = catalogService_->declarationSnapshot(dbname);
+    sequence_catalog::validateReadDeclaration(*metadata);
     std::vector<std::vector<ExprValue>> rows;
-    for(const auto& relation:metadata.relations) {
-        if(relation.relkind!='S')continue;
+    const auto append = [&](const PgClassRow& relation) {
+        if (relation.relkind != 'S') return;
         checkForQueryInterrupt();
-        const auto space=namespaces.find(relation.relnamespace);
-        if(space==namespaces.end())throw DbError("XX001","sequence catalog namespace is missing");
-        SequenceInfo info;
-        if(getSequenceInfo(dbname,sequenceStorageName(space->second,relation.relname),info)!=DBStatus::OK)
-            throw DbError("XX001","sequence catalog declaration cannot be read");
-        if(!SequenceInfo::validDataType(info.dataTypeOid))throw DbError("XX001","invalid persisted sequence type");
-        rows.push_back({ExprValue("oid",std::to_string(relation.oid)),
-            ExprValue("oid",std::to_string(info.dataTypeOid)),ExprValue("bigint",std::to_string(info.start)),
-            ExprValue("bigint",std::to_string(info.increment)),ExprValue("bigint",std::to_string(info.maxValue)),
-            ExprValue("bigint",std::to_string(info.minValue)),ExprValue("bigint",std::to_string(info.cache)),
-            ExprValue("boolean",info.cycle?"t":"f")});
+        const auto& schema = sequenceNamespace(*metadata, relation.relnamespace);
+        const auto info = sequenceParameters(*this, dbname, relation, schema);
+        rows.push_back({ExprValue("oid", std::to_string(relation.oid)),
+            ExprValue("oid", std::to_string(info.dataTypeOid)), ExprValue("bigint", std::to_string(info.start)),
+            ExprValue("bigint", std::to_string(info.increment)), ExprValue("bigint", std::to_string(info.maxValue)),
+            ExprValue("bigint", std::to_string(info.minValue)), ExprValue("bigint", std::to_string(info.cache)),
+            ExprValue("boolean", info.cycle ? "t" : "f")});
+    };
+    if (sequenceOid) {
+        for (auto i : metadata->relationPositions(*sequenceOid)) append(metadata->relations[i]);
+    } else {
+        for (const auto& relation : metadata->relations) append(relation);
+    }
+    return rows;
+}
+
+std::vector<std::vector<ExprValue>> StorageEngine::getInformationSchemaSequences(
+        const std::string& dbname, const ClassNameFilter& names) const {
+    const auto ownership = catalogReadOwnership(dbname);
+    if (!ownership.mayReadCurrentFiles)
+        throw DbError("55P03", "sequence catalog read conflicts with an active database writer");
+    std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
+    // Capture pg_depend and pg_class together. IDENTITY has an internal
+    // dependency, whereas SERIAL and explicit OWNED BY are automatic.
+    const auto metadata = catalogService_->metadataSnapshot(dbname, true);
+    sequence_catalog::validateReadDeclaration(metadata);
+    std::unordered_set<Oid> internal;
+    for (const auto& edge : metadata.dependencies)
+        if (edge.classid == PgClassOid_Class && edge.deptype == 'i') internal.insert(edge.objid);
+    const auto* session = currentSession();
+    if (!session) throw DbError("42501", "sequence catalog requires a session");
+    const bool admin = sessionIsAdmin(*session);
+    const auto role = effectiveSessionRole(*session);
+    const auto temp = sessionTempSchemaName(*session);
+    const bool byName = names.usable(metadata);
+    std::vector<std::vector<ExprValue>> rows;
+    for (const auto& relation : metadata.relations) {
+        if (relation.relkind != 'S' || internal.count(relation.oid)) continue;
+        checkForQueryInterrupt();
+        if (byName && std::find(names.keys.begin(), names.keys.end(), relation.relname) == names.keys.end())
+            continue;
+        const auto& schema = sequenceNamespace(metadata, relation.relnamespace);
+        if (relation.relpersistence == 't' && schema != temp) continue;
+        if (!admin) {
+            const auto key = sequencePrivilegeKey(relation.oid);
+            if (!hasPermission(dbname, key, role, TablePrivilege::Select) &&
+                !hasPermission(dbname, key, role, TablePrivilege::Update) &&
+                !hasPermission(dbname, key, role, TablePrivilege::Usage)) continue;
+        }
+        const auto info = sequenceParameters(*this, dbname, relation, schema);
+        const auto type = info.dataTypeOid;
+        rows.push_back({ExprValue("name", dbname), ExprValue("name", schema), ExprValue("name", relation.relname),
+            ExprValue("varchar", type == 21 ? "smallint" : type == 23 ? "integer" : "bigint"),
+            ExprValue("integer", type == 21 ? "16" : type == 23 ? "32" : "64"),
+            ExprValue("integer", "2"), ExprValue("integer", "0"),
+            ExprValue("varchar", std::to_string(info.start)), ExprValue("varchar", std::to_string(info.minValue)),
+            ExprValue("varchar", std::to_string(info.maxValue)), ExprValue("varchar", std::to_string(info.increment)),
+            ExprValue("varchar", info.cycle ? "YES" : "NO")});
     }
     return rows;
 }
@@ -49342,8 +49413,8 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             for (auto schema : schemas) {
                 if (schema == "pg_temp" && session) schema = sessionTempSchemaName(*session);
                 QueryRelationMetadata description{schema, requested.name, {}, {}};
-                if (schema == information_attributes::schema && requested.name == information_attributes::name) {
-                    description.columns = information_attributes::descriptor(catalog);
+                if (schema == information_schema::schema && information_schema::compiledView(requested.name)) {
+                    description.columns = information_schema::descriptor(catalog, requested.name);
                     for (auto& column : description.columns)
                         column.typeMetadata = metadata.datumType(column.type, column.typeOid);
                     return description;
@@ -49498,16 +49569,14 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                             attribute.attgenerated != '\0', attribute.attidentity, attribute.atttypid, attribute.atttypmod,
                             physicalDatum(attribute)});
                     }
-                    if (description.sequenceOid) {
+                    const bool sequenceCatalog = schema == "pg_catalog" && relation.relname == "pg_sequence";
+                    if (sequenceCatalog) sequence_catalog::validateReadDeclaration(catalog);
+                    if (description.sequenceOid || sequenceCatalog) {
                         for (size_t i = 0; i < attributes.size(); ++i) {
                             auto& column = description.columns[i];
                             column.physicalRelationOid = relation.oid;
                             column.physicalAttributeNumber = attributes[i]->attnum;
                         }
-                        return description;
-                    }
-                    if(schema=="pg_catalog" && relation.relname=="pg_sequence") {
-                        sequence_catalog::validateReadDeclaration(catalog);
                         return description;
                     }
                     if(schema=="pg_catalog" && relation.relname=="pg_stats") {
