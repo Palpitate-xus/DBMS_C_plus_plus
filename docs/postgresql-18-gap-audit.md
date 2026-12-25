@@ -1,5 +1,11 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 域的结果类型
+
+[PostgreSQL 18](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/access/common/printtup.c) 发送列信息时取得域的基础类型和精度。[SQLite 的声明类型接口](https://www.sqlite.org/c3ref/column_decltype.html)主要用于直接读取表列，[DuckDB 的 C 接口](https://github.com/duckdb/duckdb/blob/main/src/include/duckdb.h)可以读取结果列的逻辑类型。
+
+本库优先使用已经确定的列声明。若表达式只保留了带模式名的类型名称，则核对完整名称，从同一份类型定义读取基础类型、长度和精度。`TYPE-19` 保持部分实现。[测试和未解决的数组转换](test-report.md#domain-output-20261225) · [查询耗时](performance-report-2026-10-30.md#domain-output-20261225)
+
 ## 2026-12-25 · 选择函数和检查调用方式
 
 [PostgreSQL 的选择规则](https://www.postgresql.org/docs/18/typeconv-func.html)先考虑参数类型完全匹配的函数，对尚未指定类型的字符串常量优先选择字符串类别。[模式查找顺序](https://www.postgresql.org/docs/18/ddl-schemas.html)决定相同声明中哪个可见。[SQLite](https://github.com/sqlite/sqlite/blob/master/src/callback.c)按名字和参数个数等条件比较函数。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/catalog/catalog_entry/schema_catalog_entry.cpp)通过模式中的目录项查找对象。
@@ -8,7 +14,7 @@
 - `initcap(text)` 和 `sqrt(numeric)`、`sqrt(double precision)` 按实际声明处理。已声明的标量函数在选出匹配项之后检查聚合或窗口语法。`sqrt` 仅在确认属于内置函数、不可变且输入为常量时才参与原有的常量计算。同名用户函数不参与这一步。
 - `real`、`double precision`、`numeric` 及其数组的标准关键字不需要重新读取类型目录。调用方提供的类型声明仍优先。带引号的类型名、`float8` 等物理名称、限定名称和带精度的写法仍走原有查找流程。
 
-`FUNC-01`、`FUNC-04`、`FUNC-05` 仍为部分实现。未解决的域类型和数组问题见[测试记录](test-report.md#scalar-lookup-20261225)。[性能对照](performance-report-2026-10-30.md#scalar-lookup-20261225)
+`FUNC-01`、`FUNC-04`、`FUNC-05` 仍为部分实现。当时的域类型和数组问题见[测试记录](test-report.md#scalar-lookup-20261225)。[性能对照](performance-report-2026-10-30.md#scalar-lookup-20261225)
 
 ## 2026-12-25 · 字符串函数的参数和长文本处理
 

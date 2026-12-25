@@ -6,7 +6,7 @@
 
 `initcap` 和 `sqrt` 会按参数类型选择函数。普通查询中，`ascii('abc') FILTER (WHERE true)` 现在报 `42809`，`sqrt(-1) LIMIT 0` 报 `2201F`。在 271 条查询和 25 条准备语句中，旧版与 PostgreSQL 18.6 有 86 处差异，新版全部一致。
 
-单独检查自定义域时仍有差异。比如给 `integer` 定义一个域，再查询该域的值，客户端可能收到文本列的类型编号 `25`，PostgreSQL 返回整数的编号 `23`。程序按列类型解码时需要留意这一点。[测试范围和未解决的问题](test-report.md#scalar-lookup-20261225) · [示例](MANUAL.md#scalar-lookup-20261225)
+随后修复了自定义域的列类型。例如查询基于 `integer` 的域，客户端会收到整数的类型编号 `23`。域数组和部分带模式名的数组转换仍有 15 条差异。[域测试](test-report.md#domain-output-20261225) · [测试范围和未解决的问题](test-report.md#scalar-lookup-20261225) · [示例](MANUAL.md#scalar-lookup-20261225)
 
 ## 2026-12-25 · 拆分、替换、反转和重复字符串
 

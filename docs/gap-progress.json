@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Report base OIDs, sizes and modifiers for scalar domain expressions",
+      "gap_ids": ["TYPE-19"],
+      "status": "partial",
+      "evidence": ["src/network/NetworkServer.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/domain_ancestry_protocol_e2e_test.py"],
+      "verification": ["Compare simple, statement and portal descriptions, NULL and binary output, schema order and recovery. Array casts remain open."]
+    },
+    {
       "issue": "2026-12-25 Resolve leading catalog overloads and validate scalar syntax, INITCAP and SQRT",
       "gap_ids": ["FUNC-01", "FUNC-04", "FUNC-05"],
       "status": "partial",

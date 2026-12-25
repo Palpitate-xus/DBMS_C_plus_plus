@@ -4,6 +4,20 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="domain-output-20261225"></a>
+
+## 让客户端按数字读取自定义类型
+
+用 `CREATE DOMAIN` 可以给现有类型加上名字和约束。比如用整数表示件数，要求件数大于零。
+
+```sql
+CREATE DOMAIN public.item_count AS integer CHECK (VALUE > 0);
+SELECT 12::public.item_count AS quantity;
+SELECT NULL::public.item_count AS quantity LIMIT 0;
+```
+
+第一条查询返回整数 `12`。第二条查询没有数据行，客户端仍能知道 `quantity` 是整数。用 `numeric(8,2)` 创建的域还会保留精度和小数位数。[测试与数组限制](test-report.md#domain-output-20261225)
+
 <a id="scalar-lookup-20261225"></a>
 
 ## 统一英文大小写，计算平方根

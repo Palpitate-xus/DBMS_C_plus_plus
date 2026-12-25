@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-25 · 把多个字符串函数写在一起，查询更快了
+
+数据库现在可以直接使用内层函数已经确定的结果类型。用 `length(lower(upper('dbms')))` 连续调用三个函数，两轮测试的耗时分别降低了 86.3% 和 86.0%。测试使用本机单连接，未开启编译优化。
+
+[截取订单号示例](../MANUAL.md#nested-functions-20261225) · [测试结果](../test-report.md#nested-functions-20261225) · [查询耗时](../performance-report-2026-10-30.md#nested-functions-20261225)
+
 ## 2026-12-25 · 同一笔事务里，now() 现在保持不变
 
 分几次写入同一批订单时，用 `now()` 就能给它们记下相同的入库时间。要记录每条命令到达的时间，可以用 `statement_timestamp()`。要看执行到这一行时的时间，用 `clock_timestamp()`。
