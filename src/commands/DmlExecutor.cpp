@@ -27,6 +27,7 @@
 #include "expression/ExprEvaluator.h"
 #include "expression/IdentityValue.h"
 #include "expression/RecordFieldUpdate.h"
+#include "expression/ArrayUpdate.h"
 #include "expression/StoredRegtypeValue.h"
 #include "expression/assignment_input.h"
 #include "expression/expr_helper.h"
@@ -3476,6 +3477,11 @@ static bool collectUpdateColumnDemand(const Expr* expression,
         return supported.count(lower(unary->op)) &&
             collectUpdateColumnDemand(unary->operand.get(), table, columns);
     }
+    if (const auto* update = dynamic_cast<const ArrayUpdate*>(expression)) {
+        return std::all_of(update->elements.begin(), update->elements.end(), [&](const auto& child) {
+            return collectUpdateColumnDemand(child.get(), table, columns);
+        });
+    }
     if (const auto* update = dynamic_cast<const RecordFieldUpdate*>(expression)) {
         return std::all_of(update->elements.begin(), update->elements.end(), [&](const auto& child) {
             return collectUpdateColumnDemand(child.get(), table, columns);
@@ -5019,7 +5025,8 @@ bool rejectDuplicateUpdateAssignments(const UpdateStmt& statement, Session& sess
     std::string duplicate;
     for (const auto& assignment : statement.setClauses) {
         const auto path = update_target_detail::path(assignment.first);
-        if (!path.empty()) continue; // the binder merges field writes after validating all RHS sites
+        if (!path.empty() || dynamic_cast<const ArrayUpdate*>(assignment.second.get()))
+            continue; // the binder combines validated partial writes
         const auto name = identifier(assignment.first);
         if (!targets.insert(name).second && duplicate.empty()) duplicate = name;
     }
@@ -10999,7 +11006,8 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
         if (viewTarget) {
             const auto* update = dynamic_cast<const UpdateStmt*>(parsed.stmt.get());
             if (update && std::any_of(update->setClauses.begin(), update->setClauses.end(),
-                    [](const auto& assignment) { return !update_target_detail::path(assignment.first).empty(); }))
+                    [](const auto& assignment) { return dynamic_cast<const ArrayUpdate*>(assignment.second.get()) ||
+                        !update_target_detail::path(assignment.first).empty(); }))
                 throw DbError("0A000", "field assignment through a view is not implemented");
         }
         if (viewTarget && executeProjectedViewDml(*parsed.stmt, s, targetName, rawSql.empty() ? sql : rawSql)) {
@@ -11025,7 +11033,8 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
         const bool inherited = direct && !stmt->only && !viewTarget && !s.currentDB.empty() &&
             !targetName.empty() && !inheritedTableDescendants(g_engine, s.currentDB, targetName).empty();
         if ((inherited || !direct) && std::any_of(stmt->setClauses.begin(), stmt->setClauses.end(),
-                [](const auto& assignment) { return !update_target_detail::path(assignment.first).empty(); }))
+                [](const auto& assignment) { return dynamic_cast<const ArrayUpdate*>(assignment.second.get()) ||
+                        !update_target_detail::path(assignment.first).empty(); }))
             throw DbError("0A000", "field assignment requires an ordinary target-only UPDATE");
         if (!viewTarget && (inherited ||
             (stmt->fromClause && !stmt->only && stmt->whereCurrentOf.empty() && !hasDefault))) {

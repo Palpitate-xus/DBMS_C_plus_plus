@@ -1,3 +1,4 @@
+#include "expression/ArrayUpdate.h"
 #include "parser/GroupingSetSyntax.h"
 #include "parser.h"
 #include "parser/RelationTarget.h"
@@ -5741,6 +5742,33 @@ ParseResult SQLParser::parseUpdate(const std::string& sql) {
             }
             col += '.' + tokens[pos++];
         }
+        std::unique_ptr<ArrayUpdate> array;
+        if (pos < tokens.size() && tokens[pos] == "[") {
+            array = std::make_unique<ArrayUpdate>();
+            auto& axes = array->writes.emplace_back();
+            while (pos < tokens.size() && tokens[pos] == "[") {
+                ++pos;
+                auto& axis = axes.emplace_back();
+                const auto bound = [&] {
+                    auto expr = parseSimpleExpr(tokens, pos);
+                    if (!expr) throw DbError("42601", "expected array subscript expression");
+                    array->elements.push_back(std::move(expr));
+                };
+                const bool first = pos < tokens.size() && tokens[pos] != ":";
+                if (first) bound();
+                if (pos < tokens.size() && tokens[pos] == ":") {
+                    ++pos;
+                    axis.slice = true;
+                    axis.lower = first;
+                    axis.upper = pos < tokens.size() && tokens[pos] != "]";
+                    if (axis.upper) bound();
+                } else {
+                    axis.upper = true;
+                }
+                if (pos == tokens.size() || tokens[pos++] != "]")
+                    throw DbError("42601", "expected closing bracket in array assignment");
+            }
+        }
         if (pos >= tokens.size() || tokens[pos] != "=") {
             r.error = "expected column = expression in UPDATE SET clause";
             return r;
@@ -5760,6 +5788,10 @@ ParseResult SQLParser::parseUpdate(const std::string& sql) {
         if (!expr) {
             r.error = "missing expression in UPDATE SET clause";
             return r;
+        }
+        if (array) {
+            array->elements.emplace_back(std::move(expr));
+            expr = std::move(array);
         }
         stmt->setClauses.emplace_back(col, std::move(expr));
         if (pos < tokens.size() && tokens[pos] == ",") {

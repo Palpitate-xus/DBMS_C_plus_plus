@@ -4,6 +4,7 @@ from struct import pack
 
 from array_binary_result_protocol_e2e_test import binary_array, numeric
 from compat.binary_copy import BinaryCopy
+from compat.array_update import check_array_updates
 from compat.domain_array_columns import check_domain_array_columns
 from compat.numeric_type_review import Review
 
@@ -141,6 +142,7 @@ def main():
     try:
         check_domain_elements(review, sql)
         check_domain_array_columns(review, sql)
+        check_array_updates(review, sql)
         sql("CREATE TABLE cells (id integer, raw text, note text)")
         sql("INSERT INTO cells VALUES (1,'{1,2,NULL}', '{3}')")
         sql("CREATE ROLE cell_reader")

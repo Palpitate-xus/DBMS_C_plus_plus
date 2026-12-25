@@ -33,6 +33,7 @@
 #include "parser/CompositeExpansionSyntax.h"
 #include "parser/UpdateAssignmentTarget.h"
 #include "expression/RecordFieldUpdate.h"
+#include "expression/ArrayUpdate.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/regtype_cast.h"
 #include "expression/pg_lsn_cast.h"
@@ -991,6 +992,69 @@ public:
             }
         }
         input = std::move(cast);
+    }
+
+    void bindArrayWrite(ArrayUpdate& write, const QueryOutputColumn& column,
+                        const std::vector<Namespace>& scopes) {
+        const auto& type = column.typeMetadata;
+        if (!type || type->kind != DatumKind::Array || !type->arrayElement)
+            throw DbError("42804", "cannot subscript type " + column.type);
+        if (type->arrayElement->enumType)
+            throw DbError("0A000", "enum array assignment is not implemented");
+        const auto& axes = write.writes.front();
+        if (axes.size() > 6) throw DbError("54000", "array has too many dimensions");
+        auto& rhs = write.elements.back();
+        const auto* literal = dynamic_cast<const LiteralExpr*>(rhs.get());
+        if (literal && !literal->preparedSubquery && literal->typeName.empty() &&
+            SQLParser::toLower(literal->value) == "default")
+            throw DbError("0A000", "cannot set an array element to DEFAULT");
+
+        auto integer = std::make_shared<DatumType>();
+        integer->actualOid = integer->codecOid = 23;
+        integer->codecSize = 4;
+        for (size_t i = 0; i + 1 < write.elements.size(); ++i) {
+            auto& bound = write.elements[i];
+            const auto source = expression(bound, scopes);
+            coerceRecordWrite(bound, source, integer, scopes);
+        }
+
+        const bool slice = ArrayUpdate::isSlice(axes);
+        auto element = type->arrayElement;
+        if (type->effectiveTypeMod >= 0 && type->effectiveTypeMod != element->effectiveTypeMod) {
+            auto adjusted = std::make_shared<DatumType>(*element);
+            adjusted->effectiveTypeMod = type->effectiveTypeMod;
+            element = std::move(adjusted);
+        }
+        const auto source = expression(rhs, scopes);
+        if (!slice) {
+            coerceRecordWrite(rhs, source, element, scopes);
+        } else {
+            // A slice accepts the underlying array, even for a domain over
+            // an array. The final column value is checked by storage.
+            auto array = std::make_shared<DatumType>(*type);
+            array->actualOid = array->codecOid;
+            array->qualifiedScalarName.clear();
+            array->arrayElement = element;
+            const auto input = common_type_detail::canonical(source);
+            const auto target = recordFieldInput(*array);
+            if (input != "unknown" && expressionTypeOid(rhs.get()) != type->actualOid) {
+                if (!common_type_detail::array(input))
+                    throw DbError("42804", "array slice assignment requires an array");
+                const auto base = type_display::builtinRow(element->codecOid);
+                const auto to = common_type_detail::canonical(base ? base->typname : recordFieldOutput(*element));
+                const auto from = input.substr(0, input.size() - 2);
+                if (!common_type_detail::implicit(from, to) &&
+                    !(common_type_detail::category(from) == 'N' && common_type_detail::category(to) == 'N') &&
+                    common_type_detail::category(to) != 'S')
+                    throw DbError("42804", "incompatible array slice element type");
+            }
+            auto cast = std::make_unique<ArraySliceInput>();
+            cast->typeName = target;
+            cast->operand = std::move(rhs);
+            bindCastExpression(*cast, scopes, &source);
+            rhs = std::move(cast);
+        }
+        write.typeMetadata = type;
     }
 
     static RowExpr* directCompositeConstructor(Expr* expression) {
@@ -4477,6 +4541,7 @@ public:
             std::vector<std::string> explicitIdentityAssignments;
             std::map<size_t, std::vector<size_t>> fieldPaths;
             std::map<std::string, size_t> columnsByName;
+            bool arrayWrites = false;
             for (auto& value : update->setClauses) {
                 const auto names = update_target_detail::path(value.first);
                 const auto name = identifier(names.empty() ? value.first : names.front());
@@ -4484,6 +4549,16 @@ public:
                     [&](const auto& item){return item.name==name;});
                 if (assignmentColumn == target.columns.end())
                     throw DbError("42703", "UPDATE target column does not exist: " + name);
+                if (auto* write = dynamic_cast<ArrayUpdate*>(value.second.get())) {
+                    if (!names.empty() || target.viewQuery || target.cteStatement || target.relationName.empty() ||
+                        !update->whereCurrentOf.empty() || assignmentColumn->generated)
+                        throw DbError("0A000", "array assignment requires a stored array column");
+                    bindArrayWrite(*write, *assignmentColumn, scopes);
+                    columnsByName.emplace(name, static_cast<size_t>(assignmentColumn - target.columns.begin()));
+                    assignmentTypes.push_back(assignmentColumn->type);
+                    arrayWrites = true;
+                    continue;
+                }
                 const auto* literal=dynamic_cast<const LiteralExpr*>(value.second.get());
                 const bool isDefault = literal && !literal->preparedSubquery &&
                     literal->typeName.empty() && SQLParser::toLower(literal->value)=="default";
@@ -4524,6 +4599,7 @@ public:
             }
             auto output = returning(update->returning,update->returningOptions,scopes.front().front(),scopes);
             for (size_t i=0;i<update->setClauses.size();++i) {
+                    if (dynamic_cast<ArrayUpdate*>(update->setClauses[i].second.get())) continue;
                     if (const auto write = fieldPaths.find(i); write != fieldPaths.end()) {
                         const auto names = update_target_detail::path(update->setClauses[i].first);
                         const auto& column = target.columns[columnsByName.at(identifier(names.front()))];
@@ -4541,23 +4617,45 @@ public:
                     if (!bindNamedRecordAssignment(update->setClauses[i].second, column->typeMetadata, assignmentTypes[i], scopes))
                         coerceTypedAssignment(update->setClauses[i].second,assignmentTypes[i],column->type);
                 }
-            if (!fieldPaths.empty()) {
+            if (arrayWrites || !fieldPaths.empty()) {
                 std::vector<std::pair<std::string, ExprPtr>> assignments;
                 std::map<std::string, RecordFieldUpdate*> records;
+                std::map<std::string, ArrayUpdate*> arrays;
                 std::set<std::string> whole;
                 for (size_t i = 0; i < update->setClauses.size(); ++i) {
                     auto& assignment = update->setClauses[i];
                     const auto path = fieldPaths.find(i);
                     if (path == fieldPaths.end()) {
                         const auto name = identifier(assignment.first);
-                        if (records.count(name)) throw DbError("42601", "multiple assignments to column " + name);
+                        if (auto* write = dynamic_cast<ArrayUpdate*>(assignment.second.get())) {
+                            if (whole.count(name) || records.count(name))
+                                throw DbError("42601", "multiple assignments to column " + name);
+                            auto& combined = arrays[name];
+                            if (!combined) {
+                                const auto ordinal = columnsByName.at(name);
+                                const auto& column = target.columns[ordinal];
+                                auto base = std::make_unique<ColumnRefExpr>();
+                                base->column = name;
+                                base->binding = QueryColumnBinding{0, target.occurrence, ordinal, column.type,
+                                    false, column.typeOid, column.typeMetadata};
+                                write->elements.insert(write->elements.begin(), std::move(base));
+                                combined = write;
+                                assignments.push_back(std::move(assignment));
+                            } else {
+                                combined->writes.push_back(std::move(write->writes.front()));
+                                for (auto& child : write->elements)
+                                    combined->elements.push_back(std::move(child));
+                            }
+                            continue;
+                        }
+                        if (arrays.count(name) || records.count(name)) throw DbError("42601", "multiple assignments to column " + name);
                         whole.insert(name);
                         assignments.push_back(std::move(assignment));
                         continue;
                     }
                     const auto names = update_target_detail::path(assignment.first);
                     const auto name = identifier(names.front());
-                    if (whole.count(name)) throw DbError("42601", "multiple assignments to column " + name);
+                    if (whole.count(name) || arrays.count(name)) throw DbError("42601", "multiple assignments to column " + name);
                     auto& record = records[name];
                     if (!record) {
                         auto expressionTree = std::make_unique<RecordFieldUpdate>();

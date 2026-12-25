@@ -1,0 +1,136 @@
+#pragma once
+
+#include "expression/ArrayUpdate.h"
+#include "expression/ArrayDatumInput.h"
+#include "common/CharacterColumn.h"
+#include "commands/TableManage.h"
+
+namespace dbms::array_write_detail {
+
+struct Range {
+    int64_t lower = 0;
+    int64_t upper = 0;
+    size_t length() const {
+        if (upper < lower) throw DbError("2202E", "upper bound cannot be less than lower bound");
+        if (upper >= INT32_MAX || upper - lower >= INT32_MAX)
+            throw DbError("54000", "array bound or size exceeds the maximum allowed");
+        return static_cast<size_t>(upper - lower + 1);
+    }
+};
+
+// PostgreSQL stores the supplied slice in row-major order. Only its
+// cardinality matters, not its rank or lower bounds. A missing trailing
+// dimension on the left denotes the entire corresponding dimension.
+inline void replace(std::vector<ExprValue>& items, std::vector<DatumArrayDimension>& dims,
+                    const std::vector<Range>& ranges, std::vector<ExprValue> source) {
+    size_t required = 1;
+    for (const auto& range : ranges) {
+        const size_t width = range.length();
+        if (required > INT32_MAX / width) throw DbError("54000", "array size exceeds the maximum allowed");
+        required *= width;
+    }
+    if (required > source.size()) throw DbError("2202E", "source array too small");
+    if (dims.empty()) {
+        for (const auto& range : ranges)
+            dims.push_back({static_cast<int32_t>(range.length()), static_cast<int32_t>(range.lower)});
+        source.resize(required);
+        items = std::move(source);
+        return;
+    }
+
+    if (dims.size() == 1) {
+        auto& dim = dims.front();
+        const Range enlarged{std::min<int64_t>(dim.lower, ranges.front().lower),
+            std::max<int64_t>(int64_t(dim.lower) + dim.length - 1, ranges.front().upper)};
+        const size_t count = enlarged.length();
+        if (count > character_column::maxVarlenaBytes / sizeof(ExprValue))
+            throw DbError("54000", "array assignment exceeds the maximum allocation size");
+        if (count != items.size()) {
+            // Gaps are structural NULLs, not inputs to the element codec.
+            std::vector<ExprValue> expanded(count);
+            const size_t offset = dim.lower - enlarged.lower;
+            for (size_t i = 0; i < count; ++i) {
+                if ((i & 1023U) == 0) checkForQueryInterrupt();
+                if (i >= offset && i - offset < items.size()) expanded[i] = std::move(items[i - offset]);
+                else expanded[i].isNull = true;
+            }
+            items = std::move(expanded);
+            dim = {static_cast<int32_t>(count), static_cast<int32_t>(enlarged.lower)};
+        }
+    }
+    for (size_t i = 0; i < required; ++i) {
+        if ((i & 1023U) == 0) checkForQueryInterrupt();
+        size_t target = 0, stride = 1, remaining = i;
+        for (size_t axis = dims.size(); axis-- > 0;) {
+            const auto width = ranges[axis].length();
+            target += (ranges[axis].lower - dims[axis].lower + remaining % width) * stride;
+            stride *= dims[axis].length;
+            remaining /= width;
+        }
+        items.at(target) = std::move(source[i]);
+    }
+}
+
+template<class Eval>
+ExprValue assign(const ArrayUpdate& update, Eval evaluate) {
+    namespace values = compound_value_detail;
+    if (!update.typeMetadata || !update.typeMetadata->arrayElement || update.elements.empty())
+        throw DbError("XX000", "unbound array assignment");
+    auto result = evaluate(update.elements.front().get());
+    auto dims = values::arrayDimensions(result);
+    auto items = values::elements(result);
+    size_t pos = 1;
+    for (const auto& axes : update.writes) {
+        const bool slice = ArrayUpdate::isSlice(axes);
+        const auto bound = [&](const Expr* expression) -> int64_t {
+            const auto value = evaluate(expression);
+            if (value.isNull) throw DbError("22004", "array subscript in assignment must not be null");
+            const auto subscript = value.asInt();
+            if (subscript < INT32_MIN || subscript > INT32_MAX)
+                throw DbError("22003", "array subscript out of integer range");
+            return subscript;
+        };
+        std::vector<Range> ranges(axes.size());
+        // Bound expressions are stored in lexical order, but execution
+        // evaluates all upper subscripts before the lower ones.
+        const size_t begin = pos;
+        for (size_t i = 0; i < axes.size(); ++i) {
+            if (axes[i].lower) ++pos;
+            if (axes[i].upper) ranges[i].upper = bound(update.elements.at(pos++).get());
+        }
+        size_t lower = begin;
+        for (size_t i = 0; i < axes.size(); ++i) {
+            if (axes[i].lower) ranges[i].lower = bound(update.elements.at(lower++).get());
+            if (axes[i].upper) ++lower;
+            if (!axes[i].slice) ranges[i].lower = slice ? 1 : ranges[i].upper;
+        }
+        auto rhs = evaluate(update.elements.at(pos++).get());
+        if (slice && rhs.isNull) continue;
+        if (!dims.empty() && (axes.size() > dims.size() || (!slice && dims.size() != axes.size())))
+            throw DbError("2202E", "wrong number of array subscripts");
+        if (dims.empty()) {
+            for (const auto& axis : axes)
+                if (axis.slice && (!axis.lower || !axis.upper))
+                    throw DbError("2202E", "array slice subscript must provide both boundaries");
+        } else {
+            ranges.resize(dims.size());
+            for (size_t i = 0; i < dims.size(); ++i) {
+                const auto last = int64_t(dims[i].lower) + dims[i].length - 1;
+                if (i >= axes.size() || (axes[i].slice && !axes[i].lower)) ranges[i].lower = dims[i].lower;
+                if (i >= axes.size() || !axes[i].upper) ranges[i].upper = last;
+                if (dims.size() > 1 && (ranges[i].lower < dims[i].lower || ranges[i].upper > last))
+                    throw DbError("2202E", "array subscript out of range");
+            }
+        }
+        std::vector<ExprValue> source;
+        if (slice) source = values::elements(rhs);
+        else source.emplace_back(std::move(rhs));
+        replace(items, dims, ranges, std::move(source));
+    }
+    result.isNull = false;
+    result.value = values::render(items, dims);
+    values::attach(result, std::move(items), std::move(dims), update.typeMetadata);
+    return result;
+}
+
+} // namespace dbms::array_write_detail

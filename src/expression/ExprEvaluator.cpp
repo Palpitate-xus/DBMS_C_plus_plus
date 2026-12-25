@@ -13,6 +13,7 @@
 #include "expression/RecordOrder.h"
 #include "expression/StoredRecordValue.h"
 #include "expression/RecordFieldUpdate.h"
+#include "expression/ArrayUpdateValue.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordArrayKeys.h"
 #include "common/SqlRecordText.h"
@@ -6555,6 +6556,11 @@ static ExprValue readNamedRecordArray(const NamedRecordInputPlan& input, const D
 
 ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) const {
     if (e) {
+        if (const auto* slice = dynamic_cast<const ArraySliceInput*>(e)) {
+            if (slice->literal) return *slice->literal;
+            auto value = eval(e->operand.get(), ctx);
+            return evalCast(e->operand.get(), ctx, value, e->typeName, true);
+        }
         const auto* record = dynamic_cast<const NamedRecordInputCast*>(e);
         if (record && record->convertedLiteral) return *record->convertedLiteral;
         ExprValue v = eval(e->operand.get(), ctx);
@@ -10577,6 +10583,8 @@ static ExprValue evaluateRowConstructor(const ExprEvaluator& evaluator, const Ro
 
 ExprValue ExprEvaluator::evalRowExpr(const RowExpr* row, const RowContext& context) const {
     if (!row || !row->constructor) return ExprValue("unknown", "", true);
+    if (const auto* array = dynamic_cast<const ArrayUpdate*>(row))
+        return array_write_detail::assign(*array, [&](const Expr* child) { return eval(child, context); });
     if (const auto* update = dynamic_cast<const RecordFieldUpdate*>(row)) {
         if (!row->typeMetadata || !row->resultMetadata || row->elements.size() != update->paths.size() + 1)
             throw DbError("XX000", "invalid bound composite field assignment");

@@ -10,6 +10,7 @@
 #include "expression/DegreeTrigonometry.h"
 #include "expression/CompoundValueOps.h"
 #include "expression/RecordFieldUpdate.h"
+#include "expression/ArrayUpdate.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordValue.h"
 #include "expression/TimestampSessionCast.h"
@@ -90,6 +91,8 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
             auto assignment = std::make_unique<RecordFieldAssignmentCast>();
             assignment->characterLimit = field->characterLimit;
             target = std::move(assignment);
+        } else if (dynamic_cast<const ArraySliceInput*>(node)) {
+            target = std::make_unique<ArraySliceInput>();
         } else target = std::make_unique<CastExpr>();
         target->typeName = node->typeName;
         target->implicit = node->implicit;
@@ -150,6 +153,10 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
         if (const auto* field = dynamic_cast<const RecordFieldUpdate*>(node)) {
             auto assignment = std::make_unique<RecordFieldUpdate>();
             assignment->paths = field->paths;
+            target = std::move(assignment);
+        } else if (const auto* array = dynamic_cast<const ArrayUpdate*>(node)) {
+            auto assignment = std::make_unique<ArrayUpdate>();
+            assignment->writes = array->writes;
             target = std::move(assignment);
         } else target = std::make_unique<RowExpr>();
         target->constructor = node->constructor;
@@ -1595,12 +1602,27 @@ void PreparedQueryExecution::prepareExpression(Expr* expression) {
     if (!expression || prepared_.count(expression)) return;
     if (!owners_.count(expression))
         throw DbError("XX000", "expression does not belong to this prepared execution");
+    const auto bindInputs = [&](Expr* root) {
+        evaluator_.bindScalarFunctions(root, engine_);
+        // Convert an unknown array literal once per execution, including
+        // domain input checks. Constructors and row expressions stay dynamic.
+        auto* update = dynamic_cast<ArrayUpdate*>(root);
+        if (!update) return;
+        for (auto& child : update->elements) {
+            auto* slice = dynamic_cast<ArraySliceInput*>(child.get());
+            if (!slice || slice->literal) continue;
+            const auto* literal = dynamic_cast<const LiteralExpr*>(slice->operand.get());
+            if (literal && literal->typeName.empty() && !literal->value.empty() &&
+                literal->value.front() == '\'')
+                slice->literal = std::make_shared<const ExprValue>(evaluator_.eval(slice, RowContext{}));
+        }
+    };
     if (const auto planned = compiled_.find(expression); planned != compiled_.end()) {
         // Explicit pure planning does not bind runtime callbacks or give an
         // aggregate/window/SRF a scalar execution role. The actual consumer
         // still performs its normal preparation before evaluation.
         lowerWindowInputColumns(planned->second, windowInputColumns_, originalSites_, owners_, owners_.at(expression));
-        evaluator_.bindScalarFunctions(planned->second.get(), engine_);
+        bindInputs(planned->second.get());
         prepared_.insert(expression);
         return;
     }
@@ -1639,7 +1661,7 @@ void PreparedQueryExecution::prepareExpression(Expr* expression) {
         auto* column=const_cast<ColumnRefExpr*>(dynamic_cast<const ColumnRefExpr*>(value));
         if(column && column->binding)column->generatedRead=generatedSourceRead(column->binding->sourceOrdinal,column->binding->columnOrdinal);
     });
-    evaluator_.bindScalarFunctions(compiled.get(), engine_);
+    bindInputs(compiled.get());
     for (const auto& site : sites) originalSites_[site.first] = site.second;
     for (const auto& site : sites)
         if (const auto* quantified=dynamic_cast<const QuantifiedComparisonExpr*>(site.second);
