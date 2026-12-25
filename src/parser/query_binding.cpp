@@ -2421,6 +2421,20 @@ public:
                 call->resolvedResultType=declaredType(call->setReturning->elementType,call);
                 return call->resolvedResultType;
             }
+            // NULLIF returns the first argument after equality resolution.
+            // The cross-type operator has a TEXT input for VARCHAR.
+            if (call->schema.empty() && grammarOperation == "nullif" && call->args.size() == 2 &&
+                argumentTypes.size() == 2 && argumentTypes[1].first == "name") {
+                const auto* literal = dynamic_cast<const LiteralExpr*>(call->args[0].get());
+                const bool unknown = first == "unknown" && literal && !literal->preparedSubquery &&
+                    !literal->arraySubquery && literal->typeName.empty();
+                if (unknown || common_type_detail::canonical(first) == "varchar") {
+                    const std::string target = unknown ? "name" : "text";
+                    coerceCaseInput(call->args[0], first, target);
+                    first = target;
+                    argumentTypes[0] = {first, call->args[0].get()};
+                }
+            }
             const bool coalesce = call->schema.empty() && grammarOperation == "coalesce";
             const auto scalar = coalesce ? catalogScalarCommonType(argumentTypes, "COALESCE") : std::string{};
             const auto domains = coalesce && scalar.empty() ? arrayDomainInputs(argumentTypes) : std::nullopt;

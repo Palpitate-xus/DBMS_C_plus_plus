@@ -26,6 +26,24 @@ def comparisons(wire, prefix, suffix):
         wire.query(f"SELECT '{prefix}'::name {op} '{long_name}'", rows=[[answer]])
     wire.query(f"SELECT '{prefix}'::name = '{long_name}'::text", rows=[['f']])
 
+    name, value = f"'{prefix}'::name", f"'{long_name}'"
+    for expression, answer in [
+            (f"{name} IN ({value}::text)", 'f'),
+            (f"{name} IN ({value}::text,'abc')", 't'),
+            (f"{value} IN ('abc'::text,{name})", 'f'),
+            (f"{name} NOT IN ({value},NULL)", 'f'),
+            (f"{name} NOT IN ('abc',NULL)", None),
+            (f"{name} BETWEEN {value} AND {value}", 't'),
+            (f"{name} BETWEEN SYMMETRIC {value} AND {value}", 't'),
+            (f"{name} NOT BETWEEN {value} AND {value}", 'f')]:
+        wire.query(f"SELECT {expression} AS v", rows=[[answer]], fields=[('v', 16)])
+    wire.query(f"SELECT NULLIF({value},{name}) AS v", rows=[[None]], fields=[('v', 19)])
+    wire.query(f"SELECT NULLIF({value}::varchar,{name}) AS v",
+               rows=[[long_name]], fields=[('v', 25)])
+    names(wire, f"c.relname IN ('{long_name}','does_not_exist')", [prefix])
+    names(wire, f"c.relname BETWEEN '{long_name}' AND '{long_name}'", [prefix])
+    names(wire, f"c.relname='{long_name}' AND NULLIF(c.relname,'{long_name}') IS NULL", [prefix])
+
 
 def main():
     r = Review('class_name_lookup')

@@ -4481,6 +4481,52 @@ static ExprValue subscriptSource(ExprValue input) {
     return result;
 }
 
+// NAME takes a direct UNKNOWN literal through its own input codec. Do
+// this on already evaluated values, preserving explicit TEXT operands,
+// collation and the evaluation order of each predicate.
+static void coerceNameLiterals(const Expr* lhs, ExprValue& left, const Expr* rhs, ExprValue& right) {
+    const auto asName = [](ExprValue& value) {
+        value.value.resize(pg_name::clip(value.value).size());
+        value.typeName = "name";
+    };
+    if (left.typeName == "name" && (right.typeName == "unknown" || pg_name::unknownString(rhs))) asName(right);
+    else if (right.typeName == "name" && (left.typeName == "unknown" || pg_name::unknownString(lhs))) asName(left);
+}
+
+// A list of several literal inputs can select a common array element
+// type. A single item or a column remains an independent comparison.
+// Use only declarations, never evaluate a later item to infer its type.
+enum class NameListInput { Separate, Name, Text };
+static NameListInput nameListInput(const RowExpr& list, const ExprValue& left, bool unknownLeft) {
+    if (list.elements.size() < 2 || (left.typeName != "name" && !unknownLeft))
+        return NameListInput::Separate;
+    auto common = unknownLeft ? NameListInput::Separate : NameListInput::Name;
+    size_t constants = 0;
+    for (size_t i = 0; i < list.elements.size(); ++i) {
+        const Expr* item = list.elements[i].get();
+        if (dynamic_cast<const ColumnRefExpr*>(item)) continue;
+        while (item && !item->preparedSubquery) {
+            if (const auto* cast = dynamic_cast<const CastExpr*>(item)) item = cast->operand.get();
+            else if (const auto* cast = dynamic_cast<const BinaryOpExpr*>(item); cast && cast->op == "::")
+                item = cast->left.get();
+            else break;
+        }
+        const auto* literal = dynamic_cast<const LiteralExpr*>(item);
+        if (!literal || literal->preparedSubquery || literal->arraySubquery || literal->parenthesizedQuery())
+            return NameListInput::Separate;
+        ++constants;
+        const auto type = common_type_detail::canonical(i < list.fieldTypes.size()
+            ? list.fieldTypes[i] : ExprHelper::inferParsedInputType(list.elements[i].get()));
+        if (type == "unknown") continue;
+        if (type != "name" && type != "text" && type != "varchar") return NameListInput::Separate;
+        // NAME and TEXT have implicit conversions in both directions, so
+        // the first known input wins, beginning with the left operand.
+        if (common == NameListInput::Separate)
+            common = type == "name" ? NameListInput::Name : NameListInput::Text;
+    }
+    return constants > 1 ? common : NameListInput::Separate;
+}
+
 ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& ctx) const {
     if (!e || !e->left || !e->right) return ExprValue{};
     std::string op = toLower(e->op);
@@ -4754,6 +4800,7 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
         const auto* literal=dynamic_cast<const LiteralExpr*>(e->left.get());
         const bool unknownLiteral=literal && literal->typeName.empty() && !literal->preparedSubquery &&
             (toLower(literal->value)=="null" || (!literal->value.empty() && literal->value.front()=='\''));
+        const auto listInput = nameListInput(*list, l, unknownLiteral);
         bool sawUnknown = l.isNull;
         size_t candidateIndex = 0;
         for (const auto& element : list->elements) {
@@ -4763,6 +4810,13 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
                 applyPredicateCollation(e->predicateListCollations[candidateIndex], left, candidate);
             ++candidateIndex;
             if(unknownLiteral && isBitStringTypeName(candidate.typeName))left.typeName="unknown";
+            if (listInput == NameListInput::Separate || dynamic_cast<const ColumnRefExpr*>(element.get()))
+                coerceNameLiterals(e->left.get(), left, element.get(), candidate);
+            else if (listInput == NameListInput::Name) {
+                left.value.resize(pg_name::clip(left.value).size());
+                candidate.value.resize(pg_name::clip(candidate.value).size());
+                left.typeName = candidate.typeName = "name";
+            }
             const ExprValue equal = e->comparison && isNamedRecordArrayComparison(*e->comparison)
                 ? comparePrepared(*e->comparison, left, candidate)
                 : (isBitStringTypeName(left.typeName) || isBitStringTypeName(candidate.typeName)
@@ -4919,14 +4973,7 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
                 inputType(e->left.get(), l), inputType(e->right.get(), r));
             return comparePrepared(binding, l, r);
         }
-        // Decode doubled quotes before clipping and keep explicit text
-        // operands intact. Both expressions have already been evaluated.
-        const auto nameInput = [](ExprValue& value) {
-            value.value.resize(pg_name::clip(value.value).size());
-            value.typeName = "name";
-        };
-        if (l.typeName == "name" && pg_name::unknownString(e->right.get())) nameInput(r);
-        else if (r.typeName == "name" && pg_name::unknownString(e->left.get())) nameInput(l);
+        coerceNameLiterals(e->left.get(), l, e->right.get(), r);
         return applyComparison(operation, l, r);
     };
 
@@ -9998,6 +10045,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             // Each logical comparison owns its actual left occurrence. A
             // demanded second pair repeats the left expression, not its value.
             auto left = input(lhs), right = input(bound);
+            coerceNameLiterals(e->args[lhs].get(), left, e->args[bound].get(), right);
             if (bound < e->predicateArgumentCollations.size())
                 applyPredicateCollation(e->predicateArgumentCollations[bound], left, right);
             return preparedType(left.typeName) || preparedType(right.typeName)
@@ -10354,6 +10402,9 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         if (args.size() < 2) return ExprValue("unknown", "", true);
         ExprValue first = args[0];
         ExprValue second = args[1];
+        coerceNameLiterals(e->args[0].get(), first, e->args[1].get(), second);
+        if (second.typeName == "name" && common_type_detail::canonical(first.typeName) == "varchar")
+            first.typeName = "text";
         const auto collation = resolvedExplicitResultCollation(e);
         if (e->predicateArgumentCollations.size() > 1) {
             applyPredicateCollation(e->predicateArgumentCollations[1], first, second);

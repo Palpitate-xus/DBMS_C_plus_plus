@@ -698,6 +698,12 @@ std::string inferAstResultType(
                 return *arithmetic_detail::resultType("%", left, right);
             return left;
         }
+        if (name == "nullif" && call->schema.empty() && call->args.size() == 2 && argType(1) == "name") {
+            const auto first = argType(0);
+            if (first == "unknown") return "name";
+            if (first == "varchar" || first == "character varying") return "text";
+            return first;
+        }
         if (name == "min" || name == "max" || name == "lag" ||
             name == "lead" || name == "first_value" || name == "last_value" ||
             name == "nth_value" || name == "nullif" || name == "abs" ||
