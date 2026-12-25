@@ -3311,6 +3311,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
              << dbms::sqlstateForDBStatus(status) << ")" << endl;
         return false;
     }
+    s.sqlClock.endTransaction();
     s.searchPathTransaction.finish(s.searchPath,true);
     s.workMem.finish(true);
     s.walCompression.finish(true);
@@ -3366,6 +3367,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
              << dbms::sqlstateForDBStatus(res) << ")" << endl;
         return true;
     }
+    s.sqlClock.endTransaction();
     s.searchPathTransaction.finish(s.searchPath,true);
     s.workMem.finish(true);
     s.walCompression.finish(true);
@@ -3436,6 +3438,7 @@ static bool handleRollbackTransaction(const string& sql, Session& s) {
     if (res != DBStatus::OK) {
         throw dbms::DbError(dbms::sqlstateForDBStatus(res), "Rollback failed");
     }
+    s.sqlClock.endTransaction();
     s.searchPathTransaction.finish(s.searchPath,false);
     s.workMem.finish(false);
     s.walCompression.finish(false);
@@ -43341,6 +43344,7 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
         }
         ~CurrentSessionScope() { dbms::setCurrentSession(previous); }
     } currentSessionScope(s);
+    dbms::SqlClockScope commandClock(s.sqlClock, g_engine.inTransaction());
     if (preparingInheritedGroupExplain)
         throw dbms::DbError("0A000", "a nested query cannot execute during inherited group planning");
     const size_t commandOffset = dbms::skipLeadingSqlTrivia(inputSql);

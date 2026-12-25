@@ -8492,6 +8492,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         }
         PgFrontendMessage message;
         if (!protocol.readMessage(message, protocolError)) break;
+        const SqlClockScope commandClock(session.sqlClock, g_engine.inTransaction(), message.type);
         session.timeouts.refreshDefaults(g_engine.getLockManager());
         if (!extendedQueryError &&
             (message.type == 'P' || message.type == 'B' ||

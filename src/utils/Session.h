@@ -8,6 +8,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "common/SqlClock.h"
 #include "common/WorkMemSetting.h"
 #include "common/WalCompressionSetting.h"
 #include "common/TimeoutSetting.h"
@@ -259,6 +260,7 @@ struct Session {
     dbms::SessionWorkMem workMem;
     dbms::SessionTimeouts timeouts;
     dbms::SessionWalCompression walCompression;
+    dbms::SqlClock sqlClock;
 };
 
 inline std::string tempTablePrefix(const Session& session, const std::string& name) {

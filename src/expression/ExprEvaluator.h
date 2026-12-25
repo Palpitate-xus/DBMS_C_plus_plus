@@ -313,7 +313,8 @@ private:
     mutable std::map<std::string, char, std::less<>> volatility_;
     std::string currentDB_;
     mutable StorageEngine* sqlValueEngine_ = nullptr;
-    std::map<FunctionCallExpr::SqlValue,ScalarFunction> sqlTimeValues_;
+    // Native evaluation outside a command keeps the constructor's snapshot.
+    std::time_t stableClock_ = 0;
     ExprValue evalSqlValue(const FunctionCallExpr*,const RowContext&) const;
     ScalarSubqueryExecutor scalarSubqueryExecutor_;
     NamedColumnReader namedColumnReader_;
@@ -324,8 +325,8 @@ private:
     struct GeneratedEvaluationState;
     mutable std::shared_ptr<GeneratedEvaluationState> generatedCompiled_; // metadata only, default null
 
-    // Shared callbacks never capture an evaluator/clock/query. Actual instance
-    // callbacks and caller overrides remain in the original owning maps above.
+    // Shared callbacks never capture an evaluator, clock or query. Contextual
+    // functions receive their actual evaluator at invocation time.
     struct BuiltinRegistry;
     struct BuiltinRegistrySeed {};
     explicit ExprEvaluator(BuiltinRegistrySeed);
@@ -333,7 +334,7 @@ private:
     expr_registry_detail::BuiltinRegistryView<ScalarFunction> functionRegistry() const;
     void decorateBuiltinCallbacks();
     void registerStatelessBuiltins();
-    void registerInstanceBuiltins(std::time_t stableClock);
+    ExprValue evalContextBuiltin(const std::string&, const std::vector<ExprValue>&) const;
 
     ExprValue evalLiteral(const LiteralExpr* e) const;
     ExprValue evalColumnRef(const ColumnRefExpr* e, const RowContext& ctx) const;

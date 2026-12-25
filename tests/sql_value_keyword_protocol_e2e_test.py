@@ -1,10 +1,75 @@
 """SQL-value grammar carries real static types, labels and reached context."""
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import socket
 import struct
 import sys
 from pathlib import Path
 from session_setting_functions_protocol_e2e_test import Wire
+
+
+def check_clocks(client, sock, connect):
+    columns = ("n", "t", "s", "w", "ct", "lt", "d", "tm", "l")
+    types = (1184, 1184, 1184, 1184, 1184, 1114, 1082, 1266, 1083)
+    sql = ("SELECT now() AS n, pg_catalog.transaction_timestamp() AS t, "
+           "statement_timestamp() AS s, clock_timestamp() AS w, "
+           "current_timestamp AS ct, localtimestamp AS lt, current_date AS d, "
+           "current_time AS tm, localtime AS l")
+
+    def sample(wire, ready, offset=0):
+        frames = wire.send_statements(sql)
+        rows = client.data_row_values(frames)
+        assert len(rows) == 1, frames
+        row = tuple(value.decode() for value in rows[0])
+        wire.check(sql, frames, rows=[row], fields=list(zip(columns, types)), ready=ready)
+        n, t, statement, wall, ct, local, day, zoned, bare = row
+        assert n == t == ct, row
+        start, command, current = map(datetime.fromisoformat, (n, statement, wall))
+        assert start <= command <= current, row
+        assert all(v.utcoffset() == timedelta(minutes=offset) for v in (start, command, current)), row
+        assert datetime.fromisoformat(local) == start.replace(tzinfo=None), row
+        assert day == start.date().isoformat(), row
+        assert datetime.fromisoformat(day + "T" + zoned) == start, row
+        assert datetime.fromisoformat(day + "T" + bare) == start.replace(tzinfo=None), row
+        return start, command
+
+    simple, extended = Wire(client, sock), Wire(client, sock, extended=True)
+    simple.command("SET TIME ZONE 'UTC'", "SET")
+    first, command = sample(simple, b"I")
+    assert first == command
+    for wire in (simple, extended):
+        wire.command("BEGIN", "BEGIN", b"T")
+        start, command = sample(wire, b"T")
+        wire.command("SAVEPOINT before_change", "SAVEPOINT", b"T")
+        wire.command("SET TIME ZONE 'Asia/Kathmandu'", "SET", b"T")
+        local, later = sample(wire, b"T", 345)
+        assert local == start and later > command > start
+        with connect() as other:
+            peer = Wire(client, other)
+            peer.command("SET TIME ZONE 'UTC'", "SET")
+            assert sample(peer, b"I")[0] > start
+        wire.command("SET TIME ZONE 'UTC'", "SET", b"T")
+        wire.command("ROLLBACK TO before_change", "ROLLBACK", b"T")
+        assert sample(wire, b"T")[0] == start
+        binary = extended.exchange(extended.parse("SELECT now(), transaction_timestamp(), current_timestamp") +
+                                   extended.bind(result_format=1) + extended.describe_portal() +
+                                   extended.execute() + extended.packet(b"S"))
+        epoch = datetime(2000, 1, 1, tzinfo=timezone.utc)
+        encoded = struct.pack("!q", (start - epoch) // timedelta(microseconds=1))
+        assert client.data_row_values(binary) == [[encoded] * 3], binary
+        assert binary[-1] == (b"Z", b"T")
+        wire.command("COMMIT AND CHAIN", "COMMIT", b"T")
+        chained = sample(wire, b"T")[0]
+        assert chained > start
+        wire.command("ROLLBACK AND CHAIN", "ROLLBACK", b"T")
+        assert sample(wire, b"T")[0] > chained
+        wire.command("ROLLBACK", "ROLLBACK")
+        for function in ("now", "clock_timestamp", "transaction_timestamp", "statement_timestamp"):
+            wire.query(f"SELECT pg_catalog.{function}(1) WHERE false", state="42883", tag=None)
+        a, b = client.data_row_values(wire.send_statements(
+            "SELECT now(), statement_timestamp()", "SELECT now(), statement_timestamp()"))
+        assert a[0] == b[0] and (wire.extended or a[1] == b[1]), (a, b)
+    assert sample(simple, b"I")[0] > first
 
 
 def check_temporary_schema(client, sock):
@@ -307,6 +372,7 @@ def main():
         result=check('CREATE FUNCTION sql_value_keyword_text_schema() RETURNS TEXT LANGUAGE sql AS $$ SELECT current_schema $$')
         if result[1] is None:created.append('sql_value_keyword_text_schema')
         check('SELECT sql_value_keyword_text_schema()',[["public"]],[25])
+        check_clocks(client, sock, connect)
         check_temporary_schema(client, sock)
         check_temp_inspection(client, sock, connect)
         if not reference:

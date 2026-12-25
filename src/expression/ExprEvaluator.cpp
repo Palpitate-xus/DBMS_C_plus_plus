@@ -628,12 +628,50 @@ static void applyPredicateCollation(const PredicateCollationBinding& binding,
     applyResultCollation(right, binding.selected);
 }
 
-static std::string formatUtcClock(std::time_t value, const char* format) {
-    std::tm utc{};
-    if (::gmtime_r(&value, &utc) == nullptr) return "";
-    char buffer[40];
-    if (std::strftime(buffer, sizeof(buffer), format, &utc) == 0) return "";
-    return buffer;
+// The native API has no command boundary. There it retains the evaluator's
+// constructor-time UTC snapshot and second precision. A live SQL command
+// instead owns the two stable instants, independent of evaluator lifetimes.
+static ExprValue sqlClockValue(FunctionCallExpr::SqlValue kind, std::time_t fallback,
+                               std::string_view name, int precision) {
+    using Kind = FunctionCallExpr::SqlValue;
+    const auto* session = currentSession();
+    const auto* clock = session && session->sqlClock.statement ? &session->sqlClock : nullptr;
+    int64_t micros;
+    if (!clock) {
+        micros = int64_t(name == "clock_timestamp" ? std::time(nullptr) : fallback) * 1000000;
+    } else if (name == "clock_timestamp") {
+        micros = SqlClock::now();
+    } else {
+        micros = name == "statement_timestamp" ? clock->statement : clock->transaction;
+    }
+    static constexpr int64_t units[] = {1000000,100000,10000,1000,100,10,1};
+    const auto unit = units[std::clamp(precision, 0, 6)];
+    const auto rounded = (micros + unit/2) / unit * unit;
+    static const int64_t epoch = Date(1970,1,1).convert() * 86400LL;
+    const auto seconds = epoch + rounded/1000000;
+    int offset = 0;
+    if (clock && kind != Kind::CurrentTimestamp) {
+        const auto named = ianaTimezoneOffsetMinutes(session->timeZone, seconds);
+        offset = named.value_or(session->timezoneOffsetMinutes);
+    }
+    auto value = formatTimestampWithTz(seconds, offset);
+    if (value.empty()) throw DbError("22008", "timestamp out of range");
+    if (kind == Kind::CurrentDate) return ExprValue("date", value.substr(0,10));
+    if (kind == Kind::LocalTimestamp || kind == Kind::LocalTime) value.resize(19);
+    if (const auto fraction = rounded % 1000000) {
+        auto digits = std::to_string(1000000 + fraction);
+        digits[0] = '.';
+        while (digits.back() == '0') digits.pop_back();
+        value.insert(19, digits);
+    }
+    if (kind == Kind::CurrentTime || kind == Kind::LocalTime) value.erase(0,11);
+    switch (kind) {
+        case Kind::CurrentTimestamp: return ExprValue("timestamptz", value);
+        case Kind::LocalTimestamp: return ExprValue("timestamp", value);
+        case Kind::CurrentTime: return ExprValue("timetz", value);
+        case Kind::LocalTime: return ExprValue("time", value);
+        default: throw DbError("XX000", "unknown SQL clock");
+    }
 }
 
 // Exact decimal types (PG rounds these half-up); float types take the
@@ -1272,12 +1310,8 @@ struct ExprEvaluator::BuiltinRegistry {
     std::map<std::string, char, std::less<>> volatility;
 };
 
-ExprEvaluator::ExprEvaluator() {
-    // Capture this instance's actual creation time before the one-time table
-    // initialization, including the first cold constructor in a process.
-    const std::time_t stableClock = std::time(nullptr);
+ExprEvaluator::ExprEvaluator() : stableClock_(std::time(nullptr)) {
     (void)builtinRegistry();
-    registerInstanceBuiltins(stableClock);
 }
 
 ExprEvaluator::ExprEvaluator(BuiltinRegistrySeed) {
@@ -8170,6 +8204,14 @@ struct SqlTypeOfFunction {
         throw DbError("XX000","pg_typeof requires its expression metadata context");
     }
 };
+// Store only the identity in the process-wide registry. A local native
+// override with the same name must never inherit this dispatch or signature.
+struct ContextBuiltin {
+    bool clock = false;
+    ExprValue operator()(const std::vector<ExprValue>&) const {
+        throw DbError("XX000", "builtin requires its evaluator");
+    }
+};
 struct SqlVersionFunction {
     ExprValue operator()(const std::vector<ExprValue>& args) const {
         if(!args.empty())throw DbError("42883","version does not accept arguments");
@@ -8972,6 +9014,12 @@ ResolvedScalarFunction resolveScalarFunction(
                 (call->args.empty() && call->namedArgs.empty());
             const bool typeOfSignature = callback==registry.end() || !callback->second.target<SqlTypeOfFunction>() ||
                 (call->args.size()==1 && call->namedArgs.empty());
+            const auto* context = callback == registry.end() ? nullptr : callback->second.target<ContextBuiltin>();
+            if (context && context->clock) {
+                if (!call->args.empty() || !call->namedArgs.empty()) continue;
+                if (call->hasOver || call->distinct || call->filter || !call->orderBy.empty())
+                    throw DbError("42809", result.name + " is not an aggregate or window function");
+            }
             const bool versionSignature = callback==registry.end() || !callback->second.target<SqlVersionFunction>() ||
                 (call->args.empty() && call->namedArgs.empty());
             if(callback!=registry.end() && callback->second.target<SqlVersionFunction>() && versionSignature &&
@@ -8985,6 +9033,7 @@ ResolvedScalarFunction resolveScalarFunction(
                 // typed routine in a later namespace still wins resolution.
                 if(polymorphicTypeOf && schema.empty()) {typeOfCandidate=true;continue;}
                 result.found=true;result.schema=candidateSchema;
+                if (context && context->clock) result.output="timestamptz";
                 // Legacy callers can defer input resolution until their typed
                 // row exists, but a genuine callback with a fixed declared
                 // result must not become TEXT (or inherit a numeric argument's
@@ -9501,17 +9550,7 @@ ExprValue ExprEvaluator::evalSqlValue(const FunctionCallExpr* e,const RowContext
     }
     default:break;
     }
-    const auto clock=sqlTimeValues_.find(kind);
-    if(clock==sqlTimeValues_.end())throw DbError("XX000","SQL value lost its clock owner");
-    auto value=clock->second({});
-    if(e->sqlValuePrecision && !value.isNull) {
-        const auto precision=std::min(*e->sqlValuePrecision,6);
-        if(precision) {
-            const auto zone=value.value.find('+',value.value.find(':'));
-            value.value.insert(zone==std::string::npos?value.value.size():zone,"."+std::string(precision,'0'));
-        }
-    }
-    return value;
+    return sqlClockValue(kind, stableClock_, "now", e->sqlValuePrecision.value_or(6));
 }
 
 // Bound statement inputs can be constants. A NULL read from a row, a routine
@@ -10068,7 +10107,9 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
                     argumentCollation, argument.collation);
         }
         ExprValue result;
-        if(const auto* keyword=it->second.target<SqlNameFunction>()) {
+        if (it->second.target<ContextBuiltin>()) {
+            result = evalContextBuiltin(name, args);
+        } else if(const auto* keyword=it->second.target<SqlNameFunction>()) {
             FunctionCallExpr intrinsic;
             intrinsic.sqlValue=keyword->kind;
             intrinsic.funcName=keyword->kind==sql_value_detail::Kind::CurrentCatalog?"current_catalog":name;
@@ -16226,15 +16267,10 @@ void ExprEvaluator::registerStatelessBuiltins() {
     // Date/time functions
     // ------------------------------------------------------------------------
 
-    // Stable clock functions share the evaluator's creation-time snapshot.
-    // The engine currently has a fixed UTC session timezone.
-
-    functions_["clock_timestamp"] = [](const std::vector<ExprValue>&) {
-        const std::string timestamp = formatUtcClock(
-            std::time(nullptr), "%Y-%m-%d %H:%M:%S");
-        return ExprValue(
-            "timestamptz", timestamp + "+00", timestamp.empty());
-    };
+    for (const auto* name : {"now", "transaction_timestamp", "statement_timestamp", "clock_timestamp"})
+        functions_[name] = ContextBuiltin{true};
+    for (const auto* name : {"age", "exists", "nextval", "currval", "lastval", "setval"})
+        functions_[name] = ContextBuiltin{};
 
     // Shared field extractor for extract() / date_part(); src is an ISO date or
     functions_["current_user"]=SqlNameFunction{sql_value_detail::Kind::CurrentUser};
@@ -17105,14 +17141,13 @@ void ExprEvaluator::registerStatelessBuiltins() {
     volatility_["xmlcomment"] = 'i';
 }
 
-void ExprEvaluator::registerInstanceBuiltins(std::time_t stableClock) {
-    const std::string stableDate =
-        formatUtcClock(stableClock, "%Y-%m-%d");
-    const std::string stableTimestamp =
-        formatUtcClock(stableClock, "%Y-%m-%d %H:%M:%S");
-    const std::string stableTime =
-        formatUtcClock(stableClock, "%H:%M:%S");
-
+ExprValue ExprEvaluator::evalContextBuiltin(const std::string& name, const std::vector<ExprValue>& a) const {
+    using Kind = FunctionCallExpr::SqlValue;
+    if (name == "now" || name == "transaction_timestamp" ||
+        name == "statement_timestamp" || name == "clock_timestamp") {
+        if (!a.empty()) throw DbError("42883", "function " + name + " does not exist");
+        return sqlClockValue(Kind::CurrentTimestamp, stableClock_, name, 6);
+    }
     auto intervalToTextPg = [](long long months, long long days, long long micros) -> std::string {
         std::string o;
         auto part = [&](long long v, const char* one, const char* many) {
@@ -17151,46 +17186,8 @@ void ExprEvaluator::registerInstanceBuiltins(std::time_t stableClock) {
         }
     };
 
-    functions_["now"] = [stableTimestamp](const std::vector<ExprValue>&) {
-        return ExprValue(
-            "timestamptz", stableTimestamp + "+00", stableTimestamp.empty());
-    };
-
-    sqlTimeValues_[sql_value_detail::Kind::CurrentDate] = [stableDate](const std::vector<ExprValue>&) {
-        return ExprValue("date", stableDate, stableDate.empty());
-    };
-
-    sqlTimeValues_[sql_value_detail::Kind::CurrentTimestamp] = [stableTimestamp](const std::vector<ExprValue>&) {
-        return ExprValue("timestamptz", stableTimestamp + "+00",
-                         stableTimestamp.empty());
-    };
-
-    sqlTimeValues_[sql_value_detail::Kind::LocalTimestamp] = [stableTimestamp](const std::vector<ExprValue>&) {
-        return ExprValue(
-            "timestamp", stableTimestamp, stableTimestamp.empty());
-    };
-
-    functions_["transaction_timestamp"] = [stableTimestamp](const std::vector<ExprValue>&) {
-        return ExprValue("timestamptz", stableTimestamp + "+00",
-                         stableTimestamp.empty());
-    };
-
-    functions_["statement_timestamp"] = [stableTimestamp](const std::vector<ExprValue>&) {
-        return ExprValue("timestamptz", stableTimestamp + "+00",
-                         stableTimestamp.empty());
-    };
-
-    sqlTimeValues_[sql_value_detail::Kind::CurrentTime] = [stableTime](const std::vector<ExprValue>&) {
-        return ExprValue("timetz", stableTime + "+00",
-                         stableTime.empty());
-    };
-
-    sqlTimeValues_[sql_value_detail::Kind::LocalTime] = [stableTime](const std::vector<ExprValue>&) {
-        return ExprValue("time", stableTime, stableTime.empty());
-    };
-
-    functions_["age"] = [intervalToTextPg, stableDate](
-                            const std::vector<ExprValue>& a) -> ExprValue {
+    if (name == "age") {
+        const auto stableDate = sqlClockValue(Kind::CurrentDate, stableClock_, "now", 6).value;
         if (a.empty() || a[0].isNull ||
             (a.size() >= 2 && a[1].isNull) || stableDate.empty())
             return ExprValue("interval", "", true);
@@ -17262,9 +17259,9 @@ void ExprEvaluator::registerInstanceBuiltins(std::time_t stableClock) {
         if (months < 0) { months += 12; y1 -= 1; }
         if (swapped) { months = -months; days = -days; micros = -micros; }
         return ExprValue("interval", intervalToTextPg(months, days, micros), false);
-    };
+    }
 
-    functions_["exists"] = [this](const std::vector<ExprValue>& a) -> ExprValue {
+    if (name == "exists") {
         if (a.empty() || a[0].isNull) return ExprValue("boolean", "", true);
         std::string sub = a[0].value;
         // the argument arrives wrapped by the caller: strip one
@@ -17334,33 +17331,29 @@ void ExprEvaluator::registerInstanceBuiltins(std::time_t stableClock) {
         }
         (void)scanFailed;
         return ExprValue("boolean", any ? "t" : "f", false);
-    };
+    }
 
-    functions_["nextval"] = [this, requireSequenceArity](
-        const std::vector<ExprValue>& a) -> ExprValue {
+    if (name == "nextval") {
         requireSequenceArity(a, 1, "nextval(regclass)");
         if (a[0].isNull) return ExprValue("bigint", "", true);
         int64_t v = g_engine.nextval(currentDB_, a[0].value);
         return ExprValue("bigint", std::to_string(v), false);
-    };
+    }
 
-    functions_["currval"] = [this, requireSequenceArity](
-        const std::vector<ExprValue>& a) -> ExprValue {
+    if (name == "currval") {
         requireSequenceArity(a, 1, "currval(regclass)");
         if (a[0].isNull) return ExprValue("bigint", "", true);
         int64_t v = g_engine.currval(currentDB_, a[0].value);
         return ExprValue("bigint", std::to_string(v), false);
-    };
+    }
 
-    functions_["lastval"] = [this, requireSequenceArity](
-        const std::vector<ExprValue>& a) -> ExprValue {
+    if (name == "lastval") {
         requireSequenceArity(a, 0, "lastval()");
         int64_t v = g_engine.lastval();
         return ExprValue("bigint", std::to_string(v), false);
-    };
+    }
 
-    functions_["setval"] = [this](
-        const std::vector<ExprValue>& a) -> ExprValue {
+    if (name == "setval") {
         if (a.size() != 2 && a.size() != 3) {
             throw DbError("42883",
                           "function setval(regclass, bigint [, boolean]) "
@@ -17385,9 +17378,9 @@ void ExprEvaluator::registerInstanceBuiltins(std::time_t stableClock) {
             currentDB_, a[0].value, static_cast<int64_t>(parsedValue),
             isCalled);
         return ExprValue("bigint", std::to_string(v), false);
-    };
+    }
 
-    decorateBuiltinCallbacks();
+    throw DbError("XX000", "unknown contextual builtin");
 }
 
 void ExprEvaluator::decorateBuiltinCallbacks() {

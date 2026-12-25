@@ -57,6 +57,41 @@ int main() {
     RowContext owned;owned.setSqlValue(FunctionCallExpr::SqlValue::CurrentUser,ExprValue("name","host_user"));
     assert(execution.evaluate(expr,owned).value=="host_user");++checked;
     ExprEvaluator direct;direct.setCurrentDB(database);
+    {
+        // Inject adjacent instants around midnight. The same evaluator must
+        // follow the active command and transaction even after a zone change.
+        const auto readClock = [&](const std::string& expression) {
+            const auto parsed=SQLParser().parse("SELECT "+expression);
+            assert(parsed.success);
+            const auto* select=static_cast<const SelectStmt*>(parsed.stmt.get());
+            const auto result=direct.eval(select->selectList.at(0).expr.get(),{});
+            assert(!result.isNull);
+            ++checked;
+            return result.value;
+        };
+        auto& clock=session.sqlClock;
+        const SqlClockScope outer(clock,false);
+        clock.transaction=1704067199987654LL;
+        clock.statement=1704067200123456LL;
+        const SqlClockScope nested(clock,true);
+        assert(readClock("now()")=="2023-12-31 23:59:59.987654+00");
+        assert(readClock("current_timestamp(3)")=="2023-12-31 23:59:59.988+00");
+        assert(readClock("current_timestamp(0)")=="2024-01-01 00:00:00+00");
+        assert(readClock("transaction_timestamp()")==readClock("current_timestamp"));
+        assert(readClock("statement_timestamp()")=="2024-01-01 00:00:00.123456+00");
+        assert(readClock("current_date")=="2023-12-31");
+        session.timeZone="Asia/Kathmandu";
+        session.timezoneOffsetMinutes=345;
+        assert(readClock("current_date")=="2024-01-01");
+        assert(readClock("localtimestamp(2)")=="2024-01-01 05:44:59.99");
+        assert(readClock("localtime(0)")=="05:45:00");
+        assert(readClock("current_time(4)")=="05:44:59.9877+05:45");
+        session.timeZone="UTC";
+        session.timezoneOffsetMinutes=0;
+        clock.endTransaction();
+        assert(readClock("now()")==readClock("statement_timestamp()"));
+    }
+    assert(session.sqlClock.statement==0);
     size_t effects=0;
     direct.registerFunction("current_user",[&](const std::vector<ExprValue>&){++effects;return ExprValue("name","fake callee");});
     const auto parsed=SQLParser().parse("SELECT current_user");assert(parsed.success);
