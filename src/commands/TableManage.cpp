@@ -1595,6 +1595,42 @@ DomainInputCheck checkScalarDomainInput(StorageEngine&, const std::string&,
         const StorageEngine::DomainAncestry&, const Column&, const std::string&,
         bool, LocalExpressionSyntax&);
 
+// Read and check each element before converting the next. An earlier
+// constraint violation beats a later bad integer.
+std::optional<ExprValue> integerDomainArrayInput(const DatumTypePtr& type,
+        const StorageEngine::DomainAncestry& domain, const Column& column,
+        const std::string& raw, const std::string& database, StorageEngine& engine,
+        LocalExpressionSyntax& syntax) {
+    const auto codec = type->arrayElement->codecOid;
+    const unsigned bits = codec == 21 ? 16 : codec == 23 ? 32 : codec == 20 ? 64 : 0;
+    if (!bits) return std::nullopt;
+    const auto flat = sql_array_text::parseFlat(raw);
+    std::vector<DatumArrayDimension> dims;
+    for (const auto& dim : flat.dimensions) dims.push_back({dim.length, dim.lower});
+    std::vector<ExprValue> items;
+    items.reserve(flat.elements.size());
+    for (const auto& field : flat.elements) {
+        if ((items.size() & 127U) == 0) checkForQueryInterrupt();
+        const auto item = field.decode();
+        std::string text;
+        if (item) {
+            const auto parsed = parsePostgresIntegerText(*item, bits);
+            if (parsed.error == IntegerTextError::InvalidSyntax)
+                throw DbError("22P02", "invalid input syntax for type " + column.dataType + ": " + *item);
+            if (parsed.error == IntegerTextError::OutOfRange)
+                throw DbError("22003", "value out of range for type " + column.dataType + ": " + *item);
+            text = std::to_string(parsed.value);
+        }
+        if (auto error = checkScalarDomainInput(engine, database, domain,
+                column, text, !item, syntax))
+            throw DbError(error->state, error->message);
+        items.emplace_back(type->arrayElement->qualifiedScalarName, std::move(text), !item);
+    }
+    ExprValue input(column.domainName, compound_value_detail::render(items, dims), false);
+    compound_value_detail::attach(input, std::move(items), std::move(dims), type);
+    return input;
+}
+
 // Own the same copied declaration for all assignments of this operation. The
 // catalog is fetched lazily, so ordinary mutations keep their existing path.
 class StoredArrayDomainChecks {
@@ -1690,43 +1726,18 @@ public:
             stored_regtype_detail::storageText(*value) == raw;
     }
 
-    // For integer domains, read and check each element before converting
-    // the next. An earlier constraint violation beats a later bad integer.
-    // Keep the checked datum through the second validation pass. Triggers
+    // Keep checked values through the second validation pass. Triggers
     // that replace the column also discard this datum.
     bool convertIntegerElements(size_t index, const Column& column, std::string& raw,
             const std::string& database, StorageEngine* engine,
             StorageEngine::OwningSqlRow& converted) {
         const auto& program = programs_.at(index);
-        const auto codec = program.declaration->arrayElement->codecOid;
-        const unsigned bits = codec == 21 ? 16 : codec == 23 ? 32 : codec == 20 ? 64 : 0;
-        if (!bits || !program.elements) return false;
-        const auto flat = sql_array_text::parseFlat(raw);
-        std::vector<DatumArrayDimension> dims;
-        for (const auto& dim : flat.dimensions) dims.push_back({dim.length, dim.lower});
-        std::vector<ExprValue> items;
-        items.reserve(flat.elements.size());
-        for (const auto& field : flat.elements) {
-            if ((items.size() & 127U) == 0) checkForQueryInterrupt();
-            const auto item = field.decode();
-            std::string text;
-            if (item) {
-                const auto parsed = parsePostgresIntegerText(*item, bits);
-                if (parsed.error == IntegerTextError::InvalidSyntax)
-                    throw DbError("22P02", "invalid input syntax for type " + column.dataType + ": " + *item);
-                if (parsed.error == IntegerTextError::OutOfRange)
-                    throw DbError("22003", "value out of range for type " + column.dataType + ": " + *item);
-                text = std::to_string(parsed.value);
-            }
-            if (auto error = checkScalarDomainInput(*engine, database, *program.elements,
-                    column, text, !item, syntax()))
-                throw DbError(error->state, error->message);
-            items.emplace_back(program.declaration->arrayElement->qualifiedScalarName, std::move(text), !item);
-        }
-        raw = compound_value_detail::render(items, dims);
-        ExprValue input(column.domainName, raw, false);
-        compound_value_detail::attach(input, std::move(items), std::move(dims), program.declaration);
-        converted.insert_or_assign(column.dataName, std::move(input));
+        if (!program.elements) return false;
+        auto input = integerDomainArrayInput(program.declaration, *program.elements, column,
+            raw, database, *engine, syntax());
+        if (!input) return false;
+        raw = input->value;
+        converted.insert_or_assign(column.dataName, std::move(*input));
         return true;
     }
 
@@ -1828,6 +1839,20 @@ DomainInputCheck checkScalarDomainInput(StorageEngine& engine,
 }
 
 } // namespace
+
+bool stored_domain::convertIntegerLiteral(StorageEngine& engine, const std::string& database,
+        const Column& column, const DatumTypePtr& type, ExprValue& value) {
+    if (!hasArrayCodec(type) || type->arrayElement->qualifiedScalarName != name(column)) return false;
+    const auto oid = type->arrayElement->codecOid;
+    if (oid != 20 && oid != 21 && oid != 23) return false;
+    const auto domain = engine.resolveDomainAncestry(database, name(column));
+    if (domain.name.empty()) throw DbError("XX001", "array element domain metadata is missing");
+    LocalExpressionSyntax syntax;
+    auto input = integerDomainArrayInput(type, domain, column, value.value, database, engine, syntax);
+    if (!input) return false;
+    value = std::move(*input);
+    return true;
+}
 
 void StorageEngine::validateScalarDomainValue(const std::string& database,
         const DomainAncestry& ancestry, const ExprValue& value) {
@@ -43438,7 +43463,7 @@ DBStatus StorageEngine::updateInternal(
                                      const std::set<std::string>& sourceNullColumns,
                                      std::map<size_t, std::string>& prepared,
                                      std::set<size_t>& preparedNullColumns,
-                                     bool finalValues) -> DBStatus {
+                                     bool finalValues, const OwningSqlRow* converted = nullptr) -> DBStatus {
         prepared.clear();
         preparedNullColumns.clear();
         for (const auto& kv : source) {
@@ -43491,7 +43516,9 @@ DBStatus StorageEngine::updateInternal(
                     if (stored_regtype_detail::scalarType(col.dataType)) {
                         // Already canonicalized once by the actual input owner.
                     } else if (arrayDomain) {
-                        storeVal = arrayDomainChecks.convertBaseInput(i, kv.second, dbname, this);
+                        if (!converted || !stored_domain::hasDomainElements(col) ||
+                            !arrayDomainChecks.retainsElements(i, col, kv.second, *converted))
+                            storeVal = arrayDomainChecks.convertBaseInput(i, kv.second, dbname, this);
                     } else if (col.isArray) {
                         try {
                             if (auto canonical = declaredArrayInput(col, kv.second)) {
@@ -44223,7 +44250,7 @@ DBStatus StorageEngine::updateInternal(
                         effectiveNullColumns);
             const DBStatus prepareStatus = prepareColumnUpdates(
                 effectiveUpdates, effectiveNullColumns, colUpdates,
-                colUpdateNullColumns, false);
+                colUpdateNullColumns, false, &convertedDomains);
             if (prepareStatus != DBStatus::OK) {
                 lockManager_.unlock(tablename);
                 return prepareStatus;
@@ -44385,7 +44412,7 @@ DBStatus StorageEngine::updateInternal(
         std::set<size_t> finalPreparedNullColumns;
         const DBStatus finalPrepareStatus = prepareColumnUpdates(
             finalAssignedValues, finalAssignedNullColumns,
-            finalPreparedValues, finalPreparedNullColumns, true);
+            finalPreparedValues, finalPreparedNullColumns, true, &convertedDomains);
         if (finalPrepareStatus != DBStatus::OK) {
             lockManager_.unlock(tablename);
             return finalPrepareStatus;

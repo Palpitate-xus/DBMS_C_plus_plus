@@ -116,3 +116,20 @@ def check_domain_array_columns(review, sql):
     ]:
         sql(query)
         sql("SELECT currval('public.element_calls')", rows=[[str(count)]])
+
+    # Once a trigger replaces a checked literal, its replacement must be
+    # validated too. A bad replacement rolls back earlier rows in this UPDATE.
+    sql('CREATE TABLE orders(id integer PRIMARY KEY, q inventory.price[])')
+    sql("INSERT INTO orders VALUES(1,'{1,2}'),(2,'{4,5}')")
+    sql("""CREATE FUNCTION change_qty() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.id=1 THEN NEW.q := '{9,8}'; END IF;
+            IF NEW.id=2 THEN NEW.q := '{0,8}'; END IF;
+            RETURN NEW;
+        END $$""")
+    sql("""CREATE TRIGGER change_qty BEFORE UPDATE ON orders
+           FOR EACH ROW EXECUTE FUNCTION change_qty()""")
+    sql("UPDATE orders SET q='{3,4}' WHERE id=1 RETURNING q", rows=[['{9.00,8.00}']])
+    sql("UPDATE orders SET q='{0,4}' WHERE id=1", state='23514')
+    sql("UPDATE orders SET q='{3,4}'", state='23514')
+    sql("SELECT q FROM orders ORDER BY id", rows=[['{9.00,8.00}'], ['{4.00,5.00}']])

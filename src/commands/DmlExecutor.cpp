@@ -5459,10 +5459,16 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
                 const auto target = arrayDomainTargets.find(identifier(assignment.first));
                 if (target != arrayDomainTargets.end() && stored_domain::hasDomainElements(*target->second) &&
                     !explicitDefaults.count(target->first)) {
-                    ExprEvaluator converter;
-                    converter.setCurrentDB(s.currentDB);
-                    converter.bindScalarFunctions(nullptr, &g_engine);
-                    value = converter.convertArrayDomainBase(target->second->domainName, value);
+                    const auto field = std::find_if(targetRange->columns.begin(), targetRange->columns.end(),
+                        [&](const auto& candidate) { return candidate.name == target->first; });
+                    if (field == targetRange->columns.end() ||
+                        !stored_domain::convertIntegerLiteral(g_engine, s.currentDB, *target->second,
+                                                             field->typeMetadata, value)) {
+                        ExprEvaluator converter;
+                        converter.setCurrentDB(s.currentDB);
+                        converter.bindScalarFunctions(nullptr, &g_engine);
+                        value = converter.convertArrayDomainBase(target->second->domainName, value);
+                    }
                     domainLiterals.emplace(literal, value);
                 }
             }

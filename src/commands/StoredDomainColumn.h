@@ -1,6 +1,12 @@
 #pragma once
 
 #include "interfaces/table_schema.h"
+#include "common/DatumType.h"
+
+namespace dbms {
+class StorageEngine;
+struct ExprValue;
+}
 
 namespace dbms::stored_domain {
 
@@ -20,5 +26,10 @@ inline std::string name(const Column& column) {
 inline bool inheritsDefault(const Column& column) {
     return !column.domainName.empty() && !hasDomainElements(column);
 }
+
+// Reuse integer input conversion and CHECK syntax for one literal. Other
+// declarations continue through the general expression converter.
+bool convertIntegerLiteral(StorageEngine&, const std::string& database,
+                           const Column&, const DatumTypePtr&, ExprValue&);
 
 } // namespace dbms::stored_domain
