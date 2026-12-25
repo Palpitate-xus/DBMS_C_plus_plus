@@ -6,6 +6,8 @@ import struct
 import sys
 import uuid
 
+from compat.lateral_projection import check_lateral_projection
+
 repo = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location('physical_origin_runner', repo/'tests/compat/pg_diff_runner.py')
 r = importlib.util.module_from_spec(spec)
@@ -132,6 +134,11 @@ try:
            [(1042,-1,8,1,True),(1700,-1,393222,2,True)], origins=[oid,oid])
     verify('SELECT c::character(3) AS v,CAST(n AS numeric(6,3)) AS w FROM identity_casts',
            [(1042,-1,7,0,False),(1700,-1,393223,0,False)], origins=[0,0])
+    if not reference:
+        query('BEGIN')
+    check_lateral_projection(c, sock, query)
+    if not reference:
+        query('ROLLBACK')
     # c is local to the derived source. Analysis must fail at Parse.
     parse = b'\0SELECT id FROM c\0'+struct.pack('!H',0)
     sock.sendall(c.typed(b'P',parse)+c.typed(b'S'))

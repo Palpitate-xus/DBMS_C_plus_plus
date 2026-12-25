@@ -16613,6 +16613,143 @@ static std::string rewriteLateralOuterFrame(
     return result;
 }
 
+// Classify each LATERAL output by its bound source occurrence. Only direct
+// columns may take this path: identical substituted SQL can still contain
+// volatile calls, locking clauses or correlated predicates.
+struct LateralProjection {
+    bool readOnce = false;
+    bool simpleCross = false;
+    std::string scanSql;
+    std::vector<std::pair<size_t, size_t>> leftColumns;
+    std::vector<std::string> names, types;
+};
+
+static LateralProjection planLateralProjection(const std::string& sql, const std::string& innerSql,
+                                               Session& session, const TableSchema& left) {
+    auto parsed = dbms::SQLParser{}.parseForResultDescription(sql);
+    const auto* root = parsed.isValid()
+        ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
+    if (!root || !root->ctes.empty() || root->setOp != dbms::SetOp::None) return {};
+    const auto* join = root->fromClause.get();
+    using From = dbms::FromItem;
+    if (!join || join->type != From::Type::Join || !join->left || !join->right ||
+        join->left->type != From::Type::Table || !join->left->columnAliases.empty() ||
+        !join->right->lateral || join->right->type != From::Type::Subquery) return {};
+    const auto* inner = dynamic_cast<const dbms::SelectStmt*>(join->right->subquery.get());
+    if (!inner || inner->command != dbms::SqlCommand::Select || inner->selectList.empty() ||
+        inner->setOp != dbms::SetOp::None || !inner->ctes.empty() || inner->whereClause ||
+        inner->having || !inner->groupBy.empty() || !inner->groupByElems.empty() ||
+        inner->groupingClause || inner->distinct || !inner->distinctOn.empty() ||
+        !inner->orderBy.empty() || !inner->windowDefs.empty() || !inner->locking.empty() ||
+        inner->hasRowCountClause || inner->limit || inner->offset ||
+        (inner->fromClause && (inner->fromClause->type != From::Type::Table ||
+                              inner->fromClause->tableSample))) return {};
+    const bool columnsOnly = std::all_of(inner->selectList.begin(), inner->selectList.end(),
+        [](const auto& target) {
+            const auto* star = dynamic_cast<const dbms::LiteralExpr*>(target.expr.get());
+            return dynamic_cast<const dbms::ColumnRefExpr*>(target.expr.get()) ||
+                   (star && star->value == "*");
+        });
+    if (!columnsOnly && inner->fromClause) return {};
+
+    try {
+        const auto bound = g_engine.bindResultDescription(
+            session.currentDB, sql, std::move(parsed), {});
+        const auto outputs = bound.statementOutputs.find(inner);
+        const auto refs = bound.projectionBindings.find(inner);
+        if (outputs == bound.statementOutputs.end() || refs == bound.projectionBindings.end() ||
+            outputs->second.empty() || outputs->second.size() != refs->second.size()) return {};
+        LateralProjection plan;
+        if (!columnsOnly) {
+            // For an empty left input a correlated expression must never
+            // execute, even to discover its type (e.g. a.id + nextval(...)).
+            // Keep only the description. Nonempty inputs still run per row.
+            bool correlated = false;
+            std::function<void(const dbms::Expr*)> visit = [&](const dbms::Expr* expr) {
+                if (!expr || correlated) return;
+                if (const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(expr)) {
+                    const auto& ref = column->binding;
+                    correlated = ref && ref->scopeDepth > 0 &&
+                        ref->sourceOrdinal < bound.sourceRanges.size() &&
+                        bound.sourceRanges[ref->sourceOrdinal].source == join->left.get();
+                } else visitWindowValueChildren(expr, visit);
+            };
+            for (const auto& target : inner->selectList) visit(target.expr.get());
+            if (!correlated) return {};
+            for (const auto& output : outputs->second) {
+                plan.names.push_back(output.name);
+                plan.types.push_back(output.type);
+            }
+            return plan;
+        }
+        plan.readOnce = inner->fromClause != nullptr;
+        plan.simpleCross = join->joinType == "CROSS" && !root->whereClause &&
+            root->groupBy.empty() && root->groupByElems.empty() && !root->groupingClause &&
+            !root->having && !root->distinct && root->distinctOn.empty() &&
+            root->windowDefs.empty() && root->locking.empty() && !root->hasRowCountClause &&
+            !join->left->tableSample &&
+            std::all_of(root->selectList.begin(), root->selectList.end(), [](const auto& item) {
+                return dynamic_cast<const dbms::ColumnRefExpr*>(item.expr.get()) != nullptr;
+            }) &&
+            std::all_of(root->orderBy.begin(), root->orderBy.end(), [](const auto& key) {
+                return dynamic_cast<const dbms::ColumnRefExpr*>(key.expr.get()) != nullptr;
+            });
+        std::vector<std::string> localColumns;
+        for (size_t i = 0; i < refs->second.size(); ++i) {
+            const auto& ref = refs->second[i].column;
+            if (!ref || ref->mergedUsing || ref->sourceOrdinal >= bound.sourceRanges.size()) return {};
+            const auto& range = bound.sourceRanges[ref->sourceOrdinal];
+            const auto index = ref->columnOrdinal;
+            if (range.ordinal != ref->sourceOrdinal || !range.source ||
+                range.viewQuery || range.cteStatement || range.triggerTransition ||
+                range.generatedRelation || range.relationName.empty() ||
+                range.relationSchema == "pg_catalog" || index >= range.columns.size() ||
+                range.columns[index].generated) return {};
+            plan.names.push_back(outputs->second[i].name);
+            plan.types.push_back(outputs->second[i].type);
+            if (range.source == join->left.get()) {
+                if (index >= left.len() || range.columns[index].name != left.cols[index].dataName ||
+                    left.cols[index].generatedKind) return {};
+                plan.leftColumns.emplace_back(i, index);
+                localColumns.emplace_back();
+            } else if (range.source == inner->fromClause.get()) {
+                localColumns.push_back(range.columns[index].name);
+            } else return {};
+        }
+        // Removing the right range also removes its qualification in
+        // ORDER BY. Keep separate slots when a renamed output could shadow
+        // a physical sort key (SELECT a.id, q.v AS id ... ORDER BY a.id).
+        if (plan.simpleCross && !plan.readOnce && !root->orderBy.empty()) {
+            if (std::any_of(root->selectList.begin(), root->selectList.end(),
+                            [](const auto& item) { return !item.alias.empty(); }) ||
+                !join->right->columnAliases.empty()) plan.simpleCross = false;
+            for (const auto& [output, input] : plan.leftColumns)
+                if (plan.names[output] != left.cols[input].dataName) plan.simpleCross = false;
+        }
+        if (plan.readOnce && !plan.leftColumns.empty()) {
+            // Only the table scan is independent. Retain its multiplicity,
+            // even when every output is supplied by the left input. Fill
+            // those slots from the current row after the scan.
+            const size_t from = dbms::findTopLevelSqlKeyword(innerSql, "from");
+            if (from == std::string::npos) return {};
+            plan.scanSql = "SELECT ";
+            for (size_t i = 0; i < localColumns.size(); ++i) {
+                if (i) plan.scanSql += ", ";
+                plan.scanSql += localColumns[i].empty()
+                    ? "1" : dbms::SQLParser::quoteIdentifier(localColumns[i]);
+                plan.scanSql += " AS __lat_slot_" + std::to_string(i);
+            }
+            plan.scanSql += " " + innerSql.substr(from);
+        }
+        return plan;
+    } catch (const dbms::DbError& error) {
+        // Unsupported metadata or an unresolved outer expression stays with
+        // the normal executor. Propagate cancellation and storage errors.
+        if (error.sqlState() != "0A000" && error.sqlState().substr(0, 2) != "42") throw;
+        return {};
+    }
+}
+
 static std::string processLateralJoins(const std::string& sql, Session& s,
                                       bool& failed) {
     failed = false;
@@ -17101,6 +17238,45 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
         for (const LateralVisibleColumn& visible : leftVisibleColumns)
             leftVisibleTbl.append(visible.column);
 
+        const auto projection = !foldingTail && !hasMaterializedLeftRelation &&
+            leftRelations.size() == 1
+            ? planLateralProjection(result, innerSelect, s, leftTbl) : LateralProjection{};
+        const bool direct = !projection.readOnce && !projection.leftColumns.empty();
+        if (projection.simpleCross && source && !joinRequiresOn) {
+            if (projection.readOnce && projection.leftColumns.empty()) {
+                // No correlation. Let the ordinary join consume a single
+                // derived relation instead of storing the Cartesian product.
+                std::string ordinary = result;
+                ordinary.erase(source->lateralBegin, sizeof("lateral") - 1);
+                return processDerivedTables(ordinary, s, failed);
+            }
+            if (direct) {
+                // A projection without FROM contributes exactly one row.
+                // Give the right alias its own visible names but refer to
+                // the same physical columns throughout the outer SELECT.
+                LateralMaterializedScope scope;
+                scope.qualifiers = leftColumnQualifiers;
+                scope.visibleColumns = leftVisibleColumns;
+                for (size_t i = 0; i < leftTbl.len(); ++i) {
+                    scope.physicalColumns.push_back(leftTbl.cols[i]);
+                    scope.physicalNames.push_back(dbms::SQLParser::quoteIdentifier(leftTbl.cols[i].dataName));
+                }
+                auto names = projection.names;
+                applyDerivedColumnAliases(names, rightColumnAliases);
+                for (const auto& [output, input] : projection.leftColumns) {
+                    auto column = leftTbl.cols[input];
+                    column.dataName = names[output];
+                    scope.visibleColumns.push_back({column, {scope.physicalNames.size()}});
+                    scope.physicalColumns.push_back(std::move(column));
+                    scope.physicalNames.push_back(scope.physicalNames.at(input));
+                    scope.qualifiers.push_back({alias});
+                }
+                const auto frame = result.substr(0, fromPos + 4) + " " +
+                    leftFactor + " " + result.substr(replacementEnd);
+                return rewriteLateralOuterFrame(frame, scope);
+            }
+        }
+
         struct LateralLeftRow {
             std::vector<std::string> values;
             std::vector<bool> nulls;
@@ -17184,40 +17360,54 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
                 }
             }
         } else {
-            leftRows.emplace_back();
             for (const LateralLeftRelation& relation : leftRelations) {
-                struct LateralStoredRow {
-                    std::string data;
-                    int64_t rid = -1;
+                // Copy the bitmap while its heap page is pinned. Decode
+                // each row once, after releasing the page lock: large
+                // values may require additional storage reads.
+                struct StoredRow {
+                    std::string payload;
+                    int64_t rid;
+                    std::vector<bool> nulls;
                 };
-                std::vector<LateralStoredRow> sourceRows;
-                g_engine.forEachRow(
+                const auto& schema = relation.schema;
+                std::vector<StoredRow> stored;
+                const bool scanned = g_engine.forEachRow(
                     s.currentDB, relation.resolvedName,
-                    [&](uint32_t pageId, uint16_t slotId, const char* data,
-                        size_t len) {
-                        sourceRows.push_back({
-                            std::string(data, len),
-                            dbms::StorageEngine::encodeRid(pageId, slotId)});
+                    [&](uint32_t pageId, uint16_t slotId, const char* data, size_t len) {
+                        stored.push_back({std::string(data, len),
+                            dbms::StorageEngine::encodeRid(pageId, slotId), {}});
+                        dbms::StorageEngine::captureCurrentScanNullBitmap(
+                            schema, data, len, stored.back().nulls);
                     });
-                std::vector<LateralLeftRow> products;
-                if (!sourceRows.empty() && !leftRows.empty()) {
-                    for (const LateralLeftRow& prefix : leftRows) {
-                        for (const LateralStoredRow& sourceRow : sourceRows) {
-                            LateralLeftRow product = prefix;
-                            for (size_t ci = 0; ci < relation.schema.len(); ++ci) {
-                                product.values.push_back(
-                                    g_engine.extractColumnValue(
-                                        sourceRow.data, relation.schema, ci));
-                                product.nulls.push_back(
-                                    g_engine.isColumnNullByRid(
-                                        s.currentDB, relation.resolvedName,
-                                        sourceRow.rid, ci));
-                            }
-                            products.push_back(std::move(product));
+                if (!scanned) throw dbms::DbError("XX000", "could not scan LATERAL input");
+                std::vector<LateralLeftRow> sourceRows;
+                sourceRows.reserve(stored.size());
+                for (auto& raw : stored) {
+                    auto& row = sourceRows.emplace_back();
+                    row.nulls = std::move(raw.nulls);
+                    if (row.nulls.empty()) {
+                        for (size_t i = 0; i < schema.len(); ++i)
+                            row.nulls.push_back(g_engine.isColumnNullByRid(
+                                s.currentDB, relation.resolvedName, raw.rid, i));
+                    }
+                    row.values.reserve(schema.len());
+                    for (size_t i = 0; i < schema.len(); ++i)
+                        row.values.push_back(row.nulls[i] ? std::string{} :
+                            g_engine.extractColumnValue(raw.payload, schema, i, s.currentDB));
+                }
+                if (&relation == &leftRelations.front()) {
+                    leftRows = std::move(sourceRows);
+                } else {
+                    std::vector<LateralLeftRow> products;
+                    for (const auto& prefix : leftRows) {
+                        for (const auto& row : sourceRows) {
+                            auto& product = products.emplace_back(prefix);
+                            product.values.insert(product.values.end(), row.values.begin(), row.values.end());
+                            product.nulls.insert(product.nulls.end(), row.nulls.begin(), row.nulls.end());
                         }
                     }
+                    leftRows.swap(products);
                 }
-                leftRows.swap(products);
                 if (leftRows.empty()) break;
             }
         }
@@ -17271,8 +17461,9 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
             }
         }
         std::vector<std::string> projectedNames;
-        const auto outerQualifiers = lateralOuterQualifiers(
-            innerSelect, leftColumnQualifiers, projectedNames);
+        const auto outerQualifiers = direct || projection.readOnce
+            ? std::vector<std::vector<std::string>>{}
+            : lateralOuterQualifiers(innerSelect, leftColumnQualifiers, projectedNames);
         const auto nameRightColumns = [&](std::vector<std::string>& columns) {
             if (projectedNames.size() == columns.size()) {
                 for (size_t i = 0; i < columns.size(); ++i)
@@ -17280,9 +17471,22 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
             }
             applyDerivedColumnAliases(columns, rightColumnAliases);
         };
+        std::vector<std::string> rowColNames;
+        std::vector<std::string> rowColTypes;
+        std::vector<std::vector<std::string>> rowStructuredRows;
+        std::vector<std::vector<bool>> rowStructuredNulls;
+        bool rowStructuredAvailable = false;
+        std::vector<std::string> rows;
+        bool haveIndependentRows = false;
+        if (direct) {
+            rowColNames = projection.names;
+            rowColTypes = projection.types;
+            rowStructuredAvailable = true;
+            rowStructuredRows.emplace_back(rowColNames.size());
+            rowStructuredNulls.emplace_back(rowColNames.size());
+        }
         for (const auto& leftRow : leftRows) {
             if (foldingTail) break;
-            std::string replacedSql = innerSelect;
             if (leftRow.values.size() != leftTbl.len() ||
                 leftRow.nulls.size() != leftTbl.len()) {
                 cout << "ERROR: malformed structured LATERAL left row "
@@ -17292,47 +17496,64 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
             }
             const std::vector<std::string>& outerValues = leftRow.values;
             const std::vector<bool>& outerNulls = leftRow.nulls;
-            // Replace left table column references with literal values
-            for (size_t ci = 0; ci < leftTbl.len(); ++ci) {
-                const dbms::Column& column = leftTbl.cols[ci];
-                const std::string& val = outerValues[ci];
-                std::string escVal;
-                for (char c : val) {
-                    if (c == '\'') escVal += "''";
-                    else escVal += c;
-                }
-                const bool isNull = outerNulls[ci];
-                const bool isNum = column.dataType != "char" &&
-                                   !column.isVariableLength;
-                const std::string lit = isNull
-                    ? "null" : (isNum ? escVal : "'" + escVal + "'");
+            if (!direct && !haveIndependentRows) {
+                std::string replacedSql = projection.scanSql.empty() ? innerSelect : projection.scanSql;
+                if (!projection.readOnce) {
+                    // Replace left table column references with literal values
+                    for (size_t ci = 0; ci < leftTbl.len(); ++ci) {
+                        const dbms::Column& column = leftTbl.cols[ci];
+                        const std::string& val = outerValues[ci];
+                        std::string escVal;
+                        for (char c : val) {
+                            if (c == '\'') escVal += "''";
+                            else escVal += c;
+                        }
+                        const bool isNull = outerNulls[ci];
+                        const bool isNum = column.dataType != "char" &&
+                                           !column.isVariableLength;
+                        const std::string lit = isNull
+                            ? "null" : (isNum ? escVal : "'" + escVal + "'");
 
-                replaceLateralQualifiedColumn(
-                    replacedSql, outerQualifiers[ci], column.dataName, lit);
+                        replaceLateralQualifiedColumn(
+                            replacedSql, outerQualifiers[ci], column.dataName, lit);
+                    }
+                    substituteLateralBareScalarTargets(
+                        replacedSql, s, leftVisibleTbl,
+                        leftRow.visibleValues, leftRow.visibleNulls);
+                }
+                bool rowExecutionFailed = false;
+                std::string rowFailureText;
+                rows = runDerivedSubQueryFull(
+                    replacedSql, s, rowColNames, &rowColTypes,
+                    &rowStructuredRows, &rowStructuredNulls,
+                    &rowStructuredAvailable, &rowExecutionFailed,
+                    &rowFailureText);
+                if (rowColNames.empty()) {
+                    rows = runDerivedSubQuery(replacedSql, s, rowColNames);
+                    rowStructuredAvailable = false;
+                }
+                if (rowColNames.empty() && rowExecutionFailed) {
+                    reportNestedQueryFailure(rowFailureText);
+                    failed = true;
+                    return result;
+                }
+                haveIndependentRows = projection.readOnce;
             }
-            substituteLateralBareScalarTargets(
-                replacedSql, s, leftVisibleTbl,
-                leftRow.visibleValues, leftRow.visibleNulls);
-            std::vector<std::string> rowColNames;
-            std::vector<std::string> rowColTypes;
-            std::vector<std::vector<std::string>> rowStructuredRows;
-            std::vector<std::vector<bool>> rowStructuredNulls;
-            bool rowStructuredAvailable = false;
-            bool rowExecutionFailed = false;
-            std::string rowFailureText;
-            auto rows = runDerivedSubQueryFull(
-                replacedSql, s, rowColNames, &rowColTypes,
-                &rowStructuredRows, &rowStructuredNulls,
-                &rowStructuredAvailable, &rowExecutionFailed,
-                &rowFailureText);
-            if (rowColNames.empty()) {
-                rows = runDerivedSubQuery(replacedSql, s, rowColNames);
-                rowStructuredAvailable = false;
-            }
-            if (rowColNames.empty() && rowExecutionFailed) {
-                reportNestedQueryFailure(rowFailureText);
-                failed = true;
-                return result;
+            if (!projection.leftColumns.empty()) {
+                if (!rowStructuredAvailable || rowStructuredRows.size() != rowStructuredNulls.size() ||
+                    rowColNames.size() != projection.names.size())
+                    throw dbms::DbError("XX000", "invalid LATERAL projection shape");
+                for (size_t r = 0; r < rowStructuredRows.size(); ++r) {
+                    if (rowStructuredRows[r].size() != rowColNames.size() ||
+                        rowStructuredNulls[r].size() != rowColNames.size())
+                        throw dbms::DbError("XX000", "invalid LATERAL projection row");
+                    for (const auto& [output, input] : projection.leftColumns) {
+                        rowStructuredRows[r][output] = outerValues[input];
+                        rowStructuredNulls[r][output] = outerNulls[input];
+                    }
+                }
+                rowColNames = projection.names;
+                rowColTypes = projection.types;
             }
             // Some FROM-less scalar SELECT paths do not publish a row
             // description when their per-outer-row WHERE predicate filters
@@ -17471,7 +17692,7 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
                 }
                 for (const std::string& row : rows)
                     appendRawRow(row, false);
-                matchedRightRow = !rows.empty();
+                matchedRightRow = direct || !rows.empty();
             }
             if (leftOuterJoin && !matchedRightRow) {
                 if (!rowStructuredAvailable) {
@@ -17493,23 +17714,25 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
             }
         }
 
-        // An empty left input still has a well-defined RowDescription and an
-        // empty LATERAL result.  Probe the inner query with NULL outer values
-        // to obtain its columns/types so we can materialize an empty combined
-        // relation instead of leaving raw LATERAL syntax for the legacy FROM
-        // parser to misread as a relation name.
-        if (leftRows.empty() && !foldingTail) {
-            std::string probeSql = innerSelect;
+        // Prefer bound metadata over executing the inner query with a
+        // synthetic NULL left row. Independent scans still run normally.
+        if (leftRows.empty() && !projection.readOnce && !projection.names.empty()) {
+            rightColNames = projection.names;
+            rightColTypes = projection.types;
+            nameRightColumns(rightColNames);
+        } else if (leftRows.empty() && !foldingTail) {
+            std::string probeSql = projection.scanSql.empty() ? innerSelect : projection.scanSql;
             std::vector<std::string> nullVisibleValues(leftVisibleTbl.len());
             std::vector<bool> nullVisibleColumns(leftVisibleTbl.len(), true);
-            for (size_t ci = 0; ci < leftTbl.len(); ++ci) {
+            for (size_t ci = 0; ci < outerQualifiers.size(); ++ci) {
                 replaceLateralQualifiedColumn(
                     probeSql, outerQualifiers[ci],
                     leftTbl.cols[ci].dataName, "null");
             }
-            substituteLateralBareScalarTargets(
-                probeSql, s, leftVisibleTbl, nullVisibleValues,
-                nullVisibleColumns);
+            if (!projection.readOnce)
+                substituteLateralBareScalarTargets(
+                    probeSql, s, leftVisibleTbl, nullVisibleValues,
+                    nullVisibleColumns);
             std::vector<std::vector<std::string>> probeRows;
             std::vector<std::vector<bool>> probeNulls;
             bool probeStructured = false;
@@ -17517,6 +17740,10 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
                 probeSql, s, rightColNames, &rightColTypes,
                 &probeRows, &probeNulls, &probeStructured);
             allRowsStructured = probeStructured;
+            if (!projection.leftColumns.empty() && !rightColNames.empty()) {
+                rightColNames = projection.names;
+                rightColTypes = projection.types;
+            }
             if (!rightColNames.empty())
                 nameRightColumns(rightColNames);
         }
@@ -17527,7 +17754,8 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
         std::vector<std::string> combinedColTypes;
         for (size_t ci = 0; ci < leftTbl.len(); ++ci) {
             combinedColNames.push_back("__lat_l_" + std::to_string(ci));
-            combinedColTypes.push_back(leftTbl.cols[ci].dataType);
+            combinedColTypes.push_back(leftTbl.cols[ci].dataType +
+                                       (leftTbl.cols[ci].isArray ? "[]" : ""));
         }
         for (size_t ci = 0; ci < rightColNames.size(); ++ci) {
             combinedColNames.push_back("__lat_r_" + std::to_string(ci));

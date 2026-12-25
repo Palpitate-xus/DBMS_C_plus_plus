@@ -3269,11 +3269,19 @@ public:
                 continue;
             }
             if (const auto* star = dynamic_cast<ColumnRefExpr*>(item.expr.get()); star && star->isWildcard) {
-                bool found = false;
-                if (!scopes.empty()) for (const auto& range : scopes.front()) {
+                // As with a scalar column, the nearest matching qualifier
+                // wins. A LATERAL target can expand a left input's star.
+                const auto level = std::find_if(scopes.begin(), scopes.end(), [&](const auto& scope) {
+                    return std::any_of(scope.begin(), scope.end(),
+                        [&](const auto& range) { return rangeMatches(*star, range); });
+                });
+                if (level == scopes.end())
+                    throw DbError("42P01", "missing FROM-clause entry for qualified star");
+                const size_t depth = static_cast<size_t>(level - scopes.begin());
+                for (const auto& range : *level) {
                     if (!rangeMatches(*star, range)) continue;
                     requireCompleteStar(range);
-                    found = true; columns.insert(columns.end(), range.columns.begin(), range.columns.end());
+                    columns.insert(columns.end(), range.columns.begin(), range.columns.end());
                     for (size_t i=0; i<range.columns.size(); ++i)
                         if (range.columns[i].collation || setCollationDepth)
                             setResultCollation(columns[columns.size()-range.columns.size()+i],
@@ -3284,9 +3292,8 @@ public:
                     if (bindings)
                         for (size_t i=0;i<range.columns.size();++i)
                             bindings->push_back({item.expr.get(),
-                                QueryColumnBinding{0,range.occurrence,i,range.columns[i].type,range.mergedUsing,range.columns[i].typeOid,range.columns[i].typeMetadata}});
+                                QueryColumnBinding{depth,range.occurrence,i,range.columns[i].type,range.mergedUsing,range.columns[i].typeOid,range.columns[i].typeMetadata}});
                 }
-                if (!found) throw DbError("42P01", "missing FROM-clause entry for qualified star");
                 continue;
             }
             std::string name = "?column?";
