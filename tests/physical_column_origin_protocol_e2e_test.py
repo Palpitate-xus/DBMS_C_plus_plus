@@ -116,6 +116,8 @@ try:
                 ('SELECT v FROM '+right, ids[1], b'right side'),
                 ('SELECT a.v AS v FROM '+right+' AS a', ids[1], b'right side'),
                 ('SELECT a.v AS v FROM '+right+' AS b', ids[0], b'left side'),
+                ('SELECT a.v FROM '+right+' AS b', ids[0], b'left side'),
+                ('SELECT a.v', ids[0], b'left side'),
                 ('SELECT a.v AS v', ids[0], b'left side')):
             sql = 'SELECT a.id,q.v FROM '+left+' a CROSS JOIN LATERAL ('+source+') q ORDER BY a.id'
             for binary in (False, True):

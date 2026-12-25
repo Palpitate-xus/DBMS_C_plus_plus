@@ -15943,13 +15943,27 @@ static std::vector<std::string> lateralIdentifierPath(
 // this SELECT. Filter the substitution inputs once for both real rows and
 // the empty-input probe, without changing the outer JOIN's own namespace.
 static std::vector<std::vector<std::string>> lateralOuterQualifiers(
-    const std::string& inner, std::vector<std::vector<std::string>> qualifiers) {
+    const std::string& inner, std::vector<std::vector<std::string>> qualifiers,
+    std::vector<std::string>& projectedNames) {
     if (inner.empty()) return qualifiers;
     auto parsed = dbms::SQLParser{}.parseForBinding(inner);
     const auto* select = parsed.isValid()
         ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
-    if (!select || !select->fromClause || !select->ctes.empty() ||
-        select->setOp != dbms::SetOp::None) return qualifiers;
+    if (!select || !select->ctes.empty() || select->setOp != dbms::SetOp::None)
+        return qualifiers;
+
+    // Replacing a Var with a literal loses its implicit output name. Save
+    // direct column names by ordinal before evaluating any left row.
+    for (const auto& target : select->selectList) {
+        const auto* ref = dynamic_cast<const dbms::ColumnRefExpr*>(target.expr.get());
+        if (ref && ref->isWildcard) {
+            projectedNames.clear(); // the expanded width belongs to the row producer
+            break;
+        }
+        projectedNames.push_back(ref && target.alias.empty() && !ref->table.empty()
+            ? ref->column : std::string{});
+    }
+    if (!select->fromClause) return qualifiers;
 
     std::set<std::vector<std::string>> local;
     std::vector<const dbms::FromItem*> pending{select->fromClause.get()};
@@ -17256,7 +17270,16 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
                 allStructuredNulls.push_back(row.nulls);
             }
         }
-        const auto outerQualifiers = lateralOuterQualifiers(innerSelect, leftColumnQualifiers);
+        std::vector<std::string> projectedNames;
+        const auto outerQualifiers = lateralOuterQualifiers(
+            innerSelect, leftColumnQualifiers, projectedNames);
+        const auto nameRightColumns = [&](std::vector<std::string>& columns) {
+            if (projectedNames.size() == columns.size()) {
+                for (size_t i = 0; i < columns.size(); ++i)
+                    if (!projectedNames[i].empty()) columns[i] = projectedNames[i];
+            }
+            applyDerivedColumnAliases(columns, rightColumnAliases);
+        };
         for (const auto& leftRow : leftRows) {
             if (foldingTail) break;
             std::string replacedSql = innerSelect;
@@ -17331,7 +17354,7 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
                 }
                 break;
             }
-            applyDerivedColumnAliases(rowColNames, rightColumnAliases);
+            nameRightColumns(rowColNames);
             if (rightColNames.empty()) {
                 rightColNames = rowColNames;
                 rightColTypes = rowColTypes;
@@ -17495,7 +17518,7 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
                 &probeRows, &probeNulls, &probeStructured);
             allRowsStructured = probeStructured;
             if (!rightColNames.empty())
-                applyDerivedColumnAliases(rightColNames, rightColumnAliases);
+                nameRightColumns(rightColNames);
         }
 
         if (rightColNames.empty() && !foldingTail) break;
