@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 嵌套函数的返回类型和字符串截取
+
+[PostgreSQL 的函数选择规则](https://www.postgresql.org/docs/18/typeconv-func.html)考虑可见模式和参数类型。[解析器](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/parser/parse_func.c)在同一调用上记录函数编号和结果类型。[SQLite](https://github.com/sqlite/sqlite/blob/master/src/resolve.c)按名称和参数个数查找函数。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/planner/binder/expression/bind_function_expression.cpp)先处理子表达式，再用其类型选择外层函数。
+
+本库在一次解析中同时取得函数身份和结果类型。处理外层函数时，如果内层函数的声明已经确定，并且没有额外类型提示或独立的列类型信息，就直接使用该声明。不会为推断类型而执行函数，也不会在连接或语句间共享这次选择。
+
+按照 [PostgreSQL 字符串函数说明](https://www.postgresql.org/docs/18/functions-string.html)检查 `left`、`right` 的参数，按截取方向寻找字符边界。测试涵盖普通 SQL、二进制参数、同名自定义函数和原生接口。[验证范围](test-report.md#nested-functions-20261225) · [计时方法](performance-report-2026-10-30.md#nested-functions-20261225)
+
+`FUNC-01`、`FUNC-04` 保持部分实现。其他函数的参数匹配和执行时机仍需逐项核对。
+
 ## 2026-12-25 · 事务时间、命令时间和实时时间
 
 [PostgreSQL 18](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT)分别提供事务开始、命令开始和当前系统时间。[简单查询协议](https://www.postgresql.org/docs/18/protocol-flow.html)允许一条消息携带多条 SQL，消息内的 `statement_timestamp()` 保持一致。[DuckDB](https://duckdb.org/docs/2.0/sql/functions/timestamptz)也以事务开始时刻计算 `now()`。[SQLite](https://www.sqlite.org/lang_datefunc.html)则保证同一次 `sqlite3_step()` 内多次使用 `now` 取得相同值。

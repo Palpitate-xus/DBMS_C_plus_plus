@@ -2,6 +2,16 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Reuse nested scalar declarations and resolve LEFT and RIGHT by argument types",
+      "gap_ids": ["FUNC-01", "FUNC-04"],
+      "status": "partial",
+      "evidence": ["src/expression/ExprEvaluator.cpp", "src/expression/expr_helper.cpp", "src/commands/TableManage.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/generic_stored_signature_test.cpp", "tests/string_functions_test.cpp", "tests/string_length_signature_protocol_e2e_test.py", "tests/scalar_result_null_bitmap_test.cpp"],
+      "verification": [
+        "Compare text and binary results, signed length limits, UTF-8 boundaries, strict NULL handling, stored overloads and native callbacks. Check that type analysis does not execute nested calls. Other builtins and volatility rules remain open."
+      ]
+    },
+    {
       "issue": "2026-12-25 Keep MERGE index probes usable across cache writeback and fall back during transaction registration",
       "gap_ids": ["DML-04", "DML-05", "OPT-06"],
       "status": "partial",

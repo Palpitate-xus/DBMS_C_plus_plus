@@ -4,6 +4,25 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="nested-functions-20261225"></a>
+
+## 截取订单号的前缀和尾号
+
+```sql
+SELECT left('订单-123', 2) AS a,
+       right('订单-123', 3) AS b,
+       length(lower(upper('dbms'))) AS n;
+```
+
+结果为 `订单`、`123` 和 `4`。`left` 从左边取字符，`right` 从右边取字符。中文和表情符号按 Unicode 码点计数，组合重音另算一个码点。
+
+- 数量为零时返回空字符串。正数超过字符串长度时返回整个字符串。
+- 负数表示去掉另一端的字符。例如 `left('订单-123', -4)` 返回 `订单`，`right('订单-123', -3)` 返回 `123`。
+- 传入空值 `NULL` 时返回空值。带引号的 `'NULL'` 是四个字符。
+- 第二个参数的类型为 `integer`。内置函数收到 `2147483648` 时找不到匹配的函数，报 `42883`。若写成 `'2147483648'`，转换为整数时会报超出范围的 `22003`。
+
+[测试结果](test-report.md#nested-functions-20261225) · [查询耗时](performance-report-2026-10-30.md#nested-functions-20261225)
+
 <a id="transaction-clock-20261225"></a>
 
 ## 在同一笔事务里记录时间

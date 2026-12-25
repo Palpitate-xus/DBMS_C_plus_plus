@@ -4,6 +4,75 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="nested-functions-20261225"></a>
+
+## 2026-12-25 · 多个函数嵌套调用
+
+`SELECT length(lower(upper('dbms')))` 两轮耗时分别降低了 86.3% 和 86.0%。本库在分析外层函数时复用内层函数已确定的返回类型。截取长文本的结尾时可以从末尾往前数，避免从头扫描所有字符。
+
+表中每格按第一轮 / 第二轮排列，耗时单位为毫秒。降低比例为 `1 − 新版耗时 / 旧版耗时`，负数表示变慢。本库新旧两个版本使用相同的编译选项。PostgreSQL 开启了编译优化，耗时仅供参考。
+
+| 查询 | 旧版 `66569843` | 新版 `76c7e6dc` | 耗时降低 | PostgreSQL 18.6 |
+| --- | ---: | ---: | ---: | ---: |
+| 返回常量 | 2.04 / 1.88 | 1.92 / 1.83 | 6.0% / 2.3% | 0.274 / 0.286 |
+| 绝对值、大写和字符串长度 | 69.63 / 74.46 | 22.06 / 22.90 | 68.3% / 69.2% | 0.332 / 0.352 |
+| 连续调用三个函数 | 157.26 / 149.18 | 21.49 / 20.82 | 86.3% / 86.0% | 0.349 / 0.342 |
+| 调用自定义函数再取绝对值 | 48.13 / 51.67 | 19.86 / 21.63 | 58.7% / 58.1% | 0.331 / 0.363 |
+| 短文本两端各取两个字符 | 10.17 / 11.07 | 9.03 / 9.05 | 11.2% / 18.2% | 0.317 / 0.325 |
+| 按主键查长文本，两端各取三个字符 | 29.73 / 31.68 | 21.39 / 21.72 | 28.0% / 31.4% | 2.138 / 2.199 |
+| 转大写后取前两个字符并计数 | 59.61 / 59.81 | 20.58 / 21.18 | 65.5% / 64.6% | 0.358 / 0.346 |
+
+### 如何复测
+
+用相同的 GCC 13.3 分别编译两个版本。项目的 `dbms_main` 目标默认指定 `-O2`，本次使用 `CMAKE_CXX_COMPILER_LAUNCHER` 在编译命令末尾追加 `-O0`。可在各自的源码目录执行以下命令来复现编译选项。测试只用本地 TCP，未启用 TLS。
+
+```sh
+mkdir -p build
+printf '%s\n' '#!/bin/sh' 'exec "$@" -O0' > build/compile-no-opt
+chmod +x build/compile-no-opt
+cmake -S . -B build/no-opt -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON \
+  -DCMAKE_CXX_COMPILER_LAUNCHER="$PWD/build/compile-no-opt"
+cmake --build build/no-opt --target dbms_main
+```
+
+在三个空库分别建表，写入一条含 131,072 个字符的记录。按 UTF-8 编码后占 229,376 字节。建好自定义函数后，逐条执行下面七条查询。
+
+```sql
+CREATE TABLE pieces(id integer PRIMARY KEY, v text);
+INSERT INTO pieces VALUES (1, repeat('aé中Z', 32768));
+CREATE FUNCTION public.bump(val integer) RETURNS integer
+  LANGUAGE SQL IMMUTABLE AS $$SELECT val+1$$;
+
+SELECT 1;
+SELECT abs(-42),length(upper('dbms'));
+SELECT length(lower(upper('dbms')));
+SELECT abs(public.bump(-43));
+SELECT left('ab中',2),right('ab中',2);
+SELECT left(v,3),right(v,3) FROM pieces WHERE id=1;
+SELECT length(left(upper('abc'),2));
+```
+
+客户端和三个数据库进程固定在逻辑处理器 45。每个库使用一个本地 TCP 长连接，启用 `TCP_NODELAY`，使用简单查询协议。每种查询先核对一次结果，预热两组，再测 12 组。每组轮换三个数据库的执行顺序，每个库连续运行两次，计时包括客户端收发、解码和结果检查。取每组单次平均耗时的中位数。第二轮交换本库新旧版本的初始顺序，重新建库。
+
+本库为 GCC 13.3、C++17、`-O0`、ICU 和 zlib。PostgreSQL 18.6 为 `-O2`。其他处理器同时运行回归测试。这里测的是短查询的单连接往返时间，不能据此推算发布版性能、多用户吞吐量或全部 SQL 的提速幅度。
+
+### 短文本复测
+
+为检查机器负载的影响，只保留 `SELECT 1` 和短文本截取查询，预热 4 组，再测 60 组，每组各执行 5 次。每轮每个库每条查询计时 300 次，仍然轮换执行顺序。
+
+| 查询 | 旧版毫秒 | 新版毫秒 | 耗时降低 |
+| --- | ---: | ---: | ---: |
+| `SELECT 1` | 1.88 / 2.19 | 1.72 / 1.75 | 8.7% / 20.1% |
+| 短文本两端各取两个字符 | 11.14 / 9.72 | 9.32 / 8.57 | 16.4% / 11.9% |
+
+两轮短文本查询耗时都缩短了。第二轮中，常量查询的变化幅度更大，所以这组数据无法单独衡量截取算法本身的收益。
+
+### 查询时间花在哪里
+
+另用独立进程连续执行 160 次 `SELECT abs(-42),length(upper('dbms'))`，每消耗约 2 毫秒 CPU 时间记录一次调用栈。旧版 5,733 次采样中有 3,113 次经过 `inferParsedInputType`，新版 2,090 次中有 349 次经过该函数。这个比例反映采样时调用栈中是否有类型推断，包含其内部调用。
+
+最初加入截取参数检查时，短文本查询比旧版慢了约 26% 至 27%。后续减少了查询准备时重复的函数查找，也省去了已确定为普通文本的引号常量的重复转换。表中使用修复了原生截取边界的 `76c7e6dc`。[参数和恢复测试](test-report.md#nested-functions-20261225) · [运行示例](MANUAL.md#nested-functions-20261225)
+
 <a id="transaction-clock-20261225"></a>
 
 ## 2026-12-25 · 减少重复注册函数和格式化时间

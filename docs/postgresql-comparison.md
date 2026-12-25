@@ -2,6 +2,12 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+## 2026-12-25 · 从字符串两端截取字符
+
+`left(text, integer)` 和 `right(text, integer)` 支持负数、空值和多字节字符。两者按实际参数类型选择函数。例如 `left(123, 1)` 在旧版返回 `1`。现在若没有匹配的自定义函数，本库与 PostgreSQL 18.6 都会报 `42883`。
+
+`right('abc', -2147483648)` 是个特例，两个库实测都返回 `abc`。这是对指定版本的观察。直接调用本项目的 C++ 接口时，原有约定保持不变，这个长度会得到空字符串。[手册](MANUAL.md#nested-functions-20261225) · [协议对照](test-report.md#nested-functions-20261225) · [性能](performance-report-2026-10-30.md#nested-functions-20261225)
+
 ## 2026-12-25 · 同一事务中的时间
 
 同一事务中分别执行两次查询，现在本库和 PostgreSQL 18.6 都会保留相同的 `now()`，而 `statement_timestamp()` 随收到的命令更新。`transaction_timestamp()`、`statement_timestamp()` 和 `clock_timestamp()` 的返回类型从文本改为带时区的时间戳。在四个时区和七档小数精度下，按各库自身的事务起点检查结果均通过。
