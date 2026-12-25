@@ -1,4 +1,7 @@
 """Check owned TOAST catalog objects against PostgreSQL 18 with --reference18."""
+import random
+import string
+
 from compat.numeric_type_review import Review
 
 
@@ -54,18 +57,29 @@ def main():
     try:
         q('CREATE TABLE wide_table(id integer, value_text text)')
         ids = check('wide_table', True)
+        payload = ''.join(random.Random(751).choices(string.ascii_letters + string.digits, k=32000))
+        q(f"INSERT INTO wide_table VALUES (9,'{payload}')")
+        q('BEGIN')
+        q('ALTER TABLE wide_table SET UNLOGGED')
+        transient = check('wide_table', True)
+        assert transient[0] == ids[0] and set(transient[1:]).isdisjoint(ids[1:])
+        assert q('SELECT value_text FROM wide_table') == [[payload]]
+        q('ROLLBACK')
+        check('wide_table', True, ids)
+        assert q(f"SELECT oid FROM pg_class WHERE oid IN ({transient[1]},{transient[2]})") == []
         for mode in ('UNLOGGED', 'LOGGED'):
             old = ids
             old_node = q(f"SELECT relfilenode FROM pg_class WHERE oid={ids[0]}")
             q('ALTER TABLE wide_table SET ' + mode)
             ids = check('wide_table', True)
+            assert q('SELECT value_text FROM wide_table') == [[payload]]
+            expected_mode = 'u' if mode == 'UNLOGGED' else 'p'
+            assert q(f"SELECT relpersistence FROM pg_class WHERE oid={ids[0]}") == [[expected_mode]]
             assert ids[0] == old[0] and set(ids[1:]).isdisjoint(old[1:])
             assert q(f"SELECT relfilenode FROM pg_class WHERE oid={ids[0]}") != old_node
             assert q(f"SELECT oid FROM pg_class WHERE oid IN ({old[1]},{old[2]})") == []
             q('ALTER TABLE wide_table SET ' + mode)
             check('wide_table', True, ids)
-        payload = 'b' * 16000
-        q(f"INSERT INTO wide_table VALUES (9,'{payload}')")
         q('ALTER TABLE wide_table RENAME TO renamed')
         q('CREATE SCHEMA dest')
         q('ALTER TABLE renamed SET SCHEMA dest')
