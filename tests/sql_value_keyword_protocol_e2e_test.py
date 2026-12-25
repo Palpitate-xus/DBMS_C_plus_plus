@@ -64,12 +64,53 @@ def check_clocks(client, sock, connect):
         wire.command("ROLLBACK AND CHAIN", "ROLLBACK", b"T")
         assert sample(wire, b"T")[0] > chained
         wire.command("ROLLBACK", "ROLLBACK")
-        for function in ("now", "clock_timestamp", "transaction_timestamp", "statement_timestamp"):
-            wire.query(f"SELECT pg_catalog.{function}(1) WHERE false", state="42883", tag=None)
+        for function in ("now", "pg_catalog.now", "pg_catalog.clock_timestamp",
+                         "pg_catalog.transaction_timestamp", "pg_catalog.statement_timestamp"):
+            invalid = f"SELECT {function}(1) WHERE false"
+            rejected = wire.send_statements(invalid)
+            wire.check(invalid, rejected, state="42883", tag=None)
+            assert not any(kind in (b"T", b"D") for kind, _ in rejected), rejected
         a, b = client.data_row_values(wire.send_statements(
             "SELECT now(), statement_timestamp()", "SELECT now(), statement_timestamp()"))
         assert a[0] == b[0] and (wire.extended or a[1] == b[1]), (a, b)
     assert sample(simple, b"I")[0] > first
+    simple.command("CREATE FUNCTION public.statement_timestamp(x integer) RETURNS integer "
+                   "LANGUAGE SQL AS $$ SELECT x + 1 $$", "CREATE FUNCTION")
+    try:
+        for wire in (simple, extended):
+            wire.query("SELECT statement_timestamp(8) AS a, public.statement_timestamp(9) AS b",
+                       rows=[("9", "10")], fields=[("a", 23), ("b", 23)])
+            sample(wire, b"I")
+    finally:
+        simple.command("DROP FUNCTION public.statement_timestamp(integer)", "DROP FUNCTION")
+
+
+def check_clock_recovery(client, server, runner):
+    wire = Wire(client, server["sock"])
+    wire.command("CREATE TABLE clock_rows(id integer PRIMARY KEY, added timestamptz, seen timestamptz)",
+                 "CREATE TABLE")
+    wire.command("BEGIN", "BEGIN", b"T")
+    for number in (1, 2, 3):
+        if number == 2:
+            wire.command("SAVEPOINT part", "SAVEPOINT", b"T")
+        wire.command(f"INSERT INTO clock_rows VALUES ({number}, now(), statement_timestamp())",
+                     "INSERT 0 1", b"T")
+        if number == 2:
+            wire.command("ROLLBACK TO part", "ROLLBACK", b"T")
+    wire.command("COMMIT", "COMMIT")
+    query = "SELECT id, added, seen FROM clock_rows ORDER BY id"
+    fields = [("id", 23), ("added", 1184), ("seen", 1184)]
+    rows = client.data_row_values(wire.send_statements(query))
+    first, last = [tuple(cell.decode() for cell in row) for row in rows]
+    assert first[0] == "1" and last[0] == "3" and first[1] == last[1], rows
+    assert datetime.fromisoformat(first[1]) < datetime.fromisoformat(first[2]) < datetime.fromisoformat(last[2])
+    wire.command("CHECKPOINT", "CHECKPOINT")
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("UPDATE clock_rows SET added=clock_timestamp()", "UPDATE 2", b"T")
+    wire.command("INSERT INTO clock_rows VALUES (4, now(), now())", "INSERT 0 1", b"T")
+    runner.restart_ours_after_crash(server, client)
+    for extended in (False, True):
+        Wire(client, server["sock"], extended).query(query, rows=[first, last], fields=fields, tag="SELECT 2")
 
 
 def check_temporary_schema(client, sock):
@@ -378,6 +419,7 @@ def main():
         if not reference:
             check_temp_catalog_change(client, sock)
             check_duplicate_namespace_oid(client, server)
+            check_clock_recovery(client, server, runner)
         print('SQL_VALUE_KEYWORD_COMPLETE',checked,'FAILED',len(failures),failures,flush=True)
         assert not failures,failures
     finally:

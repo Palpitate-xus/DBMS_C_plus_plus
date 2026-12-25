@@ -80,6 +80,8 @@ int main() {
         assert(readClock("transaction_timestamp()")==readClock("current_timestamp"));
         assert(readClock("statement_timestamp()")=="2024-01-01 00:00:00.123456+00");
         assert(readClock("current_date")=="2023-12-31");
+        assert(readClock("localtime(0)")=="24:00:00");
+        assert(readClock("current_time(0)")=="24:00:00+00");
         session.timeZone="Asia/Kathmandu";
         session.timezoneOffsetMinutes=345;
         assert(readClock("current_date")=="2024-01-01");
@@ -92,6 +94,21 @@ int main() {
         assert(readClock("now()")==readClock("statement_timestamp()"));
     }
     assert(session.sqlClock.statement==0);
+    {
+        ExprEvaluator replacement;
+        replacement.registerFunction("clock_timestamp", [](const std::vector<ExprValue>& input) {
+            return input.at(0);
+        }, 'i');
+        const auto parsed=SQLParser().parse("SELECT clock_timestamp(42)");
+        assert(parsed.success);
+        const auto* call=dynamic_cast<const FunctionCallExpr*>(
+            static_cast<const SelectStmt*>(parsed.stmt.get())->selectList.at(0).expr.get());
+        assert(call && replacement.hasScalarFunction(call));
+        assert(replacement.scalarFunctionResultType(call).empty());
+        assert(replacement.scalarFunctionVolatility(call)=='i');
+        assert(replacement.eval(call,{}).value=="42");
+        ++checked;
+    }
     size_t effects=0;
     direct.registerFunction("current_user",[&](const std::vector<ExprValue>&){++effects;return ExprValue("name","fake callee");});
     const auto parsed=SQLParser().parse("SELECT current_user");assert(parsed.success);

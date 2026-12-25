@@ -644,34 +644,33 @@ static ExprValue sqlClockValue(FunctionCallExpr::SqlValue kind, std::time_t fall
     } else {
         micros = name == "statement_timestamp" ? clock->statement : clock->transaction;
     }
-    static constexpr int64_t units[] = {1000000,100000,10000,1000,100,10,1};
-    const auto unit = units[std::clamp(precision, 0, 6)];
-    const auto rounded = (micros + unit/2) / unit * unit;
+    using namespace temporal_storage_detail;
     static const int64_t epoch = Date(1970,1,1).convert() * 86400LL;
-    const auto seconds = epoch + rounded/1000000;
+    // Resolve the zone at the original instant. Local clocks round *after*
+    // conversion, even when the rounded value crosses a DST transition.
     int offset = 0;
     if (clock && kind != Kind::CurrentTimestamp) {
-        const auto named = ianaTimezoneOffsetMinutes(session->timeZone, seconds);
+        const auto named = ianaTimezoneOffsetMinutes(session->timeZone, epoch + micros / MicrosPerSecond);
         offset = named.value_or(session->timezoneOffsetMinutes);
     }
-    auto value = formatTimestampWithTz(seconds, offset);
-    if (value.empty()) throw DbError("22008", "timestamp out of range");
-    if (kind == Kind::CurrentDate) return ExprValue("date", value.substr(0,10));
-    if (kind == Kind::LocalTimestamp || kind == Kind::LocalTime) value.resize(19);
-    if (const auto fraction = rounded % 1000000) {
-        auto digits = std::to_string(1000000 + fraction);
-        digits[0] = '.';
-        while (digits.back() == '0') digits.pop_back();
-        value.insert(19, digits);
+    const auto local = micros + int64_t(offset) * 60 * MicrosPerSecond;
+    precision = std::clamp(precision, 0, 6);
+    if (kind == Kind::CurrentTime || kind == Kind::LocalTime) {
+        // Rounding a time just before midnight may produce 24:00:00.
+        auto withinDay = local % MicrosPerDay;
+        if (withinDay < 0) withinDay += MicrosPerDay;
+        const auto time = roundTimeMicros(withinDay, precision);
+        if (!time) throw DbError("22008", "time out of range");
+        if (kind == Kind::CurrentTime) return ExprValue("timetz", formatZonedClock({*time, -offset * 60}));
+        return ExprValue("time", formatTimeMicros(*time));
     }
-    if (kind == Kind::CurrentTime || kind == Kind::LocalTime) value.erase(0,11);
-    switch (kind) {
-        case Kind::CurrentTimestamp: return ExprValue("timestamptz", value);
-        case Kind::LocalTimestamp: return ExprValue("timestamp", value);
-        case Kind::CurrentTime: return ExprValue("timetz", value);
-        case Kind::LocalTime: return ExprValue("time", value);
-        default: throw DbError("XX000", "unknown SQL clock");
-    }
+    const auto timestamp = roundTimestampMicros(
+        local - (postgresEpochSeconds() - epoch) * MicrosPerSecond, precision);
+    if (!timestamp) throw DbError("22008", "timestamp out of range");
+    if (kind == Kind::CurrentDate) return ExprValue("date", formatTimestampMicros(*timestamp).substr(0,10));
+    if (kind == Kind::LocalTimestamp) return ExprValue("timestamp", formatTimestampMicros(*timestamp));
+    if (kind == Kind::CurrentTimestamp) return ExprValue("timestamptz", formatTimestampMicros(*timestamp,true));
+    throw DbError("XX000", "unknown SQL clock");
 }
 
 // Exact decimal types (PG rounds these half-up); float types take the
@@ -8206,8 +8205,11 @@ struct SqlTypeOfFunction {
 };
 // Store only the identity in the process-wide registry. A local native
 // override with the same name must never inherit this dispatch or signature.
+bool isClockFunction(const std::string& name) {
+    return name == "now" || name == "transaction_timestamp" ||
+        name == "statement_timestamp" || name == "clock_timestamp";
+}
 struct ContextBuiltin {
-    bool clock = false;
     ExprValue operator()(const std::vector<ExprValue>&) const {
         throw DbError("XX000", "builtin requires its evaluator");
     }
@@ -8978,6 +8980,9 @@ ResolvedScalarFunction resolveScalarFunction(
     result.name = name.name;
     const auto typeOfCallback=registry.find(result.name);
     const bool polymorphicTypeOf=typeOfCallback!=registry.end() && typeOfCallback->second.target<SqlTypeOfFunction>();
+    const bool builtinClock = typeOfCallback != registry.end() &&
+        typeOfCallback->second.target<ContextBuiltin>() && isClockFunction(result.name);
+    const bool invalidClockArgs = builtinClock && (!call->args.empty() || !call->namedArgs.empty());
     bool typeOfCandidate=false;
     engine = engine ? engine : &g_engine;
     const auto path=functionNamespaceSearchPath(*engine,database,schema);
@@ -9014,10 +9019,10 @@ ResolvedScalarFunction resolveScalarFunction(
                 (call->args.empty() && call->namedArgs.empty());
             const bool typeOfSignature = callback==registry.end() || !callback->second.target<SqlTypeOfFunction>() ||
                 (call->args.size()==1 && call->namedArgs.empty());
-            const auto* context = callback == registry.end() ? nullptr : callback->second.target<ContextBuiltin>();
-            if (context && context->clock) {
-                if (!call->args.empty() || !call->namedArgs.empty()) continue;
-                if (call->hasOver || call->distinct || call->filter || !call->orderBy.empty())
+            if (builtinClock) {
+                if (invalidClockArgs) continue; // A later schema can have a real overload.
+                if (call->hasOver || call->distinct || call->filter || !call->orderBy.empty() ||
+                    !call->aggregateOrderKeys.empty())
                     throw DbError("42809", result.name + " is not an aggregate or window function");
             }
             const bool versionSignature = callback==registry.end() || !callback->second.target<SqlVersionFunction>() ||
@@ -9033,7 +9038,7 @@ ResolvedScalarFunction resolveScalarFunction(
                 // typed routine in a later namespace still wins resolution.
                 if(polymorphicTypeOf && schema.empty()) {typeOfCandidate=true;continue;}
                 result.found=true;result.schema=candidateSchema;
-                if (context && context->clock) result.output="timestamptz";
+                if (builtinClock) result.output="timestamptz";
                 // Legacy callers can defer input resolution until their typed
                 // row exists, but a genuine callback with a fixed declared
                 // result must not become TEXT (or inherit a numeric argument's
@@ -9129,7 +9134,7 @@ ResolvedScalarFunction resolveScalarFunction(
                             const auto callback=registry.find(result.name);
                             const bool callable=result.name==toLower(result.name) && callback!=registry.end() &&
                                 !callback->second.target<BoundScalarRoutine>();
-                            if(!callable)continue;
+                            if(!callable || invalidClockArgs)continue;
                             catalogCallback=callback->second;
                             catalogVolatility=evaluator.volatility(result.name);
                             if(!scalarSignatures(result.name).empty() &&
@@ -9183,6 +9188,8 @@ ResolvedScalarFunction resolveScalarFunction(
         }
         }
     }
+    if (invalidClockArgs && (schema.empty() || schema == "pg_catalog"))
+        throw DbError("42883", "function does not exist: " + result.name);
     if(typeOfCandidate){result.found=true;result.schema="pg_catalog";return result;}
     result.provider=provider;
     // SUM/AVG's existing evaluator diagnostic concerns aggregate overload
@@ -9289,7 +9296,8 @@ std::string ExprEvaluator::scalarFunctionIdentity(const FunctionCallExpr* call,
                 resolved = bound->resolved;
                 database = bound->database;
                 engine = bound->engine;
-            } else if((isCoreOverloadedScalarName(resolved.name) &&
+            } else if((isClockFunction(resolved.name) && !callback->second.target<ContextBuiltin>()) ||
+                      (isCoreOverloadedScalarName(resolved.name) &&
                        !callback->second.target<DeclaredCoreScalarFunction>()) ||
                       (isFixedFloat8ScalarName(resolved.name) &&
                        !callback->second.target<DeclaredFloat8ScalarFunction>()) ||
@@ -9382,7 +9390,7 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
             if (function->schema.empty() && toLower(function->funcName) == "exists" &&
                 function->args.size() == 1 && function->args.front()->preparedSubquery)
                 return; // SQL grammar owns this child; never register a routine callback.
-            const auto resolved = resolveScalarFunction(*this, function, currentDB_, engine,functionRegistry());
+            auto resolved = resolveScalarFunction(*this, function, currentDB_, engine,functionRegistry());
             if (!resolved.found && !function->setReturning)
                 throw DbError("42883", "function does not exist: " + function->funcName);
             if (resolved.name == "array_sort" && resolved.polymorphic && !function->namedArgs.empty()) {
@@ -9437,6 +9445,12 @@ void ExprEvaluator::bindScalarFunctions(Expr* expression, StorageEngine* engine)
                     throw DbError("42809", "scalar routine used as an aggregate or window function");
                 std::string key = "__dbms_bound_routine_" + std::to_string(functionRegistry().size());
                 while (hasFunction(key)) key += '_';
+                // A legacy column can delay overload resolution until a row
+                // arrives. Its fallback still needs this evaluator's database.
+                if (resolved.deferredCatalogCallback.target<ContextBuiltin>())
+                    resolved.deferredCatalogCallback = [this, name=resolved.name](const std::vector<ExprValue>& args) {
+                        return evalContextBuiltin(name, args);
+                    };
                 registerFunction(key, BoundScalarRoutine{engine, currentDB_, resolved,function},
                                  resolved.stored ? resolved.routine.provolatile : volatility("text"));
                 function->funcName = key;
@@ -16267,9 +16281,8 @@ void ExprEvaluator::registerStatelessBuiltins() {
     // Date/time functions
     // ------------------------------------------------------------------------
 
-    for (const auto* name : {"now", "transaction_timestamp", "statement_timestamp", "clock_timestamp"})
-        functions_[name] = ContextBuiltin{true};
-    for (const auto* name : {"age", "exists", "nextval", "currval", "lastval", "setval"})
+    for (const auto* name : {"now", "transaction_timestamp", "statement_timestamp", "clock_timestamp",
+                             "age", "exists", "nextval", "currval", "lastval", "setval"})
         functions_[name] = ContextBuiltin{};
 
     // Shared field extractor for extract() / date_part(); src is an ISO date or
@@ -17143,8 +17156,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
 
 ExprValue ExprEvaluator::evalContextBuiltin(const std::string& name, const std::vector<ExprValue>& a) const {
     using Kind = FunctionCallExpr::SqlValue;
-    if (name == "now" || name == "transaction_timestamp" ||
-        name == "statement_timestamp" || name == "clock_timestamp") {
+    if (isClockFunction(name)) {
         if (!a.empty()) throw DbError("42883", "function " + name + " does not exist");
         return sqlClockValue(Kind::CurrentTimestamp, stableClock_, name, 6);
     }
