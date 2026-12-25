@@ -21,6 +21,14 @@ def comparisons(wire, prefix, suffix):
     names(wire, f"c.relname='{long_name}'::text", [])
     names(wire, f"c.relname='{long_name}'::varchar", [])
     names(wire, f"c.relname='{long_name}'::name", [prefix])
+    names(wire, f"c.relname::text='{long_name}'", [])
+    names(wire, f"'{long_name}'=CAST(c.relname AS varchar)", [])
+    names(wire, f"c.relname::text='{long_name}'::name", [prefix])
+    names(wire, f"c.relname IN ('{long_name}'::text, 'no_match')", [prefix])
+    names(wire, f"c.relname::text IN ('{long_name}'::text, 'no_match'::name)", [])
+    names(wire, f"c.relname::varchar IN ('{long_name}'::text, 'no_match'::name)", [prefix])
+    names(wire, f"c.relname::varchar IN ('{long_name}', NULL)", [])
+    names(wire, f"c.relname::varchar(1)='{prefix[0]}' AND c.relnamespace=2200", [prefix])
     for op, answer in [('=', 't'), ('<>', 'f'), ('<', 'f'), ('>=', 't'),
                        ('IS DISTINCT FROM', 'f'), ('IS NOT DISTINCT FROM', 't')]:
         wire.query(f"SELECT '{prefix}'::name {op} '{long_name}'", rows=[[answer]])
@@ -33,6 +41,11 @@ def comparisons(wire, prefix, suffix):
             (f"{value} IN ('abc'::text,{name})", 'f'),
             (f"{name} NOT IN ({value},NULL)", 'f'),
             (f"{name} NOT IN ('abc',NULL)", None),
+            (f"'{prefix}'::varchar IN ({value}::text, 'z'::name)", 't'),
+            (f"'{prefix}'::varchar(130) NOT IN ('z'::name, {value}::varchar)", 'f'),
+            (f"{value}::varchar IN ({name}, 'z'::text)", 'f'),
+            (f"{value} IN ('z'::varchar, {name})", 't'),
+            (f"{value} IN ('z'::text, {name})", 'f'),
             (f"{name} BETWEEN {value} AND {value}", 't'),
             (f"{name} BETWEEN SYMMETRIC {value} AND {value}", 't'),
             (f"{name} NOT BETWEEN {value} AND {value}", 'f')]:
@@ -66,6 +79,13 @@ def main():
                 comparisons(wire, prefix, suffix)
             names(wire, "c.relname='reader''s'", ["reader's"])
             names(wire, "c.relname='catalog_book'", both)
+            names(wire, "c.relname::text IN ('catalog_book','reader''s','catalog_book')",
+                  ["reader's", *both])
+            names(wire, "c.relname IN ('missing','catalog_book','catalog_book') AND c.oid=" + east,
+                  ['catalog_book'])
+            names(wire, "c.relname IN ('catalog_book',NULL)", both)
+            names(wire, "c.relname IN ('catalog_book',lower('READER''S'))", ["reader's", *both])
+            names(wire, "c.relname::text='reader''s' OR c.relname='catalog_book'", ["reader's", *both])
             names(wire, "c.relname='CATALOG_BOOK'", [])
             names(wire, "c.relname='catalog_book '", [])
             names(wire, "c.relname='catalog_book' AND c.oid=" + east, ['catalog_book'])

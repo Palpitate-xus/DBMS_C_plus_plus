@@ -4498,9 +4498,10 @@ static void coerceNameLiterals(const Expr* lhs, ExprValue& left, const Expr* rhs
 // Use only declarations, never evaluate a later item to infer its type.
 enum class NameListInput { Separate, Name, Text };
 static NameListInput nameListInput(const RowExpr& list, const ExprValue& left, bool unknownLeft) {
-    if (list.elements.size() < 2 || (left.typeName != "name" && !unknownLeft))
+    if (list.elements.size() < 2) return NameListInput::Separate;
+    auto common = unknownLeft ? pg_name::ListType::Unknown : pg_name::listType(left.typeName);
+    if (common == pg_name::ListType::Unsupported || common == pg_name::ListType::Text)
         return NameListInput::Separate;
-    auto common = unknownLeft ? NameListInput::Separate : NameListInput::Name;
     size_t constants = 0;
     for (size_t i = 0; i < list.elements.size(); ++i) {
         const Expr* item = list.elements[i].get();
@@ -4517,14 +4518,11 @@ static NameListInput nameListInput(const RowExpr& list, const ExprValue& left, b
         ++constants;
         const auto type = common_type_detail::canonical(i < list.fieldTypes.size()
             ? list.fieldTypes[i] : ExprHelper::inferParsedInputType(list.elements[i].get()));
-        if (type == "unknown") continue;
-        if (type != "name" && type != "text" && type != "varchar") return NameListInput::Separate;
-        // NAME and TEXT have implicit conversions in both directions, so
-        // the first known input wins, beginning with the left operand.
-        if (common == NameListInput::Separate)
-            common = type == "name" ? NameListInput::Name : NameListInput::Text;
+        common = pg_name::mergeListType(common, pg_name::listType(type));
+        if (common == pg_name::ListType::Unsupported) return NameListInput::Separate;
     }
-    return constants > 1 ? common : NameListInput::Separate;
+    if (constants < 2 || common == pg_name::ListType::Unknown) return NameListInput::Separate;
+    return common == pg_name::ListType::Name ? NameListInput::Name : NameListInput::Text;
 }
 
 ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& ctx) const {
@@ -4813,9 +4811,14 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
             if (listInput == NameListInput::Separate || dynamic_cast<const ColumnRefExpr*>(element.get()))
                 coerceNameLiterals(e->left.get(), left, element.get(), candidate);
             else if (listInput == NameListInput::Name) {
-                left.value.resize(pg_name::clip(left.value).size());
+                // The common type applies to the array only. A known
+                // VARCHAR on the left keeps its full cross-type operand.
+                if (unknownLiteral || left.typeName == "unknown") {
+                    left.value.resize(pg_name::clip(left.value).size());
+                    left.typeName = "name";
+                }
                 candidate.value.resize(pg_name::clip(candidate.value).size());
-                left.typeName = candidate.typeName = "name";
+                candidate.typeName = "name";
             }
             const ExprValue equal = e->comparison && isNamedRecordArrayComparison(*e->comparison)
                 ? comparePrepared(*e->comparison, left, candidate)
