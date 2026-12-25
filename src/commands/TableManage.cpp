@@ -71944,6 +71944,25 @@ StorageEngine::DomainAncestry DomainLookup::resolve(const std::string& name) con
         // A domain declared over numeric(8,2), for example, must keep
         // that builtin even after a domain named "numeric" is created.
         DomainInfo parent = declaredTypeKeyword(base.typeName) ? DomainInfo{} : find(base.typeName);
+        // The SQL DDL writer stores real domain parents with a schema.
+        // If a later search path exposes a domain named like a stored
+        // builtin (e.g. text), retain the original builtin. Unqualified
+        // legacy parent records still follow the session search path.
+        CatalogManager::QualifiedName child;
+        if (!parent.name.empty() && current.defaultResolved &&
+            CatalogManager::parseQualifiedName(current.name, child, true) && !child.schema.empty()) {
+            CatalogManager::QualifiedName requested;
+            if (CatalogManager::parseQualifiedName(base.typeName, requested, true) && requested.schema.empty()) {
+                const auto& rows = CatalogManager::builtinTypeRows();
+                const auto builtin = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
+                    return row.typnamespace == 11 && row.typtype == 'b' && row.typname == requested.name;
+                });
+                if (builtin != rows.end()) {
+                    result.baseType = "pg_catalog." + current.baseType;
+                    return result;
+                }
+            }
+        }
         if (parent.name.empty()) {
             result.baseType = current.baseType;
             return result;

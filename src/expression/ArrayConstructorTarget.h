@@ -10,7 +10,12 @@ namespace dbms::array_detail {
 // type used to check whether an explicit element cast exists. An array of
 // domains has its own array OID, and checks apply to each element, not the
 // container. Preserve the original cast's typmods for the outer conversion.
-inline std::string bindConstructorElement(ArrayExpr& array, const DatumTypePtr& target) {
+struct ConstructorDomain {
+    std::string base;
+    std::string input;
+};
+
+inline ConstructorDomain bindConstructorElement(ArrayExpr& array, const DatumTypePtr& target) {
     if (!target || target->kind != DatumKind::Array || target->actualOid != target->codecOid ||
         !target->arrayElement) return {};
     const auto& element = *target->arrayElement;
@@ -19,7 +24,11 @@ inline std::string bindConstructorElement(ArrayExpr& array, const DatumTypePtr& 
     if (!base || base->typnamespace != 11 || base->typtype != 'b') return {};
     if (element.actualOid != element.codecOid && !element.qualifiedScalarName.empty()) {
         array.elementType = element.qualifiedScalarName;
-        return ExprHelper::canonicalResultTypeName(base->typname);
+        // Literal checking must use the codec already chosen for the
+        // domain. Looking up bare text or uuid again could run a different
+        // domain's constraints while validating an unrelated constant.
+        return {ExprHelper::canonicalResultTypeName(base->typname),
+                "pg_catalog." + SQLParser::quoteIdentifier(base->typname)};
     }
     // These SQL grammar names cannot be shadowed by a different search_path.
     if (element.actualOid == element.codecOid && base->typarray == target->actualOid &&

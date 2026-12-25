@@ -2333,7 +2333,7 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             return;
         }
         if (auto* array = dynamic_cast<ArrayExpr*>(node)) {
-            std::string castBase;
+            array_detail::ConstructorDomain domain;
             const bool contextual = array_detail::isArray(context);
             if (contextual) {
                 if (context.find('"') != std::string::npos && context.find("pg_lsn") != std::string::npos &&
@@ -2348,15 +2348,15 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
                     metadata = arrayCatalog.get();
                 }
                 if (!keyword && metadata && metadata->declaration)
-                    castBase = array_detail::bindConstructorElement(*array, metadata->declaration(context, 0));
+                    domain = array_detail::bindConstructorElement(*array, metadata->declaration(context, 0));
             }
             for (auto& item : array->elements) visit(item.get(),contextual ? context : std::string());
             std::vector<std::string> types;
             for(const auto& item:array->elements)types.push_back(type(item.get()));
-            array_detail::useConstructorBase(types, array->elementType, castBase);
+            array_detail::useConstructorBase(types, array->elementType, domain.base);
             array->nestedElements=std::any_of(types.begin(),types.end(),array_detail::isArray);
             if(!types.empty()) (void)array_detail::commonElement(types);
-            if(contextual)for(const auto& source:types)array_detail::checkExplicitElementCast(source,castBase.empty() ? array->elementType : castBase);
+            if(contextual)for(const auto& source:types)array_detail::checkExplicitElementCast(source,domain.base.empty() ? array->elementType : domain.base);
             if(contextual && std::any_of(types.begin(),types.end(),[](const auto& input) {
                     const auto type=canonicalResultTypeName(input);
                     return type=="integer" || type=="bigint";
@@ -2381,7 +2381,7 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             if (array->elementType.empty()) {
                 auto declared = type(array); array->elementType = declared.substr(0,declared.size()-2);
             }
-            for (const auto& item : array->elements) validateConst(item.get(),castBase.empty() ? array->elementType : castBase);
+            for (const auto& item : array->elements) validateConst(item.get(),domain.input.empty() ? array->elementType : domain.input);
             return;
         }
         if (auto* unary = dynamic_cast<UnaryOpExpr*>(node)) {

@@ -38,10 +38,12 @@ inline std::string quotedTypeIdentifier(const std::string& name) {
 
 // SQL grammar keywords bind to pg_catalog even when a same-named
 // quoted domain is visible. Keep domain ancestry and cast lookup in sync.
-inline const std::string* declaredTypeKeyword(const std::string& spelling) {
+inline const char* declaredTypeKeyword(const std::string& spelling) {
     if (spelling.empty() || spelling.front() == '"' || spelling.find('.') != std::string::npos)
         return nullptr;
-    static const std::map<std::string,std::string> syntaxAliases={
+    // Schema lookup also runs while the storage engine flushes its caches
+    // at shutdown. This table must not require a static destructor.
+    static constexpr std::pair<const char*, const char*> syntaxAliases[] = {
         {"integer","int4"},{"int","int4"},{"smallint","int2"},{"bigint","int8"},
         {"boolean","bool"},{"real","float4"},{"double precision","float8"},
         {"character","bpchar"},{"char","bpchar"},{"character varying","varchar"},
@@ -49,8 +51,10 @@ inline const std::string* declaredTypeKeyword(const std::string& spelling) {
         {"numeric","numeric"},{"decimal","numeric"},{"dec","numeric"},
         {"time","time"},{"timestamp","timestamp"},{"interval","interval"}
     };
-    const auto syntax = syntaxAliases.find(SQLParser::toLower(spelling));
-    return syntax == syntaxAliases.end() ? nullptr : &syntax->second;
+    const auto lower = SQLParser::toLower(spelling);
+    for (const auto& alias : syntaxAliases)
+        if (lower == alias.first) return alias.second;
+    return nullptr;
 }
 
 // A copied catalog generation owns named declarations; syntax aliases select
@@ -62,9 +66,8 @@ inline DeclaredTypeBinding resolveDeclaredTypeName(const std::string& spelling,
     CatalogManager::QualifiedName requested;
     if (const auto* keyword = declaredTypeKeyword(declaration.typeName)) {
         requested.schema = "pg_catalog";
-        requested.name = *keyword;
-    }
-    else if(!CatalogManager::parseQualifiedName(declaration.typeName,requested,true))
+        requested.name = keyword;
+    } else if(!CatalogManager::parseQualifiedName(declaration.typeName,requested,true))
         throw DbError("42601","invalid declared type name");
     DeclaredTypeBinding result;
     const PgTypeRow* modifierOwner=nullptr;

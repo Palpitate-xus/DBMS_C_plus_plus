@@ -11,6 +11,9 @@ def check_domain_elements(review, sql):
     client = review.client
     path = 'SET search_path=amounts,pg_catalog'
     sql('CREATE SCHEMA amounts')
+    sql('CREATE DOMAIN amounts.words AS text')
+    sql('CREATE DOMAIN amounts.ratio AS float8')
+    sql('CREATE DOMAIN amounts.text AS integer')
     sql('CREATE DOMAIN amounts.units AS integer CHECK (VALUE>0)')
     sql('CREATE DOMAIN amounts.required_units AS amounts.units NOT NULL')
     sql('CREATE DOMAIN amounts."Units" AS numeric(8,2) CHECK (VALUE>0)')
@@ -19,6 +22,14 @@ def check_domain_elements(review, sql):
     for name in ('real', 'float4', 'double precision', 'float8', 'numeric'):
         sql(f'CREATE DOMAIN amounts."{name}" AS integer CHECK (VALUE>0)')
     sql(path)
+
+    # Later names in search_path must not change an existing domain's base type.
+    sql("SELECT 'hello'::words", rows=[['hello']])
+    sql("SELECT ARRAY['hello']::words[]", rows=[['{hello}']])
+    sql("SELECT '{hello}'::words[]", rows=[['{hello}']])
+    sql("SELECT (-2.5)::ratio", rows=[['-2.5']])
+    sql("SELECT ARRAY[-2.5]::ratio[]", rows=[['{-2.5}']])
+    sql("SELECT '{-2.5}'::ratio[]", rows=[['{-2.5}']])
 
     def catalog(name):
         reply = client.simple_query(review.sock,

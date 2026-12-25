@@ -2519,14 +2519,14 @@ public:
         }
         case ExprType::ArrayExpr: {
             auto* array = static_cast<ArrayExpr*>(node.get());
-            std::string castBase;
+            array_detail::ConstructorDomain domain;
             QueryOutputColumn targetArray;
             if (array_detail::isArray(arrayContext)) {
                 array->elementType = array_detail::elementType(arrayContext);
                 if (metadata.declaredType &&
                     !declaredTypeKeyword(arrayContext.substr(0, arrayContext.size() - 2))) {
                     targetArray = metadata.declaredType(arrayContext);
-                    castBase = array_detail::bindConstructorElement(*array, targetArray.typeMetadata);
+                    domain = array_detail::bindConstructorElement(*array, targetArray.typeMetadata);
                 }
             }
             std::vector<std::string> types;
@@ -2537,14 +2537,14 @@ public:
                     type=ExprHelper::inferValuesResultType(literal->value);
                 types.push_back(type);
             }
-            array_detail::useConstructorBase(types, array->elementType, castBase);
+            array_detail::useConstructorBase(types, array->elementType, domain.base);
             array->nestedElements=std::any_of(types.begin(),types.end(),array_detail::isArray);
             if(!types.empty()) (void)array_detail::commonElement(types);
             if (array->elementType.empty()) {
                 array->elementType=array_detail::commonElement(types);
             }
             if(!arrayContext.empty())for(const auto& type:types)
-                array_detail::checkExplicitElementCast(type, castBase.empty() ? array->elementType : castBase);
+                array_detail::checkExplicitElementCast(type, domain.base.empty() ? array->elementType : domain.base);
             if(!arrayContext.empty() && std::any_of(types.begin(),types.end(),[](const auto& input) {
                     const auto type=ExprHelper::canonicalResultTypeName(input);
                     return type=="integer" || type=="bigint";
@@ -2576,13 +2576,13 @@ public:
             for (size_t i=0;i<array->elements.size();++i) {
                 // A domain CHECK may call volatile functions. Only its base
                 // codec may validate a literal before execution.
-                validateArrayConstant(array->elements[i].get(), castBase.empty() ? array->elementType : castBase);
+                validateArrayConstant(array->elements[i].get(), domain.input.empty() ? array->elementType : domain.input);
                 // Each nested constructor contributes an array-valued child.
                 const auto target = array->elementType +
                     std::string(array->nestedElements ? "[]" : "");
                 if (pg_lsn_cast_detail::positionArray(arrayContext)) {
                     pg_lsn_cast_detail::validate(types[i], target);
-                } else if (metadata.assignmentInput && castBase.empty()) {
+                } else if (metadata.assignmentInput && domain.base.empty()) {
                     metadata.assignmentInput({"array element",target},array->elements[i].get(),types[i]);
                 }
             }
