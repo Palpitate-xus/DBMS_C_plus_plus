@@ -113,6 +113,26 @@ def check_blocks(first, second):
     first.command('DROP SEQUENCE pv_end', 'DROP SEQUENCE')
 
 
+def check_derived_limits(w):
+    w.command('CREATE SEQUENCE pv_limit CACHE 5', 'CREATE SEQUENCE')
+    w.command('CREATE TABLE pv_inputs(id integer)', 'CREATE TABLE')
+    w.command('INSERT INTO pv_inputs VALUES (1),(2),(3)', 'INSERT 0 3')
+    source = "SELECT nextval('pv_limit') AS n"
+    producers = [source, source + ' FROM pv_inputs', source + ' FROM pv_inputs ORDER BY n',
+                 f'SELECT * FROM ({source}) z', source + ' UNION ALL ' + source]
+    for producer in producers:
+        for limit in ['LIMIT 0', 'LIMIT 0 OFFSET 2', 'FETCH FIRST 0 ROWS ONLY']:
+            w.query(f'SELECT * FROM ({producer}) q {limit}', rows=[], tag='SELECT 0', fields=[('n', 20)])
+            w.query("SELECT currval('pv_limit')", state='55000', tag=None)
+    w.query("SELECT * FROM (SELECT bad FROM pv_inputs) q LIMIT 0", state='42703', tag=None)
+    w.query("SELECT pg_sequence_last_value('pv_limit')", rows=[[None]])
+    for producer, first, consumed in zip(producers, [1, 2, 3, 6, 7], [1, 2, 5, 6, 7]):
+        w.query(f'SELECT * FROM ({producer}) q LIMIT 1', rows=[[str(first)]], fields=[('n', 20)])
+        w.query("SELECT currval('pv_limit')", rows=[[str(consumed)]])
+    w.command('DROP TABLE pv_inputs', 'DROP TABLE')
+    w.command('DROP SEQUENCE pv_limit', 'DROP SEQUENCE')
+
+
 def main():
     r = Review('pg_sequences')
     try:
@@ -128,6 +148,7 @@ def main():
         owner = value(w, f'SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid={oid}')
         for ext in (False, True):
             w = Wire(r.client, r.sock, ext)
+            check_derived_limits(w)
             check(w, view_oid, owner, None)
             w.query("SELECT sequencename, data_type::oid, last_value FROM pg_sequences "
                     "WHERE sequencename IN ('pv_bill_num_seq','pv_bill_id_seq') ORDER BY sequencename",

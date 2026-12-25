@@ -24870,7 +24870,13 @@ static bool handlePreparedCaseQuery(const StatementSyntax& statementSyntax,Sessi
     const auto& boundSelect = static_cast<const dbms::SelectStmt&>(*query->ast);
     const bool mixedTimeRequired = usesBoundCalendarComparison(boundSelect, session.currentDB);
     const bool inheritanceRequired=!integerJoinRequired && inheritanceProbe && PreparedWithDmlRuntime::readsNestedInheritance(*query,session);
-    const bool demandedLogicalRead = derivedProbe && usesDemandedLogicalRead(*query);
+    // A bounded read must request only the derived rows it consumes.
+    // Leave any blocking work (such as ORDER BY) to the producer plan.
+    // Materializing the whole source here would run volatile targets even
+    // for LIMIT 0, or once per stored row for LIMIT 1.
+    const bool boundedDerived = boundSelect.limit && boundSelect.fromClause &&
+        boundSelect.fromClause->type == dbms::FromItem::Type::Subquery && !boundSelect.fromClause->lateral;
+    const bool demandedLogicalRead = derivedProbe && (boundedDerived || usesDemandedLogicalRead(*query));
     const auto arrayColumn=[](const dbms::QueryOutputColumn& column) {
         const auto& type=column.typeMetadata;
         return type && type->kind==dbms::DatumKind::Array && type->actualOid==column.typeOid &&
