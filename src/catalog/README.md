@@ -8,6 +8,7 @@
 | `systables.h/.cpp` | 系统表的项目内行结构 |
 | `catalog.h/.cpp` | 对象查找、名称/OID索引、依赖及目录加载/发布 |
 | `CatalogService.h/.cpp` | 每数据库目录缓存及其生命周期 |
+| `InformationSchemaAttributes.h/.cpp` | 读取独立复合类型的字段与排序规则，生成 [information_schema.attributes](../../docs/MANUAL.md#info-attributes-20261225) 的查询结果 |
 | `type_registry.h/.cpp` | 类型登记和类型元数据查询 |
 
 对象修改需同步真实存储元数据与目录，不得用内存修改成功代替持久化成功。加载和发布涉及缓存及文件版本检查；发生 peer 修改冲突时不能无条件覆盖另一方。

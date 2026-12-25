@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[最近一次全量测试](test-report.md#class-text-20261225)通过 2120/2144 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+[最近一次全量测试](test-report.md#info-attributes-20261225)通过 2121/2145 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+
+## 2026-12-25 · 查看自定义类型的字段
+
+[复合类型字段查询](MANUAL.md#info-attributes-20261225)支持按类型名列出字段顺序、数据类型、长度和精度。字段改名、回滚和重启后的结果已经复测。当前视图没有按角色过滤类型，不能依赖它隔离不同用户的元数据。[性能测试](performance-report-2026-10-30.md#info-attributes-20261225)
 
 ## 2026-12-25 · 查看索引定义
 

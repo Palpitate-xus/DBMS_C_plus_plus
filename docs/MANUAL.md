@@ -91,6 +91,33 @@ CREATE TABLE orders(shop_id integer, product_id integer,
 
 只写一列 `product_id integer REFERENCES products(shop_id, product_id)` 会报 `42830`。父表没有相应的唯一键也会报这个错误。父表不存在报 `42P01`，引用的列不存在报 `42703`，不兼容的列类型报 `42804`。[验证范围](test-report.md#table-types-20261225)
 
+<a id="info-attributes-20261225"></a>
+
+## 查看复合类型的字段
+
+一条图书记录可以由书名和价格两个字段组成。先定义这种记录的格式，再查询每个字段的类型和长度。
+
+```sql
+CREATE TYPE public.book_info AS (title varchar(80), price numeric(8,2));
+
+SELECT attribute_name, data_type, character_maximum_length,
+       numeric_precision, numeric_scale
+FROM information_schema.attributes
+WHERE udt_name = 'book_info' AND udt_schema = 'public'
+ORDER BY ordinal_position;
+
+DROP TYPE public.book_info;
+```
+
+| 字段名 | 类型 | 最多字符数 | 总位数 | 小数位数 |
+| --- | --- | ---: | ---: | ---: |
+| title | character varying | 80 | NULL | NULL |
+| price | numeric | NULL | 8 | 2 |
+
+`NULL` 表示该项不适用。多个模式可以各自定义 `book_info`，所以示例同时指定了模式名。删掉中间的字段后，`ordinal_position` 会保留原编号，可能跳号。普通表的列请查 `information_schema.columns`。
+
+创建复合类型时可写 `title text COLLATE "C"`。指定了非默认的内置排序规则时，`collation_schema` 和 `collation_name` 会显示它所在的模式和名称。这里只支持在 `pg_collation` 中有编号的内置规则。当前视图还没有按角色过滤可见的类型。[测试与限制](test-report.md#info-attributes-20261225)
+
 <a id="normal-oid-20261225"></a>
 
 <a id="class-lookup-20261225"></a>

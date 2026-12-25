@@ -1,5 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="info-attributes-20261225"></a>
+
+## 2026-12-25 · 查询独立复合类型的字段
+
+[PostgreSQL 的 attributes 视图](https://www.postgresql.org/docs/18/infoschema-attributes.html)只列出独立复合类型的字段。普通表也有行类型，但它的列应从 `columns` 查询。[18.6 的视图定义](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/information_schema.sql#L288-L373)按关系类型、字段编号和删除标记筛选，再按角色和类型权限控制可见性。[辅助函数](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/information_schema.sql#L59-L175)根据基础类型及其声明计算长度和精度。
+
+[DuckDB](https://duckdb.org/docs/lts/sql/meta/information_schema) 提供标准信息视图，也提供[读取内部目录的表函数](https://duckdb.org/docs/current/sql/meta/duckdb_table_functions)。[SQLite 的 table_xinfo](https://sqlite.org/pragma.html#pragma_table_xinfo) 会列出普通列之外的生成列和隐藏列。它们的列范围不同。本库从同一份目录快照读取关系、字段和类型，根据 `relkind = 'c'` 选出复合类型，忽略系统字段与已删除的字段。
+
+直接按 `udt_name` 比较或写常量 `IN` 列表时，可以先按名称找到所有同名类型，再生成结果行。仍要遍历字段记录并执行原始条件。遇到截短名称的转换、不确定的比较规则或需要先求值的其他条件时，使用常规查询。
+
+**MON-02 部分实现。** 新增视图的 31 列使用 `name`、`integer` 和 `varchar` 返回数据。尚未建立 PostgreSQL 的 `sql_identifier`、`cardinal_number`、`character_data` 和 `yes_or_no` 域，也未实现按角色筛选可见类型。角色视图和权限范围仍按[暂缓清单](deferred-scope.md)处理。[使用示例](MANUAL.md#info-attributes-20261225) · [回归结果](test-report.md#info-attributes-20261225) · [查询耗时](performance-report-2026-10-30.md#info-attributes-20261225)
+
 <a id="class-text-20261225"></a>
 
 ## 2026-12-25 · 一次查多个表名和比较不同类型的字符串
@@ -2327,7 +2339,7 @@ SQL `PREPARE` 保留原查询。协议 `Parse` 和 SQL 路径均能记录 `IN`�
 
 清空表后直接生成一次空索引。普通表、外部表空间和 `UNLOGGED` 的提交、回滚和重启共 92 步与 PostgreSQL 18.6 对照一致，也验证了五处索引文件切换中断后的恢复。[单次索引重建测试](test-report.md#truncate-single-index-rebuild-20261121)
 
-## 当前汇总（2026-11-20）
+## 历史汇总（2026-11-20）
 
 原始 273 项要求中，22 项完成、167 项部分实现、69 项待验证、15 项暂缓。启动恢复会撤销受测显式事务中未提交的普通建表，包括在同一事务中后接改表或建索引的情况。外部表空间暂时不可用时保留建表恢复记录，原目录恢复后可继续清理。断电仍需验证。时间点恢复已通过两次分叉的用例，完整的时间线历史管理仍有缺口。[逐项状态](gap-progress.json) · [建表恢复验证](test-report.md#ordinary-create-durable-undo-20261120) · [外部表空间验证](test-report.md#external-create-recovery-20261120) · [时间点恢复验证](test-report.md#pitr-stage-archive-20261120)
 
@@ -4325,7 +4337,7 @@ revalidation、其它sets、WALrewrite/PITR及所有剩余273内容继续。总�
 ## 18. 系统目录、information_schema、监控和运维
 
 - [ ] **MON-01** `pg_catalog` 补 PostgreSQL 18 system catalogs/views/functions 的结构、OID、类型和权限过滤。
-- [ ] **MON-02** 当前 `information_schema` 只有 tables/columns/statistics/routines/views/triggers/key_column_usage 等少量虚拟表；补标准全集和角色可见性。
+- [ ] **MON-02** 继续补全 `information_schema` 的标准视图和角色可见性。已覆盖部分视图，包括 [attributes](#info-attributes-20261225)、tables、columns、routines、views 和 triggers。
 - [ ] **MON-03** 统计子系统补 shared/persistent counters、snapshot semantics、reset、track_* GUC、function/SLRU/WAL/checkpointer/bgwriter/I/O 统计。
 - [ ] **MON-04** `pg_stat_activity` 目前仅有 `pid/datname/usename/state/query` typed 子集，且 query 文本已按本人/superuser/`pg_read_all_stats`过滤（第995项）；仍需补 `query_id`、xact/query start、wait_event_type/event、backend type、client、leader pid 等 PostgreSQL 18 字段与完整权限/快照语义。
 - [ ] **MON-05** `pg_locks` 补全部 locktag/mode/granted/fastpath/waitstart 和 predicate locks。

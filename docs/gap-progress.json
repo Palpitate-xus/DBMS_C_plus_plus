@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Read standalone composite fields from information_schema.attributes",
+      "gap_ids": ["MON-02"],
+      "status": "partial",
+      "evidence": ["src/catalog/InformationSchemaAttributes.cpp", "src/catalog/CatalogService.cpp", "src/commands/DdlExecutor.cpp", "src/parser/parser.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/information_schema_attributes_protocol_e2e_test.py"],
+      "verification": ["c38b1a98 passed 1222/1225 native, 4/4 frontend, 895/916 Python and 512 SQL comparisons. All 720 type name queries matched PostgreSQL 18.6 with and without early filtering. Two role views still account for 10 differences in a separate set of 720 pg_class queries. Column domains and role visibility remain incomplete.", "With 33 composites and -O0 the two median lookup times changed from 33.248 / 27.622 to 13.082 / 10.418 ms using the same SQL. PostgreSQL 18.6 used -O2."]
+    },
+    {
       "issue": "2026-12-25 Compare mixed NAME and VARCHAR lists and look up multiple pg_class rows",
       "gap_ids": ["CAT-02", "TYPE-21"],
       "status": "partial",
@@ -18163,7 +18171,7 @@
     {"id":"SEC-12","status":"deferred_by_user","evidence":[]},
     {"id":"SEC-13","status":"deferred_by_user","evidence":[]},
     {"id":"MON-01","status":"partial","evidence":["src/catalog/description_catalog.h","src/expression/ExprEvaluator.cpp","docs/test-report.md"],"tests":["tests/object_description_protocol_e2e_test.py"]},
-    {"id":"MON-02","status":"unverified","evidence":[]},
+    {"id":"MON-02","status":"partial","evidence":["src/catalog/InformationSchemaAttributes.h","src/catalog/InformationSchemaAttributes.cpp","src/catalog/CatalogService.cpp","src/commands/DdlExecutor.cpp","docs/test-report.md"],"tests":["tests/information_schema_attributes_protocol_e2e_test.py"]},
     {"id":"MON-03","status":"unverified","evidence":[]},
     {"id":"MON-04","status":"partial","evidence":["docs/issue-995-pg-stat-activity-privacy.md","src/main.cpp","src/network/NetworkServer.cpp","src/network/NetworkServer.h"],"tests":["tests/pg_stat_activity_protocol_e2e_test.py","tests/postgres_protocol_test.py"]},
     {"id":"MON-05","status":"partial","evidence":["docs/code-review-progress.md","src/process/AdvisoryLockManager.h","src/process/AdvisoryLockManager.cpp","src/main.cpp"],"tests":["tests/advisory_lock_manager_test.cpp","tests/advisory_lock_e2e_test.py"],"commits":["c0d28e5"]},
