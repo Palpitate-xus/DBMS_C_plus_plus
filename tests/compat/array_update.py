@@ -16,6 +16,8 @@ def check_array_updates(review, sql):
         rows=[['{10,11,2}']])
     sql('UPDATE bins SET a[-3]=-1,a[3]=100 WHERE id=2 RETURNING a',
         rows=[['[-3:3]={-1,NULL,NULL,9,10,NULL,100}']])
+    sql('UPDATE bins SET a[2:1]=ARRAY[5] WHERE id=3 RETURNING a', rows=[['{}']])
+    sql('UPDATE bins SET a[3:1]=ARRAY[5] WHERE id=3', state='54000')
     sql('UPDATE bins SET a[-2]=NULL WHERE id=3 RETURNING a', rows=[['[-2:-2]={NULL}']])
     sql("UPDATE bins SET a[1:2][2:2]='{7,8}',a[2][1]=42 WHERE id=4 RETURNING a",
         rows=[['{{1,7},{42,8}}']])

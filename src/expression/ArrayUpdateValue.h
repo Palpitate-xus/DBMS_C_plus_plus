@@ -25,10 +25,19 @@ inline void replace(std::vector<ExprValue>& items, std::vector<DatumArrayDimensi
                     const std::vector<Range>& ranges, std::vector<ExprValue> source) {
     size_t required = 1;
     for (const auto& range : ranges) {
+        // Creating a new array from fully specified bounds permits a
+        // zero-sized dimension. Existing arrays reject reversed bounds.
+        if (dims.empty() && range.upper < range.lower) {
+            if (range.upper + 1 < range.lower)
+                throw DbError("54000", "negative array dimension");
+            required = 0;
+            continue;
+        }
         const size_t width = range.length();
-        if (required > INT32_MAX / width) throw DbError("54000", "array size exceeds the maximum allowed");
+        if (required > (character_column::maxVarlenaBytes / sizeof(uint64_t)) / width) throw DbError("54000", "array size exceeds the maximum allowed");
         required *= width;
     }
+    if (!required) return;
     if (required > source.size()) throw DbError("2202E", "source array too small");
     if (dims.empty()) {
         for (const auto& range : ranges)
@@ -71,14 +80,44 @@ inline void replace(std::vector<ExprValue>& items, std::vector<DatumArrayDimensi
     }
 }
 
+// A single in-bounds edit of a plain integer or string needs only the
+// selected token. The parser validates the complete shape and exposes spans
+// into our private string. Keep domains, records and OID identities on the
+// typed path and never mutate the OLD row held by the executor.
+inline bool replaceToken(ExprValue& result, const DatumType& type,
+                         const std::vector<Range>& ranges, const ExprValue& rhs) {
+    const auto& elem = *type.arrayElement;
+    if (result.isNull || type.actualOid != type.codecOid || elem.actualOid != elem.codecOid ||
+        elem.kind != DatumKind::Scalar || !result.elementOids.empty()) return false;
+    switch (elem.codecOid) {
+        case 20: case 21: case 23: case 25: case 1042: case 1043: break;
+        default: return false;
+    }
+    const auto flat = sql_array_text::parseFlat(result.value);
+    if (flat.dimensions.size() != ranges.size()) return false;
+    size_t offset = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        const auto& dim = flat.dimensions[i];
+        const auto index = ranges[i].lower - dim.lower;
+        if (index < 0 || index >= dim.length) return false;
+        offset = offset * dim.length + index;
+    }
+    const auto& token = flat.elements.at(offset);
+    const size_t start = token.bytes.data() - result.value.data() - size_t(token.quoted);
+    result.value.replace(start, token.bytes.size() + (token.quoted ? 2 : 0),
+                         rhs.isNull ? "NULL" : sql_array_text::quote(rhs.value));
+    result.compound.reset();
+    return true;
+}
+
 template<class Eval>
 ExprValue assign(const ArrayUpdate& update, Eval evaluate) {
     namespace values = compound_value_detail;
     if (!update.typeMetadata || !update.typeMetadata->arrayElement || update.elements.empty())
         throw DbError("XX000", "unbound array assignment");
     auto result = evaluate(update.elements.front().get());
-    auto dims = values::arrayDimensions(result);
-    auto items = values::elements(result);
+    std::vector<DatumArrayDimension> dims;
+    std::vector<ExprValue> items;
     size_t pos = 1;
     for (const auto& axes : update.writes) {
         const bool slice = ArrayUpdate::isSlice(axes);
@@ -105,6 +144,18 @@ ExprValue assign(const ArrayUpdate& update, Eval evaluate) {
             if (!axes[i].slice) ranges[i].lower = slice ? 1 : ranges[i].upper;
         }
         auto rhs = evaluate(update.elements.at(pos++).get());
+        if (begin == 1 && !result.isNull) {
+            if (!slice && update.writes.size() == 1 &&
+                replaceToken(result, *update.typeMetadata, ranges, rhs)) return result;
+            if (values::owningElements(result)) {
+                dims = values::arrayDimensions(result);
+                items = values::elements(result);
+            } else {
+                const auto parsed = sql_array_text::parse(result.value);
+                dims = values::dimensions(parsed);
+                items = values::textElements(result, parsed, dims);
+            }
+        }
         if (slice && rhs.isNull) continue;
         if (!dims.empty() && (axes.size() > dims.size() || (!slice && dims.size() != axes.size())))
             throw DbError("2202E", "wrong number of array subscripts");
