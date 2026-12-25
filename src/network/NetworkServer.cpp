@@ -2473,6 +2473,7 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
     std::vector<PgColumnDescription> descriptions;
     descriptions.reserve(result.columns.size());
     std::optional<QueryRowDescriptor> physicalDeclaredOutput;
+    DatumMetadataContextPtr scalarDomains;
 
     const auto valuesDeclaration=protocolValuesDeclaration(sql,session,{},preparedOutput);
     if(valuesDeclaration && valuesDeclaration->size()!=result.columns.size())
@@ -2536,8 +2537,26 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
             description.typeOid = isByteaTypeName(typeName)
                                       ? 17
                                       : mapBuiltinTypeNameToOid(typeName);
-            if (description.typeOid == INVALID_OID) description.typeOid = 25;
-            description.typeSize = protocolTypeSize(description.typeOid, expressionColumn);
+            if (description.typeOid == INVALID_OID) {
+                description.typeOid = 25;
+                // A legacy expression result may carry only the resolved,
+                // quoted schema and type name. Match it exactly, even for
+                // NULL or empty results. Never infer a domain from its value.
+                if (!preparedOutput && !viewOutput && !valuesDeclaration && !physicalColumn &&
+                    expressionColumn.dataType.front() == '"' && !session.currentDB.empty()) {
+                    if (!scalarDomains)
+                        scalarDomains = g_engine.prepareDatumMetadataContext(session.currentDB);
+                    const auto type = scalarDomains->declaration(expressionColumn.dataType, INVALID_OID);
+                    if (type && type->kind == DatumKind::Scalar && !type->enumType &&
+                        type->actualOid != type->codecOid && type->qualifiedScalarName == expressionColumn.dataType) {
+                        description.typeOid = type->codecOid;
+                        description.typeModifier = type->effectiveTypeMod;
+                        description.typeSize = type->codecSize;
+                    }
+                }
+            } else {
+                description.typeSize = protocolTypeSize(description.typeOid, expressionColumn);
+            }
         }
         if (viewOutput) {
             const auto& field = (*viewOutput)[columnIndex];

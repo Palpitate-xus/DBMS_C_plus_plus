@@ -138,6 +138,50 @@ try:
     query('ROLLBACK TO SAVEPOINT domain_ddl')
     query('RELEASE SAVEPOINT domain_ddl')
     error('CREATE TEMP TABLE ancestry_rolled_missing(v ancestry_rolled)', '42704')
+    # Domains in expression output have no physical column to supply
+    # RowDescription. Check the base type even if no row/value is sent.
+    query('CREATE DOMAIN public.d_visible AS bigint')
+    query('CREATE DOMAIN "DomainScope".d_visible AS integer')
+    query('CREATE DOMAIN "DomainScope".d_price AS numeric(8,2)')
+    query('CREATE DOMAIN "DomainScope".d_chain AS "DomainScope".d_price')
+    query('CREATE DOMAIN "DomainScope".d_flag AS boolean')
+    query('CREATE DOMAIN "DomainScope"."real" AS integer')
+    query('SET LOCAL search_path = "DomainScope", public, pg_catalog')
+    for domain, value, field in (
+        ('d_visible', '12', (23,4,-1,0,False)),
+        ('d_chain', '1.20', (1700,-1,(8<<16)+2+4,0,False)),
+        ('d_flag', 'true', (16,1,-1,0,False)),
+        ('"real"', '9', (23,4,-1,0,False)),
+    ):
+        for name in (domain, '"DomainScope".' + domain):
+            for literal in ('NULL', value):
+                for expr in (f'{literal}::{name}', f'CAST({literal} AS {name})'):
+                    for suffix in ('', ' WHERE true', ' LIMIT 0'):
+                        describe(f'SELECT {expr} AS v' + suffix, [field])
+    describe('SELECT NULL::d_visible AS a, 8::public.d_visible AS b, NULL::real AS c',
+             [(23,4,-1,0,False),(20,8,-1,0,False),(700,4,-1,0,False)])
+    query('SET LOCAL search_path = public, "DomainScope"')
+    describe('SELECT NULL::d_visible AS a, 9::"DomainScope".d_visible AS b',
+             [(20,8,-1,0,False),(23,4,-1,0,False)])
+    # In binary format an incorrect text OID can also change the bytes.
+    for expr, oid, size, modifier, payload in (
+        ('NULL::d_visible', 20, 8, -1, None),
+        ('342::d_visible', 20, 8, -1, struct.pack('!q', 342)),
+        ('12::"DomainScope".d_visible', 23, 4, -1, struct.pack('!i', 12)),
+        ('true::d_flag', 16, 1, -1, b'\x01'),
+        ('8.20::d_chain', 1700, -1, (8<<16)+2+4, struct.pack('!6H', 2, 0, 0, 2, 8, 2000)),
+    ):
+        sql = f'SELECT {expr} AS v'
+        parse = b'\0' + sql.encode() + b'\0' + struct.pack('!H', 0)
+        bind = b'\0\0' + struct.pack('!4H', 0, 0, 1, 1)
+        sock.sendall(c.typed(b'P', parse) + c.typed(b'B', bind) + c.typed(b'D', b'P\0') +
+                     c.typed(b'E', b'\0' + struct.pack('!I', 0)) + c.typed(b'S'))
+        messages = c.read_until_ready(sock)
+        assert [k for k, _ in messages] == [b'1', b'2', b'T', b'D', b'C', b'Z'], (sql, messages)
+        expected = [(b'v', 0, 0, oid, size, modifier, 1)]
+        assert c.row_description_fields(messages) == expected, (sql, messages)
+        row = struct.pack('!Hi', 1, -1 if payload is None else len(payload)) + (payload or b'')
+        assert messages[3][1] == row, (sql, messages)
     assert not failures, failures
     print('[DOMAIN ANCESTRY '+('STRICT PG18.6' if reference else 'PROTOCOL')+'] passed', flush=True)
 finally:
