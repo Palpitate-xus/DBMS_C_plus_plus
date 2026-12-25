@@ -15939,6 +15939,45 @@ static std::vector<std::string> lateralIdentifierPath(
     return path;
 }
 
+// A local FROM name hides the corresponding outer qualifier throughout
+// this SELECT. Filter the substitution inputs once for both real rows and
+// the empty-input probe, without changing the outer JOIN's own namespace.
+static std::vector<std::vector<std::string>> lateralOuterQualifiers(
+    const std::string& inner, std::vector<std::vector<std::string>> qualifiers) {
+    if (inner.empty()) return qualifiers;
+    auto parsed = dbms::SQLParser{}.parseForBinding(inner);
+    const auto* select = parsed.isValid()
+        ? dynamic_cast<const dbms::SelectStmt*>(parsed.stmt.get()) : nullptr;
+    if (!select || !select->fromClause || !select->ctes.empty() ||
+        select->setOp != dbms::SetOp::None) return qualifiers;
+
+    std::set<std::vector<std::string>> local;
+    std::vector<const dbms::FromItem*> pending{select->fromClause.get()};
+    while (!pending.empty()) {
+        const auto* item = pending.back();
+        pending.pop_back();
+        if (!item) continue;
+        if (!item->alias.empty()) {
+            local.insert({normalizeLateralIdentifier(item->alias)});
+        } else if (item->type == dbms::FromItem::Type::Join) {
+            pending.push_back(item->left.get());
+            pending.push_back(item->right.get());
+        } else if (item->type == dbms::FromItem::Type::Table) {
+            const auto name = lateralIdentifierPath(item->tableName);
+            if (!name.empty()) {
+                local.insert(name);
+                local.insert({name.back()});
+            }
+        }
+    }
+    for (auto& names : qualifiers) {
+        names.erase(std::remove_if(names.begin(), names.end(), [&](const auto& name) {
+            return local.count(lateralIdentifierPath(name)) != 0;
+        }), names.end());
+    }
+    return qualifiers;
+}
+
 static void replaceLateralQualifiedColumn(
     std::string& sql, const std::vector<std::string>& rawQualifiers,
     const std::string& column, const std::string& replacement) {
@@ -17217,6 +17256,7 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
                 allStructuredNulls.push_back(row.nulls);
             }
         }
+        const auto outerQualifiers = lateralOuterQualifiers(innerSelect, leftColumnQualifiers);
         for (const auto& leftRow : leftRows) {
             if (foldingTail) break;
             std::string replacedSql = innerSelect;
@@ -17245,7 +17285,7 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
                     ? "null" : (isNum ? escVal : "'" + escVal + "'");
 
                 replaceLateralQualifiedColumn(
-                    replacedSql, leftColumnQualifiers[ci], column.dataName, lit);
+                    replacedSql, outerQualifiers[ci], column.dataName, lit);
             }
             substituteLateralBareScalarTargets(
                 replacedSql, s, leftVisibleTbl,
@@ -17441,7 +17481,7 @@ static std::string processLateralJoins(const std::string& sql, Session& s,
             std::vector<bool> nullVisibleColumns(leftVisibleTbl.len(), true);
             for (size_t ci = 0; ci < leftTbl.len(); ++ci) {
                 replaceLateralQualifiedColumn(
-                    probeSql, leftColumnQualifiers[ci],
+                    probeSql, outerQualifiers[ci],
                     leftTbl.cols[ci].dataName, "null");
             }
             substituteLateralBareScalarTargets(
