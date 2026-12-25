@@ -112,7 +112,9 @@ int main() {
         assert(reloaded.insert(database, "checked_rows", {{"id", "5"}, {"value", "-1"}}) == DBStatus::CHECK_VIOLATION);
     }
     assert(dbms::sqlstateForDBStatus(DBStatus::CHECK_VIOLATION) == "23514");
-    cleanupTestDb(name);
+    // Retire the live database through its owner before removing test files.
+    assert(g_engine.dropDatabase(database) == DBStatus::OK);
+    assert(!g_engine.databaseExists(database));
     finalCleanupTestData();
     std::cout << "[CHECK ADD VALIDATION] passed\n";
 }
