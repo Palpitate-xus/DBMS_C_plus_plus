@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Recover catalog object identifiers from live rows and preserve legacy numbers",
+      "gap_ids": ["CAT-04", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/catalog/oid.cpp", "src/catalog/catalog.cpp", "src/catalog/CatalogService.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/oid_rewind_identity_test.cpp", "tests/oid_allocation_protocol_e2e_test.py"],
+      "verification": ["4a622a5e passed 1221 of 1224 native, all 4 frontend, 884 of 907 Python programs and all 512 SQL comparisons. Six cold recoveries kept live table IDs stable. Four existing protocol suites fell from 221 to 105 mismatches in 1700 requests. Missing row types and other dependent objects still shift later IDs. Cluster allocation and WAL reservation are incomplete."]
+    },
+    {
       "issue": "2026-12-25 Publish typed sequence columns and speed up transaction status writes",
       "gap_ids": ["CAT-15", "TXN-04"],
       "status": "partial",

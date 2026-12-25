@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 恢复后怎样给新表分配编号
+
+[PostgreSQL 18.6 的编号范围](https://github.com/postgres/postgres/blob/REL_18_6/src/include/access/transam.h)把初始化阶段的起点 10000 与普通对象的起点 16384 分开。[分配代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/varsup.c)在初始化后抬高计数器，并提前将后续编号范围写入日志。[DuckDB 的表清单](https://github.com/duckdb/duckdb/blob/main/src/function/table/system/duckdb_tables.cpp)分别返回库、模式和表的编号。[SQLite 的 rootpage](https://www.sqlite.org/schematab.html)记录表或索引的根页位置，不能直接充当 PostgreSQL 客户端识别来源表的编号。
+
+本库完成系统目录初始化后再启用普通编号范围。装载可写目录时，检查现存对象编号、持久化计数器和本进程已分配的范围，保留三者要求的最大起点。忽略旧的回收列表。只读加载不会改写文件。同一进程内使用同一计数文件的分配器共享进度。
+
+**还缺哪些对象**　空库先建 `src(i integer, s text)` 再建 `dst(j integer)`。首表均为 16384，第二张表在本库是 16385，在 PostgreSQL 是 16389。PostgreSQL 为首表建立了[数组类型和行类型](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/heap.c#L1279-L1308)，还有[存放大字段的 TOAST 表](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/toasting.c)及其索引。本库首表的 `reltype`、`reltoastrelid` 均为 0，按表名查 `regtype` 返回 `42704`。后续应补齐这些对象的创建、改名和删除依赖，不能靠跳过几个编号来模拟。
+
+`CAT-04` 和 `PROTO-04` 保持部分完成。本库按数据库分配，未实现集群统一分配、多进程协调或 PostgreSQL 的预写日志策略。计数文件丢失时只能从现有对象恢复下限，无法还原所有已经删除或回滚的历史编号。[协议与恢复结果](test-report.md#normal-oid-20261225) · [性能对照](performance-report-2026-10-30.md#normal-oid-20261225)
+
 ## 2026-12-25 · 序列列名和事务提交耗时
 
 [PostgreSQL 18.6 的序列定义](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/sequence.c)为每个序列创建三列，均不允许空值。现在本库在创建普通、临时和标识列序列时也会登记三列。查询序列和查询系统目录使用同一份列定义。旧库读取时只兼容完整的旧格式。[测试和恢复](test-report.md#sequence-columns-20261225)

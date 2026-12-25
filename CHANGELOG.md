@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>修复恢复数据库后两张表可能共用一个编号的问题 · 2026-12-25</summary>
+
+如果备份里的计数文件过旧，恢复后新建的表可能拿到已有表的编号。现在数据库会先检查已经使用的编号，再给新表分配编号。旧表的编号保持不变。
+
+[查看表的编号](docs/MANUAL.md#normal-oid-20261225) · [恢复测试](docs/test-report.md#normal-oid-20261225)
+
+</details>
+
+<details>
 <summary>取号和写入更快了，工具也能查到序列的列名 · 2026-12-25</summary>
 
 以前每次提交都要逐字节检查事务状态文件里的空白区域。现在按块检查，减少了取号和单行写入的耗时。查询系统目录也能看到序列的三列了。
@@ -17,17 +26,6 @@
 **升级提醒**　旧版按名称保存的序列授权需要由管理员核对后重新授予。这样删除序列再创建同名序列时，旧权限就不会跟过去。
 
 [使用示例](docs/MANUAL.md#sequence-read-20261225) · [测试结果](docs/test-report.md#sequence-read-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#sequence-read-20261225)
-
-</details>
-
-<details>
-<summary>部分联表查询只需读取一次右表 · 2026-12-25</summary>
-
-在这次测试中，左表有 64 行，右边的子查询只读取一列文字。以前要读 64 次右表，现在读一次就够了。
-
-也修复了两处查询错误。复制订单日期时会保留原日期。没有订单时，依赖订单编号的子查询不会再白白用掉一个序列号。
-
-[查询示例](docs/MANUAL.md#lateral-columns-20261225) · [测试结果](docs/test-report.md#lateral-20261225) · [查询耗时](docs/performance-report-2026-10-30.md#lateral-20261225)
 
 </details>
 

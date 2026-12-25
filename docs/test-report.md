@@ -2,6 +2,80 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="normal-oid-20261225"></a>
+
+## 2026-12-25 · 旧库恢复和表编号
+
+**提交 `4a622a5e` 全量运行 2135 个程序，2109 个通过，26 个失败。** C++ 通过 1221/1224，命令行通过 4/4，Python 通过 884/907。另用 PostgreSQL 18.6 对照 512 条 SQL，全部通过，包含结果列检查。
+
+与[上轮 Python 回归](#sequence-columns-20261225)相比，没有新增失败程序。两组协议测试恢复通过，见下表。上轮在删除数据库时失败的咨询锁程序本次通过，间歇故障仍需单独确认。
+
+- C++ 失败的 `factorial_signature`、`interval_extract_semantics`、`returning_declaration_api` 与[上次全量运行](#sequence-read-20261225)的日志逐字节相同。
+- Python 仍失败的 23 个程序中，忽略随机模式名后有 19 个末条断言相同。另四个中，`array_constructor_typmod` 仍失败 18 条，`enum_array_catalog` 仍失败 52 条，另外两组的逐条对比见下表。
+
+<details>
+<summary>查看仍未通过的 23 个 Python 程序</summary>
+
+文件名均为下列名称加上 `_protocol_e2e_test.py`，位于 `tests/`。
+
+- `array_concat_implicit_typmod`
+- `array_constructor_typmod`
+- `bind_portal_lifecycle`
+- `bit_array_cast`
+- `bit_common_type`
+- `cast_declaration_modifier`
+- `character_array_constructor`
+- `cte_window_owner`
+- `enum_array_catalog`
+- `factorial_signature`
+- `float8_output`
+- `interval_cast_context`
+- `interval_division`
+- `interval_extract_semantics`
+- `name_binary_result`
+- `quantified_query_demand`
+- `sequence_duplicate_sqlstate`
+- `temporal_cast_descriptor`
+- `temporal_value_cast`
+- `timetz_binary_result`
+- `values_bit_result`
+- `values_character_result`
+- `values_declaration`
+
+</details>
+
+### 计数文件损坏时会发生什么
+
+用 `304d59ee` 创建两张表，编号为 10026 和 10027。强制结束服务后，分别修改测试副本中的计数文件，再启动并建第三张表。
+
+| 启动前的状态 | 旧程序再次启动 | 新程序打开旧库 | 新程序打开新库 |
+| --- | ---: | ---: | ---: |
+| 计数回退到第一张表的编号 | 10026，重复 | 16384 | 16386 |
+| 同时把第二张表的编号写进旧回收列表 | 10027，重复 | 16384 | 16386 |
+| 计数文件丢失 | 10000 | 16384 | 16386 |
+
+新库原有两张表的编号为 16384 和 16385。两种来源的库共六次恢复均通过。再次重启后，三张表的编号仍然正确，原表中的值 12 仍可读取。这里使用的是可读取的目录文件，未覆盖修复已有重复编号或目录文件本身损坏的情况。
+
+- [协议测试](../tests/oid_allocation_protocol_e2e_test.py)同时检查 `pg_class`、按名称查找的 `regclass` 和空结果的列来源。新建、事务回滚、改名、同名重建和创建模式的检查在两端通过。本库还在模式编号最高时移除计数文件，再重启验证新表编号仍高于模式编号。
+- [分配器测试](../tests/oid_rewind_identity_test.cpp)检查不同路径指向同一计数文件、改变工作目录、批量分配、并发分配和编号耗尽。另一次运行同时启用了 AddressSanitizer 和 UndefinedBehaviorSanitizer，也通过了检查。
+- 另建一张表、一个序列和一个模式，移除计数文件并重启。三个原编号 16384、16385、16386 不变，新表为 16387。序列首次取值仍为 29。
+
+### 四组既有协议用例
+
+分别用全新数据库运行，保留原有检查。表中数字是失败请求数。
+
+| 测试程序 | 请求数 | PostgreSQL 18.6 | 304d59ee | 4a622a5e |
+| --- | ---: | ---: | ---: | ---: |
+| derived_with_dispatch | 139 | 0 | 92 | 0 |
+| nested_window_projection | 325 | 0 | 18 | 0 |
+| float8_output | 489 | 0 | 108 | 102 |
+| cte_window_owner | 747 | 0 | 3 | 3 |
+| 合计 | 1700 | 0 | 221 | 105 |
+
+按请求序号比对，没有新增失败。剩余 105 条逐字段比较，只有 `RowDescription` 的来源表编号不同。前一组 102 条实际为 16386，期望 16394。后一组 3 条实际为 16385，期望 16389。原始测试仍按编号严格判定。
+
+在新库依次创建 `narrow(i integer)`、`wide(i integer,t text)`、`tail(i integer)`，本库表编号依次为 16384、16385、16386，PostgreSQL 为 16384、16387、16392。将 `wide` 改名后，PostgreSQL 中的关联类型也改名，保留编号 16388 和 16389。删表后这两行从 `pg_type` 消失。本库在三个阶段均查不到这些关联类型。[差距分析](postgresql-18-gap-audit.md) · [性能对照](performance-report-2026-10-30.md#normal-oid-20261225)
+
 <a id="sequence-columns-20261225"></a>
 
 ## 2026-12-25 · 提交日志和序列的系统目录

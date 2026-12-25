@@ -4,6 +4,23 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="normal-oid-20261225"></a>
+
+## 查看表的编号
+
+数据库用对象编号（OID）标识表。可以在空库里依次执行下面的语句，比较改名前后的编号。
+
+```sql
+CREATE TABLE books (id integer);
+SELECT oid FROM pg_class WHERE relname = 'books';
+ALTER TABLE books RENAME TO titles;
+SELECT 'titles'::regclass::oid;
+```
+
+两次查询应返回同一个编号。删除表后重建同名表会得到新编号。客户端如果需要识别某列来自哪张表，可以用查询结果里标注的来源表编号查找 `pg_class.oid`。
+
+普通新表的编号从 16384 或更高处开始，旧库升级保留原编号。编号可能跳号，也会因数据库而异。恢复时数据库会检查目录中仍在使用的编号。若旧库里已经有两个表共用一个编号，升级无法自动判断原来的引用属于哪张表。[恢复测试和限制](test-report.md#normal-oid-20261225)
+
 <a id="sequence-read-20261225"></a>
 
 ## 查序列预留到了哪个号码
