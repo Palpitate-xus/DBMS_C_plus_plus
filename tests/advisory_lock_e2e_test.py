@@ -219,10 +219,22 @@ def main():
         scoped = connect("advisory_scope")
         expect(scoped, "SELECT pg_try_advisory_lock(100);", [["t"]], [16])
         expect(scoped, "SELECT pg_advisory_unlock(100);", [["t"]], [16])
+        drop = "DROP DATABASE advisory_scope;"
+        _, state, message, _, _, _ = query(second, drop)
+        assert state == "55006", (state, message)
         scoped.close()
         scoped = None
         expect(second, "SELECT pg_advisory_unlock(100);", [["t"]], [16])
-        assert query(second, "DROP DATABASE advisory_scope;")[1] is None
+        # Closing the socket does not wait for the backend to unregister.
+        deadline = time.monotonic() + 5
+        while True:
+            _, state, message, _, tag, _ = query(second, drop)
+            if state is None:
+                assert tag == "DROP DATABASE", tag
+                break
+            assert state == "55006", (state, message)
+            assert time.monotonic() < deadline, "scoped backend did not disconnect"
+            time.sleep(0.01)
 
         # Integer-pair overflow is rejected before touching the lock table.
         _, state, _, _, _, _ = query(
