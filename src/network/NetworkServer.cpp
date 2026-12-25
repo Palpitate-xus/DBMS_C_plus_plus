@@ -5455,7 +5455,10 @@ static bool projectsDerivedColumns(const Stmt* statement) {
     const auto* select = dynamic_cast<const SelectStmt*>(with ? with->statement.get() : statement);
     if (!select || !select->fromClause || select->setOp != SetOp::None ||
         select->selectList.empty() || !std::all_of(select->selectList.begin(), select->selectList.end(),
-            [](const auto& item) { return dynamic_cast<const ColumnRefExpr*>(item.expr.get()); }))
+            [](const auto& item) {
+                return dynamic_cast<const ColumnRefExpr*>(item.expr.get()) ||
+                       dynamic_cast<const ArrayExpr*>(item.expr.get());
+            }))
         return false;
     const auto& definitions = with ? with->ctes : select->ctes;
     if (std::any_of(definitions.begin(), definitions.end(), [](const auto& cte) {

@@ -75,7 +75,24 @@ def check_array_slices(review, sql):
     sql("SELECT ARRAY[nextval('slice_calls'),id] FROM grids WHERE id<3 ORDER BY id",
         rows=[['{3,1}'], ['{4,2}']])
 
+    # A scalar-only source can still project a newly constructed array.
+    sql("SELECT ARRAY[x,2] AS a FROM (VALUES (1),(3)) v(x) ORDER BY x",
+        rows=[['{1,2}'], ['{3,2}']])
+    sql("SELECT ARRAY[ARRAY[1],ARRAY[2,3]] AS a FROM (SELECT 1 AS x) v WHERE false",
+        state='2202E')
     wire = Wire(client, review.sock, True)
+    for source in ('(VALUES (1)) v(x)', '(SELECT 1 AS x) v'):
+        for fmt in (0, 1):
+            query = 'SELECT ARRAY[x,2] AS a FROM '+source
+            reply = wire.exchange(wire.parse(query) + wire.packet(b'D', b'S\0') +
+                                  wire.bind(result_format=fmt) + wire.describe_portal() +
+                                  wire.execute() + wire.packet(b'S'))
+            assert [kind for kind, _ in reply] == [b'1', b't', b'T', b'2', b'T', b'D', b'C', b'Z'], reply
+            for pos, output in ((2, 0), (4, fmt)):
+                expected = (b'a', 0, 0, 1007, -1, -1, output)
+                assert client.row_description_fields([reply[pos]]) == [expected], reply
+            data = binary_array(23, [pack('!i', i) for i in (1, 2)], [(2, 1)]) if fmt else b'{1,2}'
+            assert client.data_row_values(reply) == [[data]], reply
     query = 'SELECT m[$1:][$2:4] FROM grids WHERE id=1'
     field = (b'm', 0, 0, 1007, -1, -1)
     for fmt in (0, 1):

@@ -24491,11 +24491,14 @@ static bool handlePreparedCaseQuery(const StatementSyntax& statementSyntax,Sessi
             dbms::mapBuiltinTypeNameToOid(column.type)==type->codecOid;
     };
     const bool arrayJoinRequired=sourceProbe && usingSource && !query->arrayUsingKeys.empty();
-    const bool arraySourceRequired=arrayJoinRequired || (derivedProbe && any_of(
-        query->sourceRanges.begin(),query->sourceRanges.end(),[&](const auto& range) {
-            return (range.cteStatement || (range.source && range.source->type==dbms::FromItem::Type::Subquery)) &&
-                any_of(range.columns.begin(),range.columns.end(),arrayColumn);
-        }));
+    // A derived query can construct its first array in the outer target
+    // list. The legacy scalar reader would look up ARRAY[...] as a name.
+    const bool arraySourceRequired = arrayJoinRequired || (derivedProbe &&
+        (any_of(query->output.begin(), query->output.end(), arrayColumn) ||
+         any_of(query->sourceRanges.begin(),query->sourceRanges.end(),[&](const auto& range) {
+             return (range.cteStatement || (range.source && range.source->type==dbms::FromItem::Type::Subquery)) &&
+                 any_of(range.columns.begin(),range.columns.end(),arrayColumn);
+         })));
     const auto isArrayDomain=[&](const dbms::QueryRowDescriptor& columns) {
         return any_of(columns.begin(),columns.end(),[&](const auto& column) {
             return arrayColumn(column) && column.typeOid!=column.typeMetadata->codecOid;
