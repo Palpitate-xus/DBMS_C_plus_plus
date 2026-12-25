@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+## 2026-12-25 · 比较多个整数索引
+
+[PostgreSQL 18](https://www.postgresql.org/docs/18/row-estimation-examples.html)分别估算常见值和直方图覆盖的行数。[SQLite](https://www.sqlite.org/queryplanner.html)在多个索引可用时利用 `ANALYZE` 结果判断哪个索引通常能把查找范围缩得更小。[DuckDB](https://duckdb.org/docs/2.0/guides/performance/indexing.html)还按估计行数限制索引扫描，并建议查看实际执行计划。
+
+本库对普通整数索引的范围条件分开计算常见值与剩余非空值，在直方图相邻分界值之间按整数区间覆盖比例估算。多个区间不能重复计算公共端点。候选索引的代价包括估计读取的行数和需要查找的键或范围数量。适用的无分组汇总可以比较整数主键范围和普通索引，直接按主键等值查询时仍优先使用主键。
+
+带排序和行数限制的查询会保留完整范围。为旧格式索引预先列出的键最多 256 个。超过这个数量时，规划器会用原始范围估算代价。读取时仍检查全部条件，并读完排序键相同的一组记录。旧格式索引尝试完这批键后若仍找不到足够的匹配项，会改用完整扫描。
+
+`OPT-05` 仍为部分实现。这一轮改进了整数范围估算，取代了上轮仅统计落入范围的直方图分界值的办法。统计缺失时保留原先的选择规则。没有实际执行的 `EXPLAIN` 仍可能显示表的总行数，需用 `EXPLAIN ANALYZE` 核对实际取回的行数。多个条件之间的相关性、数据在物理页上的分布和其他类型仍需改进。[使用示例](MANUAL.md#index-choice-20261225) · [对照数据](performance-report-2026-10-30.md#index-choice-20261225)
+
 ## 2026-12-25 · 按整数主键范围计数和汇总
 
 [PostgreSQL 的 B 树](https://www.postgresql.org/docs/18/indexes-types.html)可以处理等值和范围条件。它还可以[先收集位置，再按表页读取](https://www.postgresql.org/docs/18/using-explain.html)。[SQLite](https://www.sqlite.org/queryplanner.html)说明了查到起点后如何顺序读取相邻索引项。[DuckDB](https://duckdb.org/docs/2.0/guides/performance/indexing.html)则根据预估的匹配数量判断是否考虑索引扫描。

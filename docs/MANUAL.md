@@ -4,6 +4,38 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="index-choice-20261225"></a>
+
+## 多个索引都能用时，怎样查看选了哪一个
+
+假设每张配送单都有编号、区域和票号。要在一段编号内查票号，主键和票号索引都可以帮助定位记录。
+
+```sql
+CREATE TABLE deliveries (id integer PRIMARY KEY, region integer, ticket integer);
+INSERT INTO deliveries VALUES (101, 1, 401), (425, 1, 725), (426, 0, 726);
+CREATE INDEX by_region ON deliveries(region);
+CREATE INDEX by_ticket ON deliveries(ticket);
+ANALYZE deliveries;
+
+SELECT count(*) FROM deliveries WHERE id BETWEEN 100 AND 1400 AND ticket = 725;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)
+SELECT count(*) FROM deliveries WHERE id BETWEEN 100 AND 1400 AND ticket = 725;
+```
+
+结果为 1。示例只有三行，数据库可能直接扫描整张表。数据多时，`ANALYZE` 收集的统计信息可以帮助估计每个条件会匹配多少行。票号很少重复时，先按票号查找通常更省事。如果只查一个主键，数据库可以直接用主键。
+
+在本库的计划中，`usedPrimaryKeyRange=true` 表示使用了主键，`usedSecondaryKeys=true` 和 `keyColumn=ticket` 表示使用了票号索引。`heapRowsFetched` 表示取回的表记录数。即使票号能直接找到记录，查询仍会检查编号是否在指定范围内。
+
+按票号翻页时，可以先按索引顺序读取，找到足够多符合区域条件的记录后停止。下面的查询从第二条匹配记录开始，最多返回三条。在这张小表中，结果只有 `725`。
+
+```sql
+SELECT ticket FROM deliveries
+WHERE region = 1 AND ticket BETWEEN 400 AND 800
+ORDER BY ticket LIMIT 3 OFFSET 1;
+```
+
+[两种表大小的时间和计划](performance-report-2026-10-30.md#index-choice-20261225) · [索引选择测试](test-report.md#index-choice-20261225)
+
 <a id="range-count-20261225"></a>
 
 ## 按商品编号统计库存
