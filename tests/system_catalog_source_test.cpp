@@ -1,6 +1,7 @@
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
 #include "catalog/CatalogService.h"
+#include "catalog/CatalogClassScan.h"
 #include "catalog/SystemCatalogRows.h"
 #include "catalog/type_registry.h"
 #include "executor/ExecutionPlan.h"
@@ -73,6 +74,21 @@ int main() {
             const auto found=std::find_if(classRange.columns.begin(),classRange.columns.end(),[&](const auto& c){return c.name==entry.first;});
             need(found!=classRange.columns.end() && found->physicalAttributeNumber==entry.second,"physical attribute number independent of compact values");
         }
+        const auto nameKey = [&](const std::string& predicate) {
+            const auto bound = g_engine.prepareBoundQuery(database,
+                "SELECT c.oid FROM pg_catalog.pg_class c WHERE " + predicate);
+            return classNameFilter(bound.sourceRanges.front());
+        };
+        need(nameKey("c.relname='pg_class'") == "pg_class", "bound catalog name lookup");
+        need(nameKey("'a''b'=c.relname AND c.relnamespace=11") == "a'b", "reverse and decode lookup key");
+        need(!nameKey("c.relname='pg_class' OR c.relname='pg_type'"), "disjunction must retain both names");
+        need(!nameKey("c.relnatts>0 AND c.relname='pg_class'"), "do not skip preceding expressions");
+        need(!nameKey("c.relname='pg_class'::text"), "typed text is a separate comparison");
+        need(!nameKey("c.relname=lower('PG_CLASS')"), "runtime expressions are not lookup literals");
+        const auto lookup = query(g_engine,database,
+            "SELECT oid,relname FROM pg_class WHERE relname='pg_class' AND relnamespace=11");
+        need(lookup.structuredRows == std::vector<std::vector<std::string>>{{"1259","pg_class"}},
+             "prepared scan keeps the original predicate");
         DdlExecutor ddl;
         need(!ddl.executeSql("CREATE TABLE catalog_values(k integer PRIMARY KEY,id smallint GENERATED ALWAYS AS IDENTITY,v varchar(11),g integer GENERATED ALWAYS AS(k+1) STORED)",session),"actual user table");
         const auto flags=query(g_engine,database,"SELECT attname,atthasdef,attidentity,attgenerated FROM pg_attribute WHERE attrelid='catalog_values'::regclass ORDER BY attnum");

@@ -12,6 +12,41 @@
 using namespace dbms;
 namespace fs = std::filesystem;
 
+static void checkRelationLookup(const fs::path& root) {
+    CatalogManager catalog(root.string(), false);
+    PgClassRow row;
+    row.relname = "books";
+    row.relnamespace = catalog.createNamespace("east", 1);
+    const auto east = catalog.createClass(row);
+    row.relnamespace = catalog.createNamespace("west", 1);
+    const auto west = catalog.createClass(row);
+    const auto before = catalog.declarationSnapshot();
+    std::atomic<unsigned> ready{0};
+    std::vector<std::thread> readers;
+    for (unsigned i = 0; i < 8; ++i) {
+        readers.emplace_back([&, i] {
+            ++ready;
+            while (ready < 8) std::this_thread::yield();
+            const auto& positions = before->relationPositions(i % 2 ? west : east);
+            assert(positions.size() == 1 && positions.front() == i % 2);
+            assert((before->relationPositions("books") == std::vector<size_t>{0, 1}));
+            assert(before->relationPositions("BOOKS").empty());
+            assert(before->relationPositions(INVALID_OID).empty());
+        });
+    }
+    for (auto& reader : readers) reader.join();
+    assert(catalog.renameClass(east, "archive"));
+    const auto renamed = catalog.declarationSnapshot();
+    assert(renamed->relationPositions("books") == std::vector<size_t>{1});
+    assert(renamed->relationPositions("archive") == std::vector<size_t>{0});
+    assert(catalog.dropClass(east));
+    const auto removed = catalog.declarationSnapshot();
+    assert(removed->relationPositions(east).empty());
+    assert(removed->relationPositions(west) == std::vector<size_t>{0});
+    assert(removed->relationPositions("books") == std::vector<size_t>{0});
+    assert((before->relationPositions("books") == std::vector<size_t>{0, 1}));
+}
+
 static CatalogManager::Declarations exercise(const fs::path& root) {
     CatalogManager catalog(root.string(), false);
     const auto empty = catalog.declarationSnapshot();
@@ -136,6 +171,9 @@ static CatalogManager::Declarations exercise(const fs::path& root) {
 int main() {
     char path[] = "/tmp/dbms-declarations-XXXXXX";
     assert(::mkdtemp(path));
+    const auto lookup = fs::path(path) / "lookup";
+    fs::create_directory(lookup);
+    checkRelationLookup(lookup);
     const auto retained = exercise(path);
     fs::remove_all(path);
     assert(retained->attributes.front().attname == "number");

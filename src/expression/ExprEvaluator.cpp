@@ -48,7 +48,7 @@
 #include "utils/interval_type.h"
 #include "commands/TableManage.h"
 #include "common/PgLsnCodec.h"
-#include "common/PgNameCodec.h"
+#include "expression/NameComparison.h"
 #include "expression/pg_lsn_cast.h"
 #include "storage/WAL.h"
 #include "catalog/collation.h"
@@ -4919,6 +4919,14 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
                 inputType(e->left.get(), l), inputType(e->right.get(), r));
             return comparePrepared(binding, l, r);
         }
+        // Decode doubled quotes before clipping and keep explicit text
+        // operands intact. Both expressions have already been evaluated.
+        const auto nameInput = [](ExprValue& value) {
+            value.value.resize(pg_name::clip(value.value).size());
+            value.typeName = "name";
+        };
+        if (l.typeName == "name" && pg_name::unknownString(e->right.get())) nameInput(r);
+        else if (r.typeName == "name" && pg_name::unknownString(e->left.get())) nameInput(l);
         return applyComparison(operation, l, r);
     };
 

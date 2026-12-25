@@ -667,6 +667,36 @@ CatalogManager::CatalogManager(const std::string& dbPath, ReadOnlyTag)
     loadAll();
 }
 
+void CatalogManager::DeclarationSnapshot::indexRelations() const {
+    std::call_once(indexed_, [this] {
+        // Build locally so a failed allocation leaves a clean retry.
+        decltype(byOid_) oids;
+        decltype(byName_) names;
+        oids.reserve(relations.size());
+        names.reserve(relations.size());
+        for (size_t i = 0; i < relations.size(); ++i) {
+            oids[relations[i].oid].push_back(i);
+            names[relations[i].relname].push_back(i);
+        }
+        byOid_.swap(oids);
+        byName_.swap(names);
+    });
+}
+
+const std::vector<size_t>& CatalogManager::DeclarationSnapshot::relationPositions(Oid oid) const {
+    indexRelations();
+    static const std::vector<size_t> empty;
+    const auto it = byOid_.find(oid);
+    return it == byOid_.end() ? empty : it->second;
+}
+
+const std::vector<size_t>& CatalogManager::DeclarationSnapshot::relationPositions(std::string_view name) const {
+    indexRelations();
+    static const std::vector<size_t> empty;
+    const auto it = byName_.find(name);
+    return it == byName_.end() ? empty : it->second;
+}
+
 CatalogManager::Declarations CatalogManager::declarationSnapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto& cache = persistence_->reuse;
@@ -682,7 +712,7 @@ CatalogManager::Declarations CatalogManager::declarationSnapshot() const {
         std::all_of(families.begin(), families.end(), [](const auto* family) { return family->captured; }))
         return cache.declarations;
 
-    auto rows = std::make_shared<const MetadataSnapshot>(MetadataSnapshot{
+    auto rows = std::make_shared<const DeclarationSnapshot>(MetadataSnapshot{
         namespaces_, classes_, attributes_, types_, procs_, enums_, systemAttributesMaterialized_, {}, {}, false});
     if (!borrowed) {
         cache.declarations = rows;

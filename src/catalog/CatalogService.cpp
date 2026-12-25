@@ -871,8 +871,9 @@ CatalogManager::Declarations CatalogService::declarationSnapshot(const std::stri
     // publication before consulting the selected manager's immutable rows.
     const auto catalog = readCatalog(dbname);
     if (catalog.manager) return catalog.manager->declarationSnapshot();
-    if (catalog.path.empty()) return std::make_shared<const CatalogManager::MetadataSnapshot>();
-    return std::make_shared<const CatalogManager::MetadataSnapshot>(
+    if (catalog.path.empty())
+        return std::make_shared<const CatalogManager::DeclarationSnapshot>(CatalogManager::MetadataSnapshot{});
+    return std::make_shared<const CatalogManager::DeclarationSnapshot>(
         CatalogManager::readMetadataSnapshot(catalog.path, false));
 }
 

@@ -5,6 +5,7 @@
 #include "commands/SessionTemporaryRelation.h"
 #include "catalog/SystemCatalogRows.h"
 #include "catalog/CatalogAttributeScan.h"
+#include "catalog/CatalogClassScan.h"
 #include "catalog/PgDefaultCatalog.h"
 #include "catalog/PgAccessMethodCatalog.h"
 #include "catalog/PgCollationCatalog.h"
@@ -12276,14 +12277,16 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                     });
             } else {
                 auto rows=std::make_shared<std::optional<PreparedQueryRows>>();
+                const auto relation = !methods && !collations ? catalogOidLiteralFilter(*found, true) : std::nullopt;
+                const auto name = classNameFilter(*found);
                 source=std::make_unique<PreparedSourceRowsOp>(found->columns,
-                    [engine,database,rows,methods,collations](size_t index,std::vector<ExprValue>& row) {
+                    [engine,database,rows,methods,collations,relation,name](size_t index,std::vector<ExprValue>& row) {
                         if(!*rows) {
                             if (methods) *rows = access_method_catalog::rows();
                             else if (collations) *rows = collation_catalog::rows();
                             else {
                                 const auto metadata = engine->catalogService().declarationSnapshot(database);
-                                *rows = system_catalog::classRows(*metadata);
+                                *rows = system_catalog::classRows(*metadata, relation, name);
                             }
                         }
                         if(index>=(**rows).size())return false;

@@ -69,7 +69,19 @@ public:
     };
     // One immutable, owned set of declarations. Defaults and dependency
     // edges require the separate complete metadataSnapshot() API.
-    using Declarations = std::shared_ptr<const MetadataSnapshot>;
+    // These positions are local to one immutable declaration set. Retain
+    // every match in source order, including equal names across schemas.
+    struct DeclarationSnapshot final : MetadataSnapshot {
+        explicit DeclarationSnapshot(MetadataSnapshot rows) : MetadataSnapshot(std::move(rows)) {}
+        const std::vector<size_t>& relationPositions(Oid oid) const;
+        const std::vector<size_t>& relationPositions(std::string_view name) const;
+    private:
+        void indexRelations() const;
+        mutable std::once_flag indexed_;
+        mutable std::unordered_map<Oid, std::vector<size_t>> byOid_;
+        mutable std::unordered_map<std::string_view, std::vector<size_t>> byName_;
+    };
+    using Declarations = std::shared_ptr<const DeclarationSnapshot>;
     Declarations declarationSnapshot() const;
     // A single-lock copy: callers never retain catalog-owned row pointers.
     MetadataSnapshot metadataSnapshot(bool includeDefaultObjects = true) const;

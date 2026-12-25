@@ -49069,11 +49069,11 @@ DatumMetadataContextPtr StorageEngine::prepareDatumMetadataContext(
     if (!dbname.empty()) owner->snapshot = catalogService_->declarationSnapshot(dbname);
     if (!owner->snapshot || (owner->snapshot->types.empty() && owner->snapshot->namespaces.empty())) {
         // Actual immutable bootstrap identities only; not catalog seeding.
-        auto primitives = std::make_shared<CatalogManager::MetadataSnapshot>();
-        primitives->types = CatalogManager::builtinTypeRows();
+        CatalogManager::MetadataSnapshot primitives;
+        primitives.types = CatalogManager::builtinTypeRows();
         PgNamespaceRow catalog;catalog.oid=11;catalog.nspname="pg_catalog";
-        primitives->namespaces.push_back(std::move(catalog));
-        owner->snapshot = std::move(primitives);
+        primitives.namespaces.push_back(std::move(catalog));
+        owner->snapshot = std::make_shared<const CatalogManager::DeclarationSnapshot>(std::move(primitives));
     }
     owner->factory=std::make_unique<DatumMetadataFactory>(*owner->snapshot,
         [raw=owner.get()](const std::string& declaration) {
@@ -49212,7 +49212,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                 PgNamespaceRow catalog;catalog.oid=11;catalog.nspname="pg_catalog";catalog.nspowner=10;
                 primitives.namespaces.push_back(std::move(catalog));
                 primitives.types=CatalogManager::builtinTypeRows();
-                catalogSnapshot = std::make_shared<const CatalogManager::MetadataSnapshot>(std::move(primitives));
+                catalogSnapshot = std::make_shared<const CatalogManager::DeclarationSnapshot>(std::move(primitives));
             }
         }
         QueryBindingMetadata metadata;

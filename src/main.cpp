@@ -16,6 +16,7 @@
 #include "catalog/CatalogJoinFilters.h"
 #include "catalog/SystemCatalogRows.h"
 #include "catalog/CatalogAttributeScan.h"
+#include "catalog/CatalogClassScan.h"
 #include "catalog/PgInheritanceCatalog.h"
 #include "catalog/PgAccessMethodCatalog.h"
 #include "catalog/PgCollationCatalog.h"
@@ -20996,13 +20997,6 @@ static bool executePgStatActivityQuery(const string& rawSql,
     return false;
 }
 
-// The prepared binder exposes this seven-column catalog subset, not a
-// physical heap. Feed the same real catalog rows to typed source consumers;
-// keep the physical descriptor guard for actual heap relations.
-static dbms::PreparedQueryRows preparedPgClassRows(const Session& session, optional<dbms::Oid> relation) {
-    return dbms::system_catalog::classRows(*g_engine.catalogService().declarationSnapshot(session.currentDB), relation);
-}
-
 // pg_settings is exposed as a deliberate typed subset.  PostgreSQL 18 has
 // seventeen columns; this server currently has reliable values only for the
 // first three.  Do not let the legacy text renderer silently ignore the
@@ -22698,7 +22692,9 @@ class PreparedWithDmlRuntime {
                 node->planAttributes["relation"] = view;
                 if (cursor->plan()) node->planChildren.push_back(cursor->plan());
             } else if(range.relationSchema=="pg_catalog" && range.relationName=="pg_class") {
-                virtualRows=make_shared<dbms::PreparedQueryRows>(preparedPgClassRows(session_, catalogFilter(1)));
+                const auto metadata = g_engine.catalogService().declarationSnapshot(session_.currentDB);
+                virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::system_catalog::classRows(
+                    *metadata, catalogFilter(1), dbms::classNameFilter(range)));
             } else if(range.relationSchema=="pg_catalog" && range.relationName=="pg_attribute") {
                 attributeRows=make_shared<dbms::CatalogAttributeScan>(range, query_->ast.get());
                 attributeRows->capture(g_engine.catalogService(),session_.currentDB);
