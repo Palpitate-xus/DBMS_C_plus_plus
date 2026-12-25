@@ -29,6 +29,14 @@ sudo apt install cmake g++ make zlib1g-dev libicu-dev
 
 二进制分发请同时提供仓库根 [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES) 中备份清单摘要实现的第三方版权、许可条件与免责声明。CMake 安装会将该声明放入安装前缀下的 `share/doc/DBMS_C_plus_plus/THIRD_PARTY_NOTICES`；单独复制 `dbms_main` 时也须附带该声明。
 
+<a id="index-vectors-20261225"></a>
+
+## 升级前核对索引排序设置
+
+默认排序的索引仍使用原来的文件格式。新建的 B 树索引有降序或空值优先设置时，数据库会在 `.idxnames` 的对应记录末尾加一列，以 `O1:` 开头，按键列顺序保存[排序设置](MANUAL.md#index-vectors-20261225)。旧程序可能无法重建带有新记录的索引。升级前请备份整个数据目录，回退时恢复升级前的备份。
+
+新版能读取旧的三列记录，并沿用旧文件里已有的单列降序标记。旧版没保存的混合方向、显式空值顺序、排序规则或操作符类无法从数据推断。请对照原建索引语句检查 `pg_get_indexdef`。对于新版支持的排序选项，如需补回缺失信息，应按原语句删除并重新创建索引。只运行 `REINDEX` 会沿用现有定义。
+
 <a id="query-scratch-cleanup"></a>
 ## 查询临时文件
 

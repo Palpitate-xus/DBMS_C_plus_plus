@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="index-vectors-20261225"></a>
+
+## 2026-12-25 · 识别索引键、附带列和表达式
+
+[PostgreSQL 的 pg_index](https://www.postgresql.org/docs/18/catalog-pg-index.html) 用表中的原列号标识索引列，表达式位置记为 0。附带列只进入列号列表。[SQLite 的 index_xinfo](https://www.sqlite.org/pragma.html#pragma_index_xinfo) 也能分辨键列和辅助列，并分别给出降序标记和排序规则。[DuckDB 的 duckdb_indexes()](https://duckdb.org/docs/stable/sql/meta/duckdb_table_functions.html#duckdb_indexes) 提供显式索引的建索引语句。这里同时验证结构化列信息和可读的建索引语句，避免客户端需要自行解析 SQL。
+
+本库按查询需要读取索引定义、原表属性和类型。返回列顺序与 PostgreSQL 的 21 列一致。`int2vector` 和 `oidvector` 的文本用空格分隔，二进制按下标从 0 开始的一维数组返回，参照 [PostgreSQL 18.6 的 int2vector 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/int.c#L284)。表达式测试包括 `date_trunc`、`lower(text)` 和 `upper(varchar)`，后者还核对转换为文本的步骤。
+
+`CAT-03` 和 `PROTO-04` 仍为部分完成。这里验证了索引目录的输出。独立的向量输入与类型目录、任意表达式、显式排序规则和操作符类、唯一约束生成的索引以及混合方向的有序扫描仍有差距。[测试结果](test-report.md#index-vectors-20261225) · [耗时对照](performance-report-2026-10-30.md#index-vectors-20261225)
+
 <a id="toast-catalog-20261225"></a>
 
 ## 2026-12-25 · 普通表的大字段存储和索引
@@ -8,7 +18,7 @@
 
 本库保留已有的分块文件和 B+ 树，按 PostgreSQL 的目录规则给两者分配编号。普通表、行类型、数组、辅助表和辅助索引有各自的身份。按顺序创建整型表、含文本列的表和整型表，两库现在都得到 16384、16387、16392。上轮四组协议测试中的 105 条来源表编号差异消失。[测试与恢复](test-report.md#toast-catalog-20261225) · [性能对照](performance-report-2026-10-30.md#toast-catalog-20261225)
 
-**仍有差距**　辅助表登记覆盖普通的非临时堆表，大小估算按 UTF-8 和 8 KiB 页计算。实际分块格式、压缩和存储策略仍有[已知差异](issue-sto-06-toast-format-audit.md)。尚未实现通过 SQL 直接扫描所有分块，`pg_index` 的向量列也未补齐。带主键的表还会因约束对象分配顺序不同而出现编号差异。跨数据库的编号分配和完整的导出恢复仍待验证。`CAT-04`、`PROTO-04` 和 `STO-06` 均保持部分完成。
+**仍有差距**　辅助表登记覆盖普通的非临时堆表，大小估算按 UTF-8 和 8 KiB 页计算。实际分块格式、压缩和存储策略仍有[已知差异](issue-sto-06-toast-format-audit.md)。尚未实现通过 SQL 直接扫描所有分块。索引向量列已在[后续更新](#index-vectors-20261225)中补充。带主键的表还会因约束对象分配顺序不同而出现编号差异。跨数据库的编号分配和完整的导出恢复仍待验证。`CAT-04`、`PROTO-04` 和 `STO-06` 均保持部分完成。
 
 <a id="table-types-20261225"></a>
 

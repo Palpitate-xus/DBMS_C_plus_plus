@@ -4,6 +4,63 @@
 
 > 复核发现，几组早期 COPY 计时在每个对照场景中使用了固定的执行顺序。耗时差可能包含顺序影响。这项问题涉及默认值求值、按列查找、默认值标记、短 CSV 导出和短查询导出的配对计时。[默认值求值](#copy-default-evaluation-order-cost-20261122) · [按列查找](#copy-identity-input-cost-20261122) · [默认值标记](#copy-default-marker-cost-20261122) · [CSV 导出](#copy-csv-out-cost-20261122) · [查询导出](#copy-query-stdout-cost-20261122)
 
+<a id="index-vectors-20261225"></a>
+
+## 2026-12-25 · 查询索引定义和排序信息
+
+在同一内存节点复测时，读取一个索引的列数和唯一性等信息，第一轮比旧版慢 4.9%，第二轮快 0.3%。另外三项原有查询的中位耗时增加了 0.8% 到 6.6%。这批改动补齐了索引信息，尚未带来稳定的提速。 此处测的是客户端查询系统目录的耗时，不能用来判断业务表上的筛选、插入或排序会快多少。
+
+单位为毫秒，每格给出两轮独立测试的中位数，耗时越小越好。旧版请求四个列表或全部字段会返回 `0A000`，不把错误响应与成功查询比较。二进制一行包含扩展协议的解析、绑定和执行，和文本行使用的协议不同。
+
+| 查询 | 旧版 229491f0 | 新版 df2befe2 | PostgreSQL 18.6 |
+| --- | ---: | ---: | ---: |
+| 一个索引的列数、主键和唯一性 | 7.882 / 11.507 | 8.268 / 11.475 | 0.901 / 1.378 |
+| 同一张表的三个索引 | 10.931 / 13.242 | 11.195 / 13.343 | 1.164 / 1.543 |
+| 是否指定为聚簇索引 | 8.376 / 8.873 | 8.534 / 9.457 | 0.952 / 1.116 |
+| 统计索引数 | 11.892 / 12.800 | 12.149 / 13.439 | 1.002 / 1.107 |
+| 四个列表，文本 | 不支持 | 10.851 / 11.390 | 0.847 / 0.819 |
+| 完整的 21 列，文本 | 不支持 | 11.126 / 10.334 | 0.939 / 0.891 |
+| 四个列表，二进制 | 不支持 | 27.802 / 28.028 | 1.022 / 0.982 |
+
+### 为什么重新计时
+
+第一次测量时，查询一个索引的旧版中位耗时为 10.077 / 9.721 毫秒，新版为 15.251 / 14.555 毫秒。连 `SELECT 1` 也变慢了。这台双路服务器的 CPU 45 属于内存节点 1。检查 `/proc/<进程号>/numa_maps` 发现，旧版可执行文件映射在节点 1，新版映射在节点 0。只固定 CPU 无法保证这两份程序从同一节点读取代码。
+
+为区分程序版本和内存位置的影响，各取新旧版的两个副本，用 `cmp` 核实每一版与其原件完全一致。先同时运行四个服务，在 CPU 45 随机轮换请求顺序，每项每个服务取 48 次的中位数。下表单位为毫秒。
+
+| 查询 | 旧版本地 | 新版本地 | 旧版跨节点 | 新版跨节点 |
+| --- | ---: | ---: | ---: | ---: |
+| SELECT 1 | 2.045 | 2.115 | 3.303 | 3.341 |
+| 空表行数 | 9.761 | 9.803 | 13.412 | 12.874 |
+| 一个索引的列数、主键和唯一性 | 9.415 | 9.321 | 14.020 | 13.966 |
+
+同一版本读取索引基础信息时，跨节点的耗时比本地高约一半。主表采用两个本地副本重新测量。这是本机观察，其他硬件上的差异需要单独测量。PostgreSQL 作为外部参照，未控制其所有共享库和代码页的位置。
+
+### 复测步骤
+
+先在 CPU 45 上用 `cp --reflink=never` 为新旧可执行文件各创建一份新副本，启动后确认两份文件的映射均在节点 1。客户端和三个独立服务都固定在逻辑 CPU 45，使用 `/dev/shm` 中的新数据目录和本机 TCP 长连接，客户端启用 `TCP_NODELAY`。本库两版均为 GCC 13.3、C++17、`-O0`，PostgreSQL 为 `-O2`。这组结果用于检查改动前后同一构建方式的变化，不能据此推断发布版速度。
+
+```sql
+CREATE TABLE price(a integer PRIMARY KEY,b integer,c integer,d text);
+CREATE UNIQUE INDEX price_bc ON price(b,c) INCLUDE(d);
+CREATE INDEX price_d ON price(d);
+SELECT oid FROM pg_class WHERE relname='price';
+SELECT oid FROM pg_class WHERE relname='price_bc';
+```
+
+把每个库查到的表编号、索引编号分别填入下面的 `T` 和 `I`。每条语句单独提交。最后再用扩展查询协议重跑第五条，依次发送 Parse、Describe 语句、Bind、Describe 门户、Execute、Sync，Bind 要求所有结果列使用二进制。
+
+```sql
+SELECT indnatts,indnkeyatts,indisprimary,indisunique FROM pg_index WHERE indexrelid=I;
+SELECT indnatts,indnkeyatts,indisprimary,indisunique FROM pg_index WHERE indrelid=T ORDER BY indexrelid;
+SELECT indisclustered FROM pg_index WHERE indexrelid=I;
+SELECT count(*) FROM pg_index WHERE indrelid=T;
+SELECT indkey,indcollation,indclass,indoption FROM pg_index WHERE indexrelid=I;
+SELECT * FROM pg_index WHERE indexrelid=I;
+```
+
+每个项目预热 5 次，再测 24 次，每次把排在首位的服务轮到最后。第二轮重新建库，对调新旧两个服务的启动顺序。计时从客户端提交请求到收到就绪消息并解码结果，核对返回行、列类型或原始字节的时间除外。查询四个列表应得到 `2 3 4`、`0 0`、`1978 1978` 和 `0 0`。[功能与恢复验证](test-report.md#index-vectors-20261225)
+
 <a id="toast-catalog-20261225"></a>
 
 ## 2026-12-25 · 登记大字段表和省去重复保存

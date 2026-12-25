@@ -2,6 +2,56 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="index-vectors-20261225"></a>
+
+## 2026-12-25 · 索引列、排序和崩溃恢复
+
+**最终版本 `df2befe2` 通过 2117/2141 个测试程序，失败 24 个。** 此外，512 个 SQL 用例在独立 PostgreSQL 18.6 实例上逐条对照，全部通过。各轮使用同一组注册测试，不把重跑累计到总数里。
+
+| 测试程序 | 上轮 | 补齐目录列后 | 增加排序记录后，修复前 | 最终结果 |
+| --- | ---: | ---: | ---: | ---: |
+| C++ | 1221/1224 | 1221/1224 | 1221/1224 | 1221/1224 |
+| 命令行 | 4/4 | 4/4 | 4/4 | 4/4 |
+| Python | 890/912 | 892/913 | 888/913 | 892/913 |
+
+中间版本写入了新的排序信息，但重建整张表的索引时仍只接受旧记录。两组时间索引测试在 `REINDEX TABLE` 收到 `XX001`，另外两组在模拟崩溃后无法重启。修复后，下列四组单独复测和最终整轮均通过。
+
+- [日期时间索引分页](../tests/temporal_index_page_protocol_e2e_test.py)
+- [带时区时间索引分页](../tests/timetz_ordered_page_protocol_e2e_test.py)
+- [二级索引读取和崩溃恢复](../tests/secondary_key_select_protocol_e2e_test.py)
+- [存储过程修改数据和崩溃恢复](../tests/plpgsql_mutation_found_protocol_e2e_test.py)
+
+### 与 PostgreSQL 18.6 逐项对照
+
+[索引目录测试](../tests/pg_index_catalog_protocol_e2e_test.py)和[索引列测试](../tests/pg_index_vectors_protocol_e2e_test.py)分别在两库通过。以普通和扩展查询核对全部 21 列的顺序、类型、空结果及有数据的结果。四个列表的二进制结果还逐字节检查了元素类型、数量、下标起点和每个元素的宽度。
+
+测试覆盖删除列后留下的编号空缺、附带列、四种排序设置、主键、哈希、BRIN、大字段表索引、日期截断和大小写转换。按下标读取的测试还包括负数、空下标、越界、多维访问和切片。另用 13 条查询对比子查询、公共表表达式、连接、条件筛选和表达式还原，返回值和类型编号一致。
+
+本库单独验证了事务回滚、列改名、重建索引和未提交更新时强制停机。四种损坏的排序记录均返回 `XX001`。用 `229491f0` 生成的三列索引记录在升级后仍可读取。新加混合排序索引并重建后，再次重启可读到原始两行和所有索引的排序设置。两项仍不支持的非唯一 B 树定义会报 `0A000`，未留下同名索引。
+
+### 仍失败的项目
+
+与[上轮失败清单](#toast-catalog-20261225)相比，没有新增失败程序。3 个 C++ 程序的失败输出逐字节一致。21 个 Python 程序去掉随机模式名后末条报错一致。本轮 COPY 取消测试通过，上轮超时。一次通过无法证明偶发超时已经消失。 失败项涉及常量求值时机、数组和时间类型、数值范围、临时视图冲突等，部分属于[此前暂缓的范围](deferred-scope.md)。多个程序可能包含同一条失败查询。
+
+<details>
+<summary>查看 24 个失败程序的分组</summary>
+
+表内使用文件名前缀。C++ 文件以 `_test.cpp` 结尾，Python 文件以 `_protocol_e2e_test.py` 结尾。
+
+| 涉及范围 | 程序数 | 文件名前缀 |
+| --- | ---: | --- |
+| C++ 大数精度、时间字段提取与同名函数 | 3 | `factorial_signature`、`interval_extract_semantics`、`returning_declaration_api` |
+| Python 数组形状、转换和返回列信息 | 12 | `array_concat_implicit_typmod`、`array_constructor_typmod`、`bit_array_cast`、`bit_common_type`、`cast_declaration_modifier`、`character_array_constructor`、`values_bit_result`、`values_character_result`、`values_declaration`、`temporal_cast_descriptor`、`temporal_value_cast`、`timetz_binary_result` |
+| Python 大数和时间间隔 | 4 | `factorial_signature`、`interval_cast_context`、`interval_division`、`interval_extract_semantics` |
+| Python 参数绑定与子查询 | 2 | `bind_portal_lifecycle`、`quantified_query_demand` |
+| Python 枚举数组、名称类型与临时视图重名 | 3 | `enum_array_catalog`、`name_binary_result`、`sequence_duplicate_sqlstate` |
+
+例如，`sequence_duplicate_sqlstate` 的 260 个请求中有 2 个失败，涉及临时序列与同名临时视图。`array_constructor_typmod` 的 630 个请求中有 6 个失败，与上轮相同。
+
+</details>
+
+[使用示例](MANUAL.md#index-vectors-20261225) · [性能对照](performance-report-2026-10-30.md#index-vectors-20261225)
+
 <a id="toast-catalog-20261225"></a>
 
 ## 2026-12-25 · 大字段存储表和索引

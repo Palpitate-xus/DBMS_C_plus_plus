@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[2026-12-25 全量测试](test-report.md#range-count-20261225)列出仍未通过的测试和本次验证范围。[按编号统计的计时](performance-report-2026-10-30.md#range-count-20261225)包含两种表大小和六条查询。
+[最近一次全量测试](test-report.md#index-vectors-20261225)列出通过和失败的程序，也记录了用 PostgreSQL 18.6 做的对照。[索引目录查询计时](performance-report-2026-10-30.md#index-vectors-20261225)分别列出查询少量字段和读取整行的成本。
+
+## 2026-12-25 · 查看索引定义
+
+现在可以在 [`pg_index`](MANUAL.md#index-vectors-20261225) 中查看索引键和附带列，按下标读取其中一项，或用 `pg_get_indexdef` 查看建索引语句。新建的 B 树索引会保留各键的方向和空值位置。升级前请阅读[旧库说明](PACKAGING.md#index-vectors-20261225)。
 
 ## 2026-12-12 · 跳过空缺的批次编号
 

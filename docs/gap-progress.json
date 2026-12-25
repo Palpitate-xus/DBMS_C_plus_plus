@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-25 Expose pg_index vectors, retain B-tree key ordering and read case conversion indexes",
+      "gap_ids": ["CAT-03", "PROTO-04"],
+      "status": "partial",
+      "evidence": ["src/catalog/PgIndexCatalog.h", "src/catalog/IndexOperatorClass.h", "src/catalog/CatalogService.cpp", "src/commands/TableManage.cpp", "src/network/PostgresProtocol.cpp", "docs/test-report.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/pg_index_catalog_protocol_e2e_test.py", "tests/pg_index_vectors_protocol_e2e_test.py", "tests/secondary_key_select_protocol_e2e_test.py", "tests/temporal_index_page_protocol_e2e_test.py", "tests/timetz_ordered_page_protocol_e2e_test.py", "tests/plpgsql_mutation_found_protocol_e2e_test.py"],
+      "verification": ["df2befe2 passed 1221/1224 native, 4/4 frontend, 892/913 Python and 512 SQL comparisons. Both pg_index drivers passed on PostgreSQL 18.6. Four intermediate reindex and recovery failures passed after fixing the metadata readers. Explicit index collations, operator classes, general vector input and unrestricted expressions remain incomplete."]
+    },
+    {
       "issue": "2026-12-25 Register TOAST heaps and chunk indexes and avoid duplicate publication on CREATE TABLE",
       "gap_ids": ["CAT-04", "PROTO-04", "STO-06"],
       "status": "partial",

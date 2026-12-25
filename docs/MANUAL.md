@@ -4,6 +4,41 @@
 
 **零列查询：** 普通表的查询会返回实际匹配的空行。无筛选或排序时，扫描可以跳过大字段。零列表可以插入和删除记录，写法见[示例](#zero-column-writes)。函数来源及零列去重仍有差距。[当前测试](test-report.md#zero-width-read-20261123) · [早期查询复核](test-report.md#zero-projection-argument-audit-20261108)
 
+<a id="index-vectors-20261225"></a>
+
+## 查看索引中的列和排序方式
+
+想知道索引用了哪些列，可以用 `pg_get_indexdef` 读出建索引语句。下面的例子先按店铺升序排，再按金额降序排，金额为空的放在最后。
+
+```sql
+CREATE TABLE orders(shop integer, total integer, note text);
+CREATE INDEX orders_shop ON orders(shop, total DESC NULLS LAST) INCLUDE(note);
+SELECT indkey, indoption, pg_get_indexdef(indexrelid)
+FROM pg_index WHERE indexrelid = 'orders_shop'::regclass::oid;
+```
+
+返回的 `indkey` 是 `1 2 3`，对应原表的三列。第三列 `note` 只保存在索引中，不参与排序，所以 `indoption` 只有 `0 1` 两项。要保证查询结果的顺序，仍应在查询中写 `ORDER BY`。
+
+| B 树的 indoption | 排序方向 | 空值位置 |
+| --- | --- | --- |
+| 0 | 升序 | 最后 |
+| 1 | 降序 | 最后 |
+| 2 | 升序 | 最前 |
+| 3 | 降序 | 最前 |
+
+`indkey` 使用表中原有的列编号，删除其他列后不会重新编号。表达式占用的位置用 0 表示。`indcollation` 列出各键使用的排序规则编号，`indclass` 列出对应的操作符类编号。例如 `lower(label)` 返回文本，使用文本的默认操作符类。
+
+列表的下标从 0 开始。接着运行下面的查询，第一项返回列号 1，第二项返回前两个键的排序设置 `{0,1}`。超出范围的单个下标返回 `NULL`。
+
+```sql
+SELECT indkey[0], indoption[0:1]
+FROM pg_index WHERE indexrelid = 'orders_shop'::regclass::oid;
+```
+
+对于 `lower(text)` 和 `upper(varchar)` 等大小写转换索引，`pg_get_expr(indexprs, indrelid)` 能把目录中的表达式还原成 SQL。
+
+可以用 `SELECT * FROM pg_index` 读取支持的索引记录。系统目录可展示本文的排序设置，查询优化器目前仍可能为混合方向的键单独排序。非唯一 B 树索引显式指定 `COLLATE` 或操作符类时会报 `0A000`。旧索引的处理方法见[升级说明](PACKAGING.md#index-vectors-20261225)。
+
 <a id="toast-catalog-20261225"></a>
 
 ## 查看长文本的存储表和索引
@@ -19,7 +54,7 @@ SELECT indexrelid, indisunique, indisprimary FROM pg_index
 WHERE indrelid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'articles'::regclass::oid);
 ```
 
-辅助表属于 `pg_toast` 模式，`relkind` 为 `t`。它的索引用大字段编号和分块序号定位内容。读取正文时仍用 `SELECT body FROM articles`。请按列名查询 `pg_index`，当前尚不支持其中的全部列。
+辅助表属于 `pg_toast` 模式，`relkind` 为 `t`。它的索引用大字段编号和分块序号定位内容。读取正文时仍用 `SELECT body FROM articles`。
 
 改表名或移动到其他模式时，以上编号保持不变。切换 `LOGGED` 和 `UNLOGGED` 时，原表编号保留，辅助表和索引会换新编号。删表时三者一起删除。[升级注意事项](PACKAGING.md#toast-catalog-20261225) · [测试范围](test-report.md#toast-catalog-20261225)
 
@@ -5895,7 +5930,7 @@ WHERE indrelid = 'public.orders'::regclass::oid
 ORDER BY indexrelid;
 ```
 
-也可以在 `psql` 中输入 `\di 模式名.*` 查看索引列表。部分索引的所有者一栏可能显示未知。请在 SQL 查询中列明所需字段。唯一约束自动创建的索引，以及 `indkey`、`indcollation`、`indclass`、`indoption` 和 `indexprs` 仍待支持。 [测试报告](test-report.md#pg-index-20261124)
+也可以在 `psql` 中输入 `\di 模式名.*` 查看索引列表。部分索引的所有者一栏可能显示未知。唯一约束自动创建的索引仍有缺口。查看键列、附带列和表达式的方法见[索引示例](#index-vectors-20261225)。 [测试报告](test-report.md#pg-index-20261124)
 
 ### 查询主键索引
 
@@ -5929,7 +5964,7 @@ WHERE conrelid = 'public.orders'::regclass::oid AND contype = 'p';
 SELECT pg_catalog.pg_get_indexdef('public.orders_customer_idx'::regclass::oid);
 ```
 
-也可以传入 `索引编号, 列序号, true`，只查看索引中的某一列。序号从 1 开始，附带列排在索引键之后。传入 `0, true` 查看整个定义，并在表名可直接使用时省略模式名。表达式索引的定义仍待补齐。
+也可以传入 `索引编号, 列序号, true`，只查看索引中的某一列。序号从 1 开始，附带列排在索引键之后。传入 `0, true` 查看整个定义，并在表名可直接使用时省略模式名。支持读取 `date_trunc` 以及文本和 `varchar` 上的 `lower`、`upper` 索引定义。
 
 ### 用 psql 查看索引的列
 
