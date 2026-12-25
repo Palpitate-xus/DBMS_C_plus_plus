@@ -9,27 +9,24 @@
 namespace dbms {
 
 // ============================================================================
-// OID 分配器（PostgreSQL 兼容）
-//
-// PostgreSQL 的 OID 空间：
-//   0      = InvalidOid
-//   1~9999 = 系统保留（bootstrap 对象）
-//   10000+ = 用户对象（实际从 16384 开始分配更常见）
-//
-// 当前策略：
-//   1. 从 10000 开始单调递增
-//   2. 持久化到单个计数器文件
-//   3. 支持预留批量 OID（减少文件 IO）
-//   4. 被删除对象的 OID 进入空闲列表，优先复用（降低单调增长压力）
+// System catalog bootstrap can allocate from 10000. After initialization,
+// normal objects start at 16384. Old catalogs may contain user objects in
+// the bootstrap interval, so never infer ownership from this boundary.
 // ============================================================================
 
 class OidGenerator {
 public:
     static constexpr Oid kFirstUserOid = 10000;
+    static constexpr Oid kFirstNormalOid = 16384;
     static constexpr Oid kInvalidOid = 0;
+    enum class Reuse { Allowed, Never };
 
     // 初始化（从持久化文件加载当前值）
-    explicit OidGenerator(const std::string& persistPath);
+    explicit OidGenerator(const std::string& persistPath, Reuse reuse = Reuse::Allowed);
+
+    // Raise this counter and its peer watermark without allocating a range.
+    // The owning publisher persists it along with the catalog.
+    void advanceToAtLeast(Oid floor);
 
     // 分配单个 OID（优先从空闲列表复用）
     Oid allocate(bool deferPersistence = false);
@@ -57,12 +54,14 @@ public:
 
 private:
     std::atomic<Oid> nextOid_{kFirstUserOid};
-    std::string persistPath_;
+    const std::string persistPath_;
+    const std::string counterKey_;
     mutable std::mutex mutex_;
 
     // 空闲 OID 集合，升序排列，优先复用最小值
     std::set<Oid> freeList_;
     std::string freeListPath_;
+    const Reuse reuse_;
 
     void loadFreeList();
     void persistFreeList();

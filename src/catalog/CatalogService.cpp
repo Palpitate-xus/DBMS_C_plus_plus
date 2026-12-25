@@ -550,6 +550,9 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
         }
     }
     migrateLegacyPublicDottedSequences(engine, database, *catalog);
+    // Preserve init-time identities and legacy object numbers. Once all
+    // built-in declarations exist, ordinary allocations use the normal range.
+    catalog->finishOidBootstrap();
     if((initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
         throw DbError("58030","could not publish initialized system view identities");
     if (!publishedExplicitIndexAttributes && index_file::writeAtomicallyNoReplace(

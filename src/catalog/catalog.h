@@ -426,6 +426,7 @@ public:
 
     // 获取下一个可用 OID（用于外部手动分配）
     Oid allocateOid();
+    void finishOidBootstrap();
 
 private:
     struct ReadOnlyTag {};

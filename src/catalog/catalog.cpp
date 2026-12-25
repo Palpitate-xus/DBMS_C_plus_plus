@@ -647,7 +647,9 @@ CatalogManager::CatalogManager(const std::string& dbPath, bool persistOnDestruct
     : dbPath_(dbPath), persistOnDestruction_(persistOnDestruction),
       persistence_(std::make_unique<CatalogPersistenceState>(dbPath)) {
     std::filesystem::create_directories(dbPath_);
-    oidGen_ = std::make_unique<OidGenerator>(oidPath(dbPath));
+    // Catalog IDs outlive individual DDL transactions. A dropped default
+    // or a restored free list must not recycle a still-referenced number.
+    oidGen_ = std::make_unique<OidGenerator>(oidPath(dbPath), OidGenerator::Reuse::Never);
     loadAll();
 }
 
@@ -3259,6 +3261,11 @@ void CatalogManager::bootstrapSystemTypes() {
 // OID 分配
 // ============================================================================
 
+void CatalogManager::finishOidBootstrap() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    oidGen_->advanceToAtLeast(OidGenerator::kFirstNormalOid);
+}
+
 Oid CatalogManager::allocateOid() {
     return oidGen_->allocate();
 }
@@ -4399,6 +4406,25 @@ void CatalogManager::loadAllLocked() {
     if (before != observed)
         throw DbError("58030", "catalog image changed while loading");
     if (oidGen_) {
+        // A restored database may have a missing or older counter. Recover
+        // from the complete loaded generation before allocating even an
+        // automatic array type. Cold readers never touch the allocator.
+        Oid largest = 0;
+        const auto include = [&](const auto& rows) {
+            for (const auto& row : rows) largest = std::max(largest, row.oid);
+        };
+        include(namespaces_);
+        include(classes_);
+        include(types_);
+        include(enums_);
+        include(procs_);
+        include(attrdefs_);
+        include(authIds_);
+        include(authMembers_);
+        for (const auto& entry : foreignKeys_) largest = std::max(largest, entry.second.oid);
+        for (const auto& entry : primaryKeys_) largest = std::max(largest, entry.second.oid);
+        if (largest >= oidGen_->peekNext())
+            oidGen_->advanceToAtLeast(largest == std::numeric_limits<Oid>::max() ? largest : largest + 1);
         persistence_->baseline = std::move(images.files);
         persistence_->observed = std::move(observed);
         persistence_->reuse.descriptions.save();

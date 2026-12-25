@@ -45,14 +45,10 @@ OidWatermarkState& oidWatermarkState() {
     return *state;
 }
 
-std::string oidCounterKey(const std::string& path) {
-    return std::filesystem::absolute(path).lexically_normal().string();
-}
-
 Oid rememberOidWatermark(const std::string& path, Oid next) {
     auto& state = oidWatermarkState();
     std::lock_guard<std::mutex> lock(state.mutex);
-    auto& watermark = state.values[oidCounterKey(path)].watermark;
+    auto& watermark = state.values[path].watermark;
     watermark = std::max(watermark, static_cast<uint64_t>(next));
     return static_cast<Oid>(watermark);
 }
@@ -61,7 +57,7 @@ Oid reserveOidRange(const std::string& path, std::atomic<Oid>& next,
                     uint32_t count) {
     auto& state = oidWatermarkState();
     std::lock_guard<std::mutex> lock(state.mutex);
-    auto& watermark = state.values[oidCounterKey(path)].watermark;
+    auto& watermark = state.values[path].watermark;
     const uint64_t start = std::max(watermark,
         static_cast<uint64_t>(next.load(std::memory_order_relaxed)));
     const uint64_t end = start + count;
@@ -111,17 +107,28 @@ bool writeCounter(const std::string& path, uint64_t next,
 }
 } // namespace
 
-OidGenerator::OidGenerator(const std::string& persistPath)
-    : persistPath_(persistPath)
-    , freeListPath_(persistPath + ".free") {
-    std::ifstream in(persistPath);
+OidGenerator::OidGenerator(const std::string& persistPath, Reuse reuse)
+    : persistPath_(std::filesystem::absolute(persistPath).string())
+    , counterKey_(std::filesystem::path(persistPath_).lexically_normal().string())
+    , freeListPath_(persistPath_ + ".free")
+    , reuse_(reuse) {
+    std::ifstream in(persistPath_);
     uint32_t val = 0;
     if (in >> val) {
         nextOid_.store(val, std::memory_order_relaxed);
     }
-    nextOid_.store(rememberOidWatermark(persistPath_, nextOid_.load()),
+    nextOid_.store(rememberOidWatermark(counterKey_, nextOid_.load()),
                    std::memory_order_relaxed);
-    loadFreeList();
+    if (reuse_ == Reuse::Allowed) loadFreeList();
+}
+
+void OidGenerator::advanceToAtLeast(Oid floor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& state = oidWatermarkState();
+    std::lock_guard<std::mutex> watermarkLock(state.mutex);
+    auto& watermark = state.values[counterKey_].watermark;
+    watermark = std::max<uint64_t>(watermark, std::max(floor, nextOid_.load(std::memory_order_relaxed)));
+    nextOid_.store(static_cast<Oid>(watermark), std::memory_order_relaxed);
 }
 
 void OidGenerator::loadFreeList() {
@@ -144,7 +151,7 @@ void OidGenerator::persistFreeList() {
 }
 
 Oid OidGenerator::allocate(bool deferPersistence) {
-    {
+    if (reuse_ == Reuse::Allowed) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!freeList_.empty()) {
             auto it = freeList_.begin();
@@ -155,7 +162,7 @@ Oid OidGenerator::allocate(bool deferPersistence) {
         }
     }
 
-    Oid oid = reserveOidRange(persistPath_, nextOid_, 1);
+    Oid oid = reserveOidRange(counterKey_, nextOid_, 1);
     // Lazy persist: write every 100 allocations
     if (!deferPersistence && oid % 100 == 0) {
         (void)persist();
@@ -165,7 +172,7 @@ Oid OidGenerator::allocate(bool deferPersistence) {
 
 Oid OidGenerator::allocateBatch(uint32_t count) {
     if (count == 0) return kInvalidOid;
-    Oid start = reserveOidRange(persistPath_, nextOid_, count);
+    Oid start = reserveOidRange(counterKey_, nextOid_, count);
     (void)persist();
     return start;
 }
@@ -178,7 +185,7 @@ bool OidGenerator::counterIsCurrent() const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto& state = oidWatermarkState();
     std::lock_guard<std::mutex> watermarkLock(state.mutex);
-    const auto found = state.values.find(oidCounterKey(persistPath_));
+    const auto found = state.values.find(counterKey_);
     const auto local = static_cast<uint64_t>(nextOid_.load(std::memory_order_relaxed));
     const auto wanted = found == state.values.end() ? local : std::max(local, found->second.watermark);
     struct stat attributes {};
@@ -199,7 +206,7 @@ bool OidGenerator::persist(bool includeFreeList) {
     // another instance for this same file.
     auto& state = oidWatermarkState();
     std::lock_guard<std::mutex> watermarkLock(state.mutex);
-    auto& counter = state.values[oidCounterKey(persistPath_)];
+    auto& counter = state.values[counterKey_];
     auto& watermark = counter.watermark;
     watermark = std::max(watermark,
         static_cast<uint64_t>(nextOid_.load(std::memory_order_relaxed)));
@@ -242,7 +249,7 @@ void OidGenerator::setNext(Oid next) {
 }
 
 void OidGenerator::deallocate(Oid oid, bool deferPersistence) {
-    if (oid < kFirstUserOid) return;
+    if (reuse_ == Reuse::Never || oid < kFirstUserOid) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         freeList_.insert(oid);

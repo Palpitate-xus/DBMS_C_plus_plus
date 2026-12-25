@@ -10,6 +10,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -74,7 +75,42 @@ static void test_counter_receipt_checks_the_file() {
     fs::remove(counter.string() + ".free");
 }
 
+static void test_normal_allocation() {
+    namespace fs = std::filesystem;
+    using Generator = dbms::OidGenerator;
+    const auto cwd = fs::current_path();
+    const fs::path root = "oid_normal_range";
+    if (!fs::create_directory(root)) throw std::runtime_error("OID test directory already exists");
+    fs::create_directory(root / "child");
+    const auto path = root / "counter";
+    const auto free = path.string() + ".free";
+    { std::ofstream output(path); output << "10026\n"; }
+    { std::ofstream output(free); output << "10011\n16384\n17000\n"; }
+    Generator owner(path.string(), Generator::Reuse::Never);
+    Generator peer((root / "child" / ".." / "counter").string(), Generator::Reuse::Never);
+    assert(owner.freeCount() == 0 && peer.freeCount() == 0);
+    owner.advanceToAtLeast(Generator::kFirstNormalOid);
+    const auto first = peer.allocate(true);
+    assert(first == 16384);
+    owner.deallocate(first, true);
+    assert(owner.allocateBatch(3) == first + 1);
+    peer.advanceToAtLeast(10100);
+    assert(peer.allocate(true) == first + 4);
+    // A relative counter belongs to its original directory even when
+    // subsequent work happens from a different current directory.
+    fs::current_path(root / "child");
+    assert(owner.persist(true));
+    assert(peer.counterIsCurrent());
+    assert(!fs::exists(path));
+    fs::current_path(cwd);
+    assert(fs::file_size(free) == 0);
+    Generator reopened(path.string(), Generator::Reuse::Never);
+    assert(reopened.allocate() == first + 5);
+    fs::remove_all(root);
+}
+
 int main() {
+    test_normal_allocation();
     test_counter_receipt_checks_the_file();
     const std::string counter = "oid_rewind_identity_counter";
     dbms::Oid first;
