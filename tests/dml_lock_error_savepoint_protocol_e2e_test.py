@@ -58,6 +58,28 @@ def main():
         assert rows == [] and state == expected, (sql, rows, state, message)
         assert messages[-1] == (b"Z", b"E"), (sql, messages[-1])
 
+    def check_row_timers(first, second, first_delay, second_limit, victim, expected):
+        # Hold both locks before submitting either wait. Test the timer order
+        # independently of which connection finishes registering its wait last.
+        for sock, row, delay, limit in ((first, 1, first_delay, 5000), (second, 2, 3000, second_limit)):
+            query(sock, "BEGIN;", ready=b"T")
+            query(sock, f"SET LOCAL lock_timeout={limit};", ready=b"T")
+            query(sock, f"SET LOCAL deadlock_timeout={delay};", ready=b"T")
+            query(sock, f"SELECT id FROM lock_sp_rows WHERE id={row} FOR UPDATE;", [[str(row)]], b"T")
+        for sock, row in ((first, 2), (second, 1)):
+            sql = wire_sql(f"SELECT id FROM lock_sp_rows WHERE id={row} FOR UPDATE;")
+            sock.sendall(client.typed(b"Q", sql.encode() + b"\0"))
+        messages = client.read_until_ready(victim)
+        rows, state, message, _, tag = runner.decode_wire_result(messages)
+        assert (rows, state, tag, messages[-1]) == ([], expected, None, (b"Z", b"E")), (state, message)
+        error(victim, "SELECT 1;", "25P02")
+        query(victim, "ROLLBACK;")
+        survivor, row = (second, "1") if victim is first else (first, "2")
+        messages = client.read_until_ready(survivor)
+        rows, state, message, _, tag = runner.decode_wire_result(messages)
+        assert (rows, state, tag, messages[-1]) == ([[row]], None, "SELECT 1", (b"Z", b"T")), (state, message)
+        query(survivor, "ROLLBACK;")
+
     def overlapping_writes(holder, waiter, waiter_pid):
         table = "lock_sp_versions"
         query(holder, f"CREATE TABLE {table}(id INT PRIMARY KEY,v INT,cohort INT)", tag="CREATE TABLE")
@@ -245,6 +267,8 @@ def main():
             query(second, "SELECT id,v FROM lock_sp_rows ORDER BY id;", [["1", "1"], ["2", "2"]])
         query(second, "SELECT id,v FROM lock_sp_prior ORDER BY id;",
               [[str(i), str(i)] for i in range(2, 8)])
+        check_row_timers(first, second, 300, 5000, first, "40P01")
+        check_row_timers(first, second, 2000, 60, second, "55P03")
         first.settimeout(10)
         second.settimeout(10)
         survivors = overlapping_writes(first, second, second_pid)

@@ -1242,6 +1242,11 @@ bool LockManager::acquireSimpleLock(SimpleLockResource resource, const std::stri
     const auto self = std::this_thread::get_id();
     const bool shared = mode == LockMode::Shared;
     const auto started = std::chrono::steady_clock::now();
+    // Register the wait immediately so other sessions can see the cycle,
+    // but let this session's timer decide when it may choose a victim.
+    // Internal page locks retain their immediate cycle check.
+    const auto deadlockDelay = std::chrono::milliseconds(page ? 0 : settings.deadlockTimeoutMs);
+    const auto lockDelay = std::chrono::milliseconds(settings.lockTimeoutMs);
 
     for (;;) {
         if ((!noWait || page) && settings.interruptHandler) {
@@ -1306,12 +1311,15 @@ bool LockManager::acquireSimpleLock(SimpleLockResource resource, const std::stri
             if (noWait || result == ProcessLockResult::Error) return false;
         }
 
-        if (waitingOnHolder && hasCycle(self)) {
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        const bool timedOut = settings.lockTimeoutMs > 0 && elapsed >= lockDelay;
+        // Both timers can expire between polls. Respect the earlier one.
+        if (waitingOnHolder && elapsed >= deadlockDelay &&
+            (!timedOut || deadlockDelay <= lockDelay) && hasCycle(self)) {
             if (!page) settings.lastRowLockDeadlock = true;
             return false;
         }
-        if (settings.lockTimeoutMs > 0 &&
-            std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(settings.lockTimeoutMs)) {
+        if (timedOut) {
             removeWaitEdges(self);
             return false;
         }

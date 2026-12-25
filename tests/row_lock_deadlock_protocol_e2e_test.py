@@ -38,6 +38,8 @@ def main():
         query(second, "BEGIN;")
         query(first, "SET lock_timeout = 2000;")
         query(second, "SET lock_timeout = 2000;")
+        query(first, "SET deadlock_timeout = 1500;")
+        query(second, "SET deadlock_timeout = 20;")
         assert query(first, "SELECT id FROM row_lock_deadlock WHERE id = 1 FOR UPDATE;") == [["1"]]
         assert query(second, "SELECT id FROM row_lock_deadlock WHERE id = 2 FOR UPDATE;") == [["2"]]
 
