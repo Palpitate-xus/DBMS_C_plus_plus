@@ -14733,8 +14733,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
         const auto left = tryParseNumeric(a[0].value);
         const auto right = tryParseNumeric(a[1].value);
         if (!left || !right) {
-            throw std::runtime_error(
-                "invalid input syntax for type numeric (SQLSTATE 22P02)");
+            throw DbError("22P02", "invalid input syntax for type numeric");
         }
         if (!left->isFinite() || !right->isFinite())
             return ExprValue("numeric", "NaN", false);
@@ -14758,8 +14757,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
                     quotient.first, rightMagnitude);
                 if (result.size() >
                     static_cast<size_t>(Numeric::kMaxPrecision)) {
-                    throw std::runtime_error(
-                        "numeric value out of range (SQLSTATE 22003)");
+                    throw DbError("22003", "numeric value out of range");
                 }
             }
         }
@@ -14775,8 +14773,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
         long long right = 0;
         if (!parseInt64Exact(a[0].value, left) ||
             !parseInt64Exact(a[1].value, right)) {
-            throw std::runtime_error(
-                "integer out of range (SQLSTATE 22003)");
+            throw DbError("22003", "integer out of range");
         }
         auto magnitude = [](const long long value) -> uint64_t {
             return value < 0
@@ -14790,8 +14787,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
             ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
             : static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
         if (x > maximum) {
-            throw std::runtime_error(
-                "integer out of range (SQLSTATE 22003)");
+            throw DbError("22003", "integer out of range");
         }
         return ExprValue(resultType, std::to_string(x), false);
     };
@@ -14804,8 +14800,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
         long long right = 0;
         if (!parseInt64Exact(a[0].value, left) ||
             !parseInt64Exact(a[1].value, right)) {
-            throw std::runtime_error(
-                "integer out of range (SQLSTATE 22003)");
+            throw DbError("22003", "integer out of range");
         }
         auto magnitude = [](const long long value) -> uint64_t {
             return value < 0
@@ -14828,8 +14823,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
             ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
             : static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
         if (result > maximum) {
-            throw std::runtime_error(
-                "integer out of range (SQLSTATE 22003)");
+            throw DbError("22003", "integer out of range");
         }
         return ExprValue(
             resultType, std::to_string(static_cast<uint64_t>(result)), false);
