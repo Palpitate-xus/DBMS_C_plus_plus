@@ -188,9 +188,16 @@ struct Session {
     // Protocol OIDs for the same statement registry.  SQL PREPARE and wire
     // Parse share this namespace; zero means an as-yet unspecified type.
     std::map<std::string, std::vector<uint32_t>> preparedStmtParameterOids;
-    // A successfully analyzed query's output identities are fixed across
-    // Bind. Reanalysis may not emit a changed type under its old descriptor.
-    std::map<std::string,std::vector<std::pair<uint32_t,int32_t>>> preparedStmtResultTypes;
+    // Fixed row type of a protocol statement. A compatible rebind can
+    // change table OIDs and attribute positions, but not the output labels.
+    struct PreparedResultColumn {
+        std::string name;
+        uint32_t typeOid;
+        int32_t typeModifier;
+        uint32_t collationOid;
+    };
+    using PreparedResult = std::vector<PreparedResultColumn>;
+    std::map<std::string, PreparedResult> preparedStmtResultTypes;
     // SELECT/UPDATE/DELETE ... FROM ONLY t: suppress inheritance expansion
     // for the next statement (reset after each execution).
     bool onlyNext = false;

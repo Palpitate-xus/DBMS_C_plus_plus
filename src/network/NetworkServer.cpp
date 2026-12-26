@@ -33,6 +33,8 @@
 #include "commands/CopyFormat.h"
 #include "process/SqlExecutionDepth.h"
 #include "process/QueryRowDemand.h"
+#include "process/PortalSnapshot.h"
+#include "process/PortalRelations.h"
 #include "commands/CopyBinary.h"
 #include "executor/ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
@@ -443,7 +445,24 @@ struct QueryResult {
     std::optional<QueryRowDescriptor> typedRowDescriptor;
 };
 
+// The statement owns a fixed row type. Each portal owns the actual column
+// origins and formats of its binding, including a possible zero-column row.
+static Session::PreparedResultColumn resultIdentityOf(const PgColumnDescription& column) {
+    return {column.name, column.typeOid, column.typeModifier, column.collationOid};
+}
+
+static void validateFixedResult(const Session::PreparedResult& fixed,
+                                bool available, const std::vector<PgColumnDescription>& columns) {
+    const auto same = [](const auto& expected, const auto& actual) {
+        return expected.name == actual.name && expected.typeOid == actual.typeOid &&
+            expected.typeModifier == actual.typeModifier && expected.collationOid == actual.collationOid;
+    };
+    if (!available || !std::equal(fixed.begin(), fixed.end(), columns.begin(), columns.end(), same))
+        throw DbError("0A000", "cached plan must not change result type");
+}
+
 struct ProtocolConstantPlan {
+    bool described = false;
     std::vector<PgColumnDescription> columns;
     std::optional<std::vector<ExprValue>> values;
     // A generic projection retains a prepared input frame per portal.
@@ -455,6 +474,11 @@ struct ProtocolConstantPlan {
 
 struct ProtocolPortal {
     ProtocolConstantPlan constants;
+    std::optional<PortalSnapshot> snapshot;
+    Oid relationOid = INVALID_OID;
+    bool includesChildren = false;
+    std::string boundSearchPath;
+    std::vector<std::string> boundColumns;
     ProtocolPortal() = default;
     ProtocolPortal(std::string statementName, std::string query,
                    std::string sourceQuery,
@@ -475,6 +499,7 @@ struct ProtocolPortal {
     // Allocation precedes input conversion and plan acquisition. A failed
     // Bind can leave a real, undefined portal, never the replaced result.
     bool defined = false;
+    uint64_t bindNumber = 0;
     QueryResult result;
     size_t rowOffset = 0;
     bool executed = false;
@@ -1825,6 +1850,88 @@ std::string lowerProtocolText(std::string value) {
     return value;
 }
 
+// An already bound range keeps its relation and column positions when
+// another command changes search_path or renames a table/column. The
+// ordinary case (Bind immediately followed by Execute) needs no lookup.
+void restoreBoundRange(ProtocolPortal& portal, const Session& session) {
+    if (!portal.snapshot || (portal.snapshot->command == g_engine.currentCommandId() &&
+                             portal.boundSearchPath == session.searchPath)) return;
+    const auto catalog = g_engine.catalogService().acquire(session.currentDB);
+    const auto relation = catalog->getClass(portal.relationOid);
+    if (!relation) throw DbError("42P01", "bound table no longer exists");
+    const auto ns = catalog->getNamespace(relation->relnamespace);
+    if (!ns) throw DbError("3F000", "bound schema no longer exists");
+    const auto schema = ns->nspname == sessionTempSchemaName(session) ? "pg_temp" : ns->nspname;
+    bool renamed = false;
+    if (!portal.boundColumns.empty()) {
+        size_t ordinal = 0;
+        for (const auto& attribute : catalog->findUserAttributes(portal.relationOid)) {
+            if (attribute.attisdropped) continue;
+            if (ordinal >= portal.boundColumns.size())
+                throw DbError("0A000", "bound table has changed");
+            if (portal.boundColumns[ordinal++] != attribute.attname) renamed = true;
+        }
+        if (ordinal != portal.boundColumns.size()) throw DbError("0A000", "bound table has changed");
+    }
+    // Parameter expansion can shift the original byte offsets. Only edit
+    // the parsed range. Expressions such as current_setting('search_path')
+    // must still run with the current session settings.
+    SQLParser parser;
+    const auto parsed = parser.parseForBinding(portal.sql);
+    const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
+    const auto* from = select ? select->fromClause.get() : nullptr;
+    CatalogManager::QualifiedName original;
+    if (!from || from->type != FromItem::Type::Table || from->tableNameBegin >= from->tableNameEnd ||
+        from->tableNameEnd > portal.sql.size() ||
+        !CatalogManager::parseQualifiedName(from->tableName, original, true))
+        throw DbError("XX000", "could not locate bound table reference");
+    const bool tableRenamed = original.name != relation->relname;
+    // A temporary table can shadow the bound range without a SET.
+    // Resolve an unqualified source to its original schema in all cases.
+    if (!renamed && !tableRenamed && original.schema == schema) return;
+
+    // A source alias list maps the old names by ordinal without changing
+    // any string literal, result alias, or unrelated identifier.
+    if (renamed || tableRenamed) {
+        size_t at = from->tableNameEnd;
+        const auto next = skipSqlTrivia(portal.sql, at);
+        if (next < portal.sql.size() && portal.sql[next] == (from->only ? ')' : '*'))
+            at = next + 1;
+        const auto consume = [&](const std::string& token) {
+            at = skipSqlTrivia(portal.sql, at);
+            if (at == std::string::npos || portal.sql.compare(at, token.size(), token) != 0)
+                throw DbError("XX000", "could not locate bound table alias");
+            at += token.size();
+        };
+        std::string suffix;
+        if (from->alias.empty()) {
+            suffix = " AS " + SQLParser::quoteIdentifier(original.name);
+        } else {
+            std::string keyword;
+            size_t after = at;
+            if (readSqlKeyword(portal.sql, after, keyword) && keyword == "as") at = after;
+            consume(from->alias);
+        }
+        // Keep explicit column aliases, extending a partial list only
+        // for the trailing columns that were visible under their own names.
+        const auto given = from->columnAliases.size();
+        if (renamed && given < portal.boundColumns.size()) {
+            for (size_t i = 0; i < given; ++i) {
+                consume(i == 0 ? "(" : ",");
+                consume(from->columnAliases[i]);
+            }
+            for (size_t i = given; i < portal.boundColumns.size(); ++i) {
+                suffix += i ? ", " : "(";
+                suffix += SQLParser::quoteIdentifier(portal.boundColumns[i]);
+            }
+            if (!given) suffix += ")";
+        }
+        portal.sql.insert(at, suffix);
+    }
+    portal.sql.replace(from->tableNameBegin, from->tableNameEnd - from->tableNameBegin,
+        SQLParser::quoteIdentifier(schema) + "." + SQLParser::quoteIdentifier(relation->relname));
+}
+
 bool startsWithSqlPhrase(const std::string& sql, const std::string& phrase) {
     size_t position = 0;
     std::istringstream expected(phrase);
@@ -2204,10 +2311,10 @@ void applyBoundProtocolDescriptor(std::vector<PgColumnDescription>& columns,
     }
 }
 
-// R151 remains paused: root enum and arrays whose ultimate array element is
+// Top-level enums and arrays whose ultimate array element is
 // enum (including domain bases) keep their complete original wire path.
 // Records/record[] do not inspect their nested field declarations here.
-static bool pausedTopEnumWireFamily(const DatumType& root) noexcept {
+static bool usesLegacyEnumWireCodec(const DatumType& root) noexcept {
     const auto next=[](const DatumType* type) noexcept -> const DatumType* {
         return type && type->kind==DatumKind::Array?type->arrayElement.get():nullptr;
     };
@@ -2233,7 +2340,7 @@ static void applyTypedResultCodecMetadata(std::vector<PgColumnDescription>& colu
             type->kind==DatumKind::Array && type->hasBinaryOutput;
         // A genuine anyarray output resolves its element from each owned
         // value. Its new codec separately rejects the paused enum family.
-        if(column.formatCode!=1 || !type || (!outputAnyArray && pausedTopEnumWireFamily(*type)))continue;
+        if(column.formatCode!=1 || !type || (!outputAnyArray && usesLegacyEnumWireCodec(*type)))continue;
         const auto modifier=field.typeMod>=0?field.typeMod:type->effectiveTypeMod;
         // A new DataRow must not silently disagree with an earlier original
         // RowDescription. Unknown/mismatched declarations keep the old codec;
@@ -2316,6 +2423,7 @@ int32_t protocolDeclaredTemporalPrecision(const Expr* expression, const Session&
 class ProtocolQuerySyntax {
     const std::string& sql_;
     mutable std::optional<ParseResult> parsed_;
+    mutable std::unique_ptr<ProtocolPhysicalSource> source_;
 public:
     explicit ProtocolQuerySyntax(const std::string& sql) : sql_(sql) {}
     const std::string& sql() const { return sql_; }
@@ -2325,6 +2433,15 @@ public:
             parsed_.emplace(parser.parseForBinding(sql_));
         }
         return *parsed_;
+    }
+
+    // All readers share a single request's read-only declaration. Never
+    // carry a schema across protocol messages or into a write-target check.
+    const ProtocolPhysicalSource& source(const Session& session) const {
+        if (!source_)
+            source_ = std::make_unique<ProtocolPhysicalSource>(
+                protocolPhysicalSourceFromSyntax(parse(), session));
+        return *source_;
     }
 };
 
@@ -2523,7 +2640,8 @@ std::optional<QueryRowDescriptor> protocolValuesDeclaration(
 std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& result,
         const std::string& sql, const Session& session,
         const QueryRowDescriptor* preparedOutput = nullptr,
-        const std::vector<const Expr*>* projectionExpressions = nullptr) {
+        const std::vector<const Expr*>* projectionExpressions = nullptr,
+        const ProtocolQuerySyntax* request = nullptr) {
     std::vector<PgColumnDescription> descriptions;
     descriptions.reserve(result.columns.size());
     std::optional<QueryRowDescriptor> physicalDeclaredOutput;
@@ -2532,9 +2650,10 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
     const auto valuesDeclaration=protocolValuesDeclaration(sql,session,{},preparedOutput);
     if(valuesDeclaration && valuesDeclaration->size()!=result.columns.size())
         throw DbError("XX000","VALUES protocol result width differs from its declaration");
-    SQLParser parser;
-    const auto parsed = parser.parseForBinding(sql);
-    const auto source = protocolPhysicalSourceFromSyntax(parsed, session);
+    const ProtocolQuerySyntax local(sql);
+    const auto& syntax = request ? *request : local;
+    const auto& parsed = syntax.parse();
+    const auto& source = syntax.source(session);
     const auto& table = source.table;
     const auto relationOid = source.relationOid;
     const auto& catalogAttributes = source.attributes;
@@ -2716,6 +2835,7 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
             if (const auto* found = findAttribute(column.dataName)) {
                 const auto& attribute = *found;
                 description.attributeNumber = static_cast<uint16_t>(attribute.attnum);
+                description.collationOid = attribute.attcollation;
                 if (!hasStructuredType || structuredMatchesPhysical) {
                     // Older/current project catalogs may publish the
                     // element OID plus attndims. Do not overwrite an
@@ -2763,8 +2883,7 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
         auto& field = descriptions[index];
         if (expression && field.tableOid == INVALID_OID) {
             const auto modifier = protocolDeclaredCastModifier(expression, session, field.typeOid);
-            if (!modifier) return;
-            field.typeModifier = *modifier;
+            if (modifier) field.typeModifier = *modifier;
             // An identity cast preserves the source Var. A change of length,
             // precision or declared type produces a genuinely computed field.
             if (source.projections.size() != descriptions.size() || source.logicalView) return;
@@ -2772,9 +2891,26 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
             if (!input || *input >= table.len() || table.cols[*input].isArray) return;
             const auto* attribute = findAttribute(table.cols[*input].dataName);
             if (!attribute || source.domainAttributes.count(attribute->attnum) ||
-                attribute->atttypid != field.typeOid || attribute->atttypmod != *modifier) return;
+                attribute->atttypid != field.typeOid || attribute->atttypmod != field.typeModifier) return;
+            if (!modifier) {
+                // Integer and other fixed-width casts have no modifier.
+                // Check the declared target as well as the wire OID, since a
+                // domain is sent using the base type's codec.
+                std::string target;
+                if (const auto* cast = dynamic_cast<const CastExpr*>(expression)) {
+                    if (cast->implicit || !cast->typeMods.empty()) return;
+                    target = cast->typeName;
+                } else if (const auto* op = dynamic_cast<const BinaryOpExpr*>(expression);
+                           op && op->op == "::" && op->right) {
+                    target = op->right->toString();
+                } else return;
+                const auto catalog = g_engine.catalogService().declarationSnapshot(session.currentDB);
+                const auto declared = resolveDeclaredTypeName(target, catalog.get(), &session);
+                if (declared.typeOid != field.typeOid || attribute->atttypmod != -1) return;
+            }
             field.tableOid = relationOid;
             field.attributeNumber = static_cast<uint16_t>(attribute->attnum);
+            field.collationOid = attribute->attcollation;
         }
     };
     if (projectionExpressions) {
@@ -4431,7 +4567,7 @@ void validatePreparedColumnInputs(const ProtocolQuerySyntax& querySyntax,Session
        !select->ctes.empty() || select->setOp!=SetOp::None || !select->groupBy.empty() ||
        !select->groupByElems.empty() || select->having || !select->windowDefs.empty() ||
        !select->locking.empty() || !select->distinctOn.empty())return;
-    const auto physical=protocolPhysicalSourceFromQuery(sql,session);
+    const auto& physical = querySyntax.source(session);
     if (!physical.table.len()) {
         // A missing physical descriptor can still denote a view. Resolve
         // direct column reads against the binder before accepting Parse.
@@ -4533,7 +4669,7 @@ void validatePreparedBitScalarParameters(const ProtocolQuerySyntax& querySyntax,
         !select->ctes.empty() || select->setOp != SetOp::None || !select->groupBy.empty() ||
         !select->groupByElems.empty() || select->having || !select->windowDefs.empty() ||
         !select->locking.empty() || !select->distinctOn.empty()) return;
-    const auto physical = protocolPhysicalSourceFromQuery(sql, session);
+    const auto& physical = querySyntax.source(session);
     const auto bitColumn = [&](const Expr* node) {
         const auto* column = dynamic_cast<const ColumnRefExpr*>(node);
         if (!column) return false;
@@ -4604,10 +4740,11 @@ bool prepareProtocolRangeParameters(const ProtocolQuerySyntax& querySyntax, Sess
             !select->windowDefs.empty() || !select->locking.empty() || parameterOids.empty() ||
             (!columns && std::find(parameterOids.begin(), parameterOids.end(), 0) == parameterOids.end()))
             return false;
-        const auto physical = protocolPhysicalSourceFromQuery(sql, session);
         const auto oidColumn = [&](const Expr* node) {
             const auto* ref = dynamic_cast<const ColumnRefExpr*>(node);
-            return ref && std::any_of(physical.table.cols.begin(), physical.table.cols.end(), [&](const Column& column) {
+            if (!ref) return false;
+            const auto& physical = querySyntax.source(session);
+            return std::any_of(physical.table.cols.begin(), physical.table.cols.end(), [&](const Column& column) {
                 return column.dataName == ref->column && column.dataType == "oid" &&
                     !column.isArray && column.domainName.empty();
             });
@@ -5308,7 +5445,7 @@ bool describePreparedLogicalValuesResult(const std::string& sql,Session& session
             if(!evaluator.hasScalarFunction(call,&g_engine))return false;
         if(prepared.output.empty())return false;
         for(const auto& field:prepared.output)
-            if(!field.typeMetadata || !field.typeOid || pausedTopEnumWireFamily(*field.typeMetadata))return false;
+            if(!field.typeMetadata || !field.typeOid || usesLegacyEnumWireCodec(*field.typeMetadata))return false;
         QueryResult shape;
         for(const auto& field:prepared.output) {
             shape.columns.push_back(field.name);shape.columnTypes.push_back(field.type);
@@ -5383,7 +5520,7 @@ bool describePreparedReturningDeclaration(const std::string& sql,Session& sessio
             protocolMetadataParameters(session,parameterOids),&origins);
         if(declared.empty() || origins.size()!=declared.size())return false;
         for(const auto& field:declared)
-            if(!field.typeMetadata || pausedTopEnumWireFamily(*field.typeMetadata))return false;
+            if(!field.typeMetadata || usesLegacyEnumWireCodec(*field.typeMetadata))return false;
         std::vector<PgColumnDescription> output;output.reserve(declared.size());
         for(size_t i=0;i<declared.size();++i) {
             const auto& field=declared[i];const auto& type=*field.typeMetadata;
@@ -5637,7 +5774,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             if (protocolReturnsModifiedRows(root) || view_write::targetsView(session, root) ||
                 (select && SQLParser::hasTableSampleClause(body.sql())) ||
                 (select && select->fromClause &&
-                    (protocolPhysicalSourceFromQuery(body.sql(), session).logicalView ||
+                    (body.source(session).logicalView ||
                      protocolUsesNestedOrdinaryView(*select, session))))
                 return describePreparedResultShape(body, session, columns, types->second);
         }
@@ -5659,7 +5796,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             shape.columns.push_back(field.name);
             shape.columnTypes.push_back(field.type);
         }
-        columns = describeProtocolColumns(shape, sql, session, &prepared.output);
+        columns = describeProtocolColumns(shape, sql, session, &prepared.output, nullptr, &syntax);
         if (retainOrigins) retainPreparedProjectionOrigins(columns, prepared, session);
         return !columns.empty();
     };
@@ -5795,7 +5932,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             return protocolProjectionHasQueryChild(target.expr.get());
         }) && QueryPlanner::supportsPreparedSourceSelectPlan(*rootSelect);
     if (select && (functionSource || nestedView || queryChildProjection ||
-                   protocolPhysicalSourceFromQuery(sql, session).logicalView))
+                   syntax.source(session).logicalView))
         return describeBoundSourceProjection(syntax, session, columns, parameterOids, functionSource);
     if (select && !parameterOids.empty() &&
         std::all_of(parameterOids.begin(), parameterOids.end(),
@@ -5815,7 +5952,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             shape.columns.push_back(field.name);
             shape.columnTypes.push_back(field.type);
         }
-        columns = describeProtocolColumns(shape, sql, session, &prepared.output);
+        columns = describeProtocolColumns(shape, sql, session, &prepared.output, nullptr, &syntax);
         return !columns.empty();
     }
     // The binding parser retains the original quoted names and source spans.
@@ -5830,7 +5967,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
             shape.columns.push_back(field.name);
             shape.columnTypes.push_back(field.type);
         }
-        columns=describeProtocolColumns(shape,sql,session,&prepared.output);
+        columns=describeProtocolColumns(shape,sql,session,&prepared.output,nullptr,&syntax);
         // This binder owns a SELECT result, even when (ROW()).* expands to
         // no columns. An empty RowDescription is distinct from NoData.
         return true;
@@ -6322,13 +6459,14 @@ static ProtocolConstantPlan bindConstantProjection(const SelectStmt& syntax,
     const std::string& sql, Session& session, std::vector<PgColumnDescription> columns,
     const ProtocolProjectionCosts* costs) {
     ProtocolConstantPlan plan;
-    if (syntax.selectList.empty() || syntax.selectList.size() != columns.size() ||
+    plan.described = true;
+    plan.columns = std::move(columns);
+    if (syntax.selectList.empty() || syntax.selectList.size() != plan.columns.size() ||
         syntax.functionSourceProducer || !syntax.ctes.empty() || !syntax.valuesRows.empty() ||
         syntax.setOp != SetOp::None || !syntax.groupBy.empty() || syntax.groupingClause ||
         syntax.having || !syntax.locking.empty() || syntax.distinct || !syntax.orderBy.empty() ||
         !syntax.distinctOn.empty() || !syntax.windowDefs.empty()) return plan;
-    retainPlannedCaseModifiers(syntax,session,columns);
-    plan.columns = std::move(columns);
+    retainPlannedCaseModifiers(syntax,session,plan.columns);
     // Avoid asking a legacy host to bind an unrelated query a second time.
     bool childQuery = false, foldable = false, arithmetic = false;
     for (const auto& item : syntax.selectList) {
@@ -8490,6 +8628,66 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
     // modes these do not travel across backend rentals (PgBouncer has the
     // same restriction for session-level features).
     std::map<std::string, ProtocolPortal> portals;
+    // Savepoints remember the last allocated portal, not its name. Reusing
+    // a name after Close must not resurrect a previous binding on rollback.
+    uint64_t lastBind = 0;
+    std::vector<std::pair<std::string, uint64_t>> portalSavepoints;
+    std::optional<uint64_t> retireAfter;
+    const PortalRelations::Lookup portalHoldsRelation = [&](Oid oid, bool inherited) {
+        for (const auto& entry : portals) {
+            const auto& portal = entry.second;
+            if (portal.defined && portal.relationOid == oid && (!inherited || portal.includesChildren) &&
+                (!retireAfter || portal.bindNumber <= *retireAfter)) return true;
+        }
+        return false;
+    };
+    using TxKind = TransactionStmt::Kind;
+    struct PortalSavepointOp {
+        TxKind kind;
+        std::string name;
+        size_t depth;
+    };
+    const auto preparePortalSavepoint = [&](const TransactionStmt* control,
+                                             bool explicitBlock) -> PortalSavepointOp {
+        if (!explicitBlock) {
+            const std::string command = control->kind == TxKind::Savepoint ? "SAVEPOINT" :
+                control->kind == TxKind::Release ? "RELEASE SAVEPOINT" : "ROLLBACK TO SAVEPOINT";
+            throw DbError("25P01", command + " can only be used in transaction blocks");
+        }
+        std::string name = control->savepointName;
+        if (name.size() >= 2 && (name.front() == '"' || name.front() == '\'') &&
+            name.back() == name.front()) name = name.substr(1, name.size() - 2);
+        else name = SQLParser::toLower(name);
+        size_t depth = portalSavepoints.size();
+        if (control->kind != TxKind::Savepoint) {
+            while (depth > 0 && portalSavepoints[depth - 1].first != name) --depth;
+            if (!depth) throw DbError("3B001", "savepoint \"" + name + "\" does not exist");
+        }
+        return {control->kind, std::move(name), depth};
+    };
+    const auto completePortalControl = [&](std::optional<PortalSavepointOp>& op, const std::string& tag) {
+        if (!op) {
+            if (tag == "COMMIT" || tag == "PREPARE TRANSACTION" || tag == "ROLLBACK") {
+                // Also covers AND CHAIN, where a new transaction is already open.
+                portalSavepoints.clear();
+                retireAfter = 0;
+            }
+            return;
+        }
+        if (op->kind == TxKind::Savepoint) {
+            portalSavepoints.emplace_back(std::move(op->name), lastBind);
+        } else if (op->kind == TxKind::RollbackTo) {
+            // Restart the innermost matching savepoint and delete all later
+            // allocations, including failed Binds. Older suspended portals
+            // keep their current cursor position.
+            portalSavepoints.resize(op->depth);
+            const auto limit = portalSavepoints.back().second;
+            retireAfter = std::min(retireAfter.value_or(limit), limit);
+        } else {
+            // RELEASE merges all descendants into the parent.
+            portalSavepoints.resize(op->depth - 1);
+        }
+    };
     std::map<std::string, ProtocolProjectionCosts> projectionCosts;
     const auto readyStatus = [&]() -> char {
         if (transactionFailed) return 'E';
@@ -8550,7 +8748,9 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         extendedQueryError = true;
         return protocol.sendErrorResponse("ERROR", sqlState, errorMessage);
     };
+    enum class SavepointSource { User, Copy };
     const auto executeForProtocol = [&](const std::string& sql,
+                                        SavepointSource source = SavepointSource::User,
                                         bool typeDeclarationsAnalyzed = false,
                                         bool retainOrdinarySourceDeclaration = true,
                                         bool captureTyped = false, ProtocolConstantPlan* constants = nullptr) -> QueryResult {
@@ -8594,9 +8794,10 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             return transactionAbortedResult();
         }
         const bool wasInTransaction = g_engine.inTransaction();
+        const std::string keyword = firstSqlKeyword(sql);
         bool repeatedTransactionStart = false;
         if (wasInTransaction && !extendedImplicitTransaction &&
-            (firstSqlKeyword(sql) == "begin" || startsWithSqlPhrase(sql, "start transaction"))) {
+            (keyword == "begin" || startsWithSqlPhrase(sql, "start transaction"))) {
             const size_t offset = sqlCommandOffset(sql);
             SQLParser parser;
             auto parsed = parser.parse(offset == std::string::npos ? sql : sql.substr(offset));
@@ -8606,11 +8807,33 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 (transaction->kind == TransactionStmt::Kind::Begin ||
                  transaction->kind == TransactionStmt::Kind::Start);
         }
-        if (isTransactionRecoveryCommand(sql)) {
+        std::optional<PortalSavepointOp> savepointOp;
+        if (source == SavepointSource::User &&
+            (keyword == "savepoint" || keyword == "release" || isTransactionRecoveryCommand(sql))) {
             SQLParser parser;
             auto parsed = parser.parse(sql);
             const auto* transaction = parsed.success
                 ? dynamic_cast<const TransactionStmt*>(parsed.stmt.get()) : nullptr;
+            if (transaction && (transaction->kind == TxKind::Savepoint ||
+                                transaction->kind == TxKind::Release ||
+                                transaction->kind == TxKind::RollbackTo)) {
+                try {
+                    // A failed explicit block can outlive physical rollback.
+                    savepointOp = preparePortalSavepoint(transaction,
+                        transactionFailed || (wasInTransaction && !extendedImplicitTransaction));
+                } catch (const DbError& failure) {
+                    if (wasInTransaction) {
+                        (void)abortActiveTransaction();
+                        transactionFailed = true;
+                        session.failedTransactionBlock = true;
+                    }
+                    QueryResult error;
+                    error.error = true;
+                    error.sqlState = failure.sqlState();
+                    error.errorMessage = failure.message();
+                    return error;
+                }
+            }
             if (transaction && transaction->chain &&
                 !transactionFailed && (!wasInTransaction || extendedImplicitTransaction)) {
                 if (wasInTransaction) (void)abortActiveTransaction();
@@ -8644,6 +8867,9 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 wasInTransaction && !extendedImplicitTransaction,
                 extendedImplicitTransaction && extendedImplicitExecuted);
             try {
+                std::optional<PortalRelations> relations;
+                if (wasInTransaction && !portals.empty())
+                    relations.emplace(portalHoldsRelation);
                 result = executeProtocolQuery(
                     effectiveSql, *execSession,
                     remainingExtendedQueryTimeoutMs(), !typeDeclarationsAnalyzed,
@@ -8692,7 +8918,6 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             // An implicit statement whose physical rollback failed is also
             // still a live failed block. Do not report it as healthy or read
             // unrelated catalog state while its recovery owner is pending.
-            const std::string keyword = firstSqlKeyword(sql);
             const bool transactionEnding =
                 (keyword == "commit" && !startsWithSqlPhrase(sql, "commit prepared")) ||
                 keyword == "end" || startsWithSqlPhrase(sql, "prepare transaction");
@@ -8708,13 +8933,19 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             transactionFailed = false;
         }
         session.failedTransactionBlock = transactionFailed;
-        if (!result.error && (firstSqlKeyword(sql) == "begin" ||
+        if (!result.error && (keyword == "begin" ||
                               startsWithSqlPhrase(sql, "start transaction"))) {
             // A user BEGIN inside an extended-query implicit transaction
             // promotes the block; Sync must no longer end it automatically.
             extendedImplicitTransaction = false;
             extendedImplicitExecuted = false;
         }
+        // Keep portals addressable in a failed block until the explicit
+        // recovery command succeeds. The wire protocol can still inspect
+        // failed bindings before that point.
+        // COPY uses engine-private savepoints outside the user stack.
+        if (!result.error && source == SavepointSource::User)
+            completePortalControl(savepointOp, result.commandTag);
         // Capture each statement before a later SET in a buffered Simple
         // Query batch can change the connection timezone. Not during Parse.
         renderProtocolTimestamptzRows(result, session);
@@ -8822,10 +9053,10 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         if (!success) {
             if (boundary.savepointCreated) {
                 QueryResult rollback = executeForProtocol(
-                    "ROLLBACK TO SAVEPOINT " + boundary.savepoint);
+                    "ROLLBACK TO SAVEPOINT " + boundary.savepoint, SavepointSource::Copy);
                 if (rollback.error && !error.error) error = std::move(rollback);
                 QueryResult release = executeForProtocol(
-                    "RELEASE SAVEPOINT " + boundary.savepoint);
+                    "RELEASE SAVEPOINT " + boundary.savepoint, SavepointSource::Copy);
                 if (release.error && !error.error) error = std::move(release);
             }
             if (boundary.startedTransaction) {
@@ -8836,7 +9067,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         }
         if (boundary.savepointCreated) {
             QueryResult release = executeForProtocol(
-                "RELEASE SAVEPOINT " + boundary.savepoint);
+                "RELEASE SAVEPOINT " + boundary.savepoint, SavepointSource::Copy);
             if (release.error) {
                 error = std::move(release);
                 if (boundary.startedTransaction) {
@@ -9092,6 +9323,16 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         return true;
     };
     while (true) {
+        // The transaction command itself may be running in a retired
+        // portal. Finish its response before invalidating that reference,
+        // but never let another pipelined message see the retired portal.
+        if (retireAfter) {
+            for (auto it = portals.begin(); it != portals.end();) {
+                if (it->second.bindNumber > *retireAfter) it = portals.erase(it);
+                else ++it;
+            }
+            retireAfter.reset();
+        }
         // Includes Parse/Bind/Describe, their snapshot/rollback boundaries,
         // Sync and timeout handling. Main temporarily installs a rented
         // execution session when needed and restores this connection owner.
@@ -9361,7 +9602,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             size_t offset = 0;
             std::string statement;
             std::string sql;
-            std::optional<std::vector<std::pair<uint32_t,int32_t>>> resultIdentity;
+            std::optional<Session::PreparedResult> resultIdentity;
             if (!PostgresProtocol::readCString(message.payload, offset, statement) ||
                 !PostgresProtocol::readCString(message.payload, offset, sql) ||
                 offset + 2 > message.payload.size()) {
@@ -9506,7 +9747,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     parameterTypes = sessionSetting->parameterOids;
                     const auto column = sessionSettingProtocolColumn(sessionSetting->projection);
                     resultIdentity.emplace();
-                    resultIdentity->emplace_back(column.typeOid, column.typeModifier);
+                    resultIdentity->push_back(resultIdentityOf(column));
                 } else {
                     if (view_write::targetsView(session, syntax.parse().stmt.get())) {
                         const auto prepared = g_engine.prepareBoundQuery(session.currentDB, sql,
@@ -9562,7 +9803,9 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     std::vector<PgColumnDescription> resultColumns;
                     if(describePreparedResult(syntax,session,resultColumns,parameterTypes)) {
                         resultIdentity.emplace();
-                        for(const auto& column:resultColumns)resultIdentity->emplace_back(column.typeOid,column.typeModifier);
+                        resultIdentity->reserve(resultColumns.size());
+                        for (const auto& column : resultColumns)
+                            resultIdentity->push_back(resultIdentityOf(column));
                     }
                     for (const auto& notice : protocolTemporalPrecisionNotices(syntax, session))
                         protocol.sendNoticeResponse(notice.message, notice.severity, notice.sqlState);
@@ -9572,14 +9815,13 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 continue;
             }
             if (statement.empty()) {
-                // A new unnamed statement replaces the old unnamed statement
-                // and invalidates the unnamed portal. Named portals retain
-                // their already-bound query text.
+                // Parse replaces the unnamed statement. An already bound
+                // portal has its own query until Close, a new Bind or a
+                // simple Query replaces it, or its transaction ends.
                 session.preparedStmts.erase(statement);
                 session.preparedStmtTypes.erase(statement);
                 session.preparedStmtParameterOids.erase(statement);
                 session.preparedStmtResultTypes.erase(statement);
-                portals.erase("");
             }
             projectionCosts.erase(statement);
             session.preparedStmts[statement] = std::move(sql);
@@ -9684,6 +9926,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             // but before any value codec or planning can fail. Named portal
             // conflicts take precedence over invalid input values.
             portals[portal] = ProtocolPortal{};
+            portals[portal].bindNumber = ++lastBind;
             std::vector<std::string> literals;
             literals.reserve(valueCount);
             const auto rowCounts = sessionSetting ? ProtocolRowCounts{} : protocolRowCounts(preparedSyntax);
@@ -9693,7 +9936,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             bool bindError = false;
             std::string bindErrorMessage;
             std::string bindErrorSqlstate = "0A000";
-            std::optional<CatalogManager::MetadataSnapshot> parameterCatalog;
+            CatalogManager::Declarations parameterCatalog;
             std::unordered_map<Oid, ProtocolParameterDeclaration> declarations;
             // Budget the decoded array text across the entire Bind. Quoting
             // can double a full 16 MiB frame, and numeric exponents can grow
@@ -9731,7 +9974,17 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         // Each Bind sees the current labels and resolves repeated type OIDs once.
                         auto [entry, fresh] = declarations.try_emplace(oid);
                         if (fresh) {
-                            if (!parameterCatalog) parameterCatalog = regtype_detail::metadata(g_engine, session.currentDB);
+                            if (!parameterCatalog) {
+                                parameterCatalog = g_engine.catalogService().declarationSnapshot(session.currentDB);
+                                if (parameterCatalog->types.empty() && parameterCatalog->namespaces.empty()) {
+                                    // A database without a published catalog can still use builtin codecs.
+                                    CatalogManager::MetadataSnapshot builtins;
+                                    builtins.types = CatalogManager::builtinTypeRows();
+                                    builtins.namespaces = CatalogManager::builtinNamespaceRows();
+                                    parameterCatalog = std::make_shared<const CatalogManager::DeclarationSnapshot>(
+                                        std::move(builtins));
+                                }
+                            }
                             entry->second = protocolParameterDeclaration(oid, *parameterCatalog);
                         }
                         declaration = &entry->second;
@@ -9832,6 +10085,9 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 continue;
             }
             ProtocolConstantPlan constants;
+            std::optional<PortalSnapshot> snapshot;
+            Oid boundRelation = INVALID_OID;
+            bool includesChildren = false;
             try {
                 // Bind planning may fold immutable primitive expressions.
                 // Evaluate only after the *whole* AST proves that it contains
@@ -9862,10 +10118,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 if(fixed!=session.preparedStmtResultTypes.end()) {
                     std::vector<PgColumnDescription> current;
                     const bool available=describePreparedResult(preparedSyntax,session,current,preparedParameterTypes);
-                    std::vector<std::pair<uint32_t,int32_t>> identity;
-                    for(const auto& column:current)identity.emplace_back(column.typeOid,column.typeModifier);
-                    if(!available || identity!=fixed->second)
-                        throw DbError("0A000","cached plan must not change result type");
+                    validateFixedResult(fixed->second, available, current);
                     const auto& parsed = preparedSyntax.parse();
                     ParseResult count;
                     if (!parsed.isValid()) count = signedCountProjection(preparedSql);
@@ -9878,7 +10131,25 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         }
                         constants = bindConstantProjection(*select, expandedSql, session, std::move(current),
                             preparedParameterTypes.empty() ? nullptr : &projectionCosts[statement]);
+                    } else {
+                        constants.described = true;
+                        constants.columns = std::move(current);
                     }
+                    // A locking SELECT holds its relation too. Its row
+                    // locking path performs its own visibility rechecks.
+                    if (select && select->ctes.empty() && select->setOp == SetOp::None &&
+                        select->fromClause && select->fromClause->type == FromItem::Type::Table &&
+                        g_engine.inTransaction()) {
+                        boundRelation = preparedSyntax.source(session).relationOid;
+                        includesChildren = !select->fromClause->only;
+                        if (boundRelation != INVALID_OID && select->locking.empty())
+                            snapshot.emplace(PortalSnapshot::capture(g_engine));
+                    }
+                    // Cardinality is part of Bind, after planning. Individual
+                    // format codes are inspected only when a row is emitted.
+                    if (resultFormats.size() > 1 && resultFormats.size() != constants.columns.size())
+                        throw DbError("08P01", "bind message has " + std::to_string(resultFormats.size()) +
+                            " result formats but query has " + std::to_string(constants.columns.size()) + " columns");
                 }
             } catch(const DbError& error) {
                 sendExtendedProtocolError(error.sqlState(),error.message());
@@ -9890,10 +10161,22 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             portals[portal] = ProtocolPortal{
                 statement, std::move(expandedSql), preparedSql,
                 preparedParameterTypes, std::move(resultFormats)};
+            portals[portal].bindNumber = lastBind;
             if (constants.customProjection && !preparedParameterTypes.empty())
                 projectionCosts[statement].saveCustom();
-            portals[portal].constants = std::move(constants);
-            portals[portal].rowCountError = std::move(rowCountError);
+            auto& bound = portals[portal];
+            bound.constants = std::move(constants);
+            bound.relationOid = boundRelation;
+            bound.includesChildren = includesChildren;
+            if (snapshot) {
+                const auto& source = preparedSyntax.source(session);
+                bound.snapshot = std::move(snapshot);
+                bound.boundSearchPath = session.searchPath;
+                bound.boundColumns.reserve(source.table.len());
+                for (size_t i = 0; i < source.table.len(); ++i)
+                    bound.boundColumns.push_back(source.table.cols[i].dataName);
+            }
+            bound.rowCountError = std::move(rowCountError);
             protocol.sendBindComplete();
             continue;
         }
@@ -9931,6 +10214,10 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             if (transactionFailed && !isTransactionRecoveryCommand(portalIt->second.sql)) {
                 sendExtendedProtocolError("25P02",
                     "current transaction is aborted, commands ignored until end of transaction block");
+                continue;
+            }
+            if (portalIt->second.completed && isTransactionControlStatement(portalIt->second.sql)) {
+                sendExtendedProtocolError("55000", "portal cannot be run");
                 continue;
             }
             if (!portalIt->second.executed &&
@@ -10055,6 +10342,16 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     extendedImplicitTransaction = true;
                     extendedImplicitExecuted = false;
                 }
+                if (portalState.snapshot && portalState.snapshot->owner != g_engine.currentTxnId()) {
+                    sendExtendedProtocolError("34000", "portal does not exist");
+                    continue;
+                }
+                try {
+                    restoreBoundRange(portalState, session);
+                } catch (const DbError& error) {
+                    sendExtendedProtocolError(error.sqlState(), error.message());
+                    continue;
+                }
                 updateProcessInfo(pid, "Query", "active",
                                   trimText(portalState.sql));
                 // Extended Parse already analyzed direct type declarations.
@@ -10067,7 +10364,9 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                                 [](uint16_t format) { return format > 1; }) &&
                     SQLParser::classify(portalState.sql) == SqlCommand::Select)
                     outputDemand.emplace(1);
-                portalState.result = executeForProtocol(portalState.sql, true,
+                std::optional<PortalSnapshotScope> snapshotScope;
+                if (portalState.snapshot) snapshotScope.emplace(*portalState.snapshot);
+                portalState.result = executeForProtocol(portalState.sql, SavepointSource::User, true,
                     portalState.parameterOids.empty(),
                     std::all_of(portalState.resultFormats.begin(),portalState.resultFormats.end(),
                         [](uint16_t format){return format<=1;}) &&
@@ -10075,6 +10374,8 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         [](uint16_t format){return format==1;}) &&
                     (!portalState.result.resultSet || portalState.resultFormats.size()<=1 ||
                         portalState.resultFormats.size()==portalState.result.columns.size()), &portalState.constants);
+                snapshotScope.reset();
+                portalState.snapshot.reset();
                 if (extendedImplicitTransaction) extendedImplicitExecuted = true;
                 updateProcessIdle();
                 portalState.executed = true;
@@ -10235,11 +10536,22 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     extendedQueryError = true;
                     continue;
                 }
+                const auto fixed = session.preparedStmtResultTypes.find(name);
+                const bool returnsRows = fixed != session.preparedStmtResultTypes.end();
+                if (transactionFailed && returnsRows) {
+                    sendExtendedProtocolError("25P02",
+                        "current transaction is aborted, commands ignored until end of transaction block");
+                    continue;
+                }
+                // PostgreSQL publishes the parameter types before revalidating
+                // the target list. A later failure must keep this first frame.
+                if (returnsRows && !protocol.sendParameterDescription(oidIt->second)) break;
                 std::vector<PgColumnDescription> columns;
                 bool hasColumns;
                 try {
                     hasColumns = describePreparedResult(ProtocolQuerySyntax(statementIt->second), session,
                                                         columns, oidIt->second);
+                    if (returnsRows) validateFixedResult(fixed->second, hasColumns, columns);
                 } catch (const DbError& error) {
                     sendExtendedProtocolError(error.sqlState(), error.message());
                     continue;
@@ -10249,11 +10561,8 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         "current transaction is aborted, commands ignored until end of transaction block");
                     continue;
                 }
-                if (!protocol.sendParameterDescription(oidIt->second) ||
-                    !(hasColumns ? protocol.sendRowDescription(columns)
-                                 : protocol.sendNoData())) {
-                    extendedQueryError = true;
-                }
+                if (!returnsRows && !protocol.sendParameterDescription(oidIt->second)) break;
+                if (!(hasColumns ? protocol.sendRowDescription(columns) : protocol.sendNoData())) break;
                 continue;
             }
             if (target == 'P') {
@@ -10271,7 +10580,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 bool hasColumns;
                 try {
                     columns = portalIt->second.constants.columns;
-                    hasColumns = !columns.empty() ||
+                    hasColumns = portalIt->second.constants.described ||
                         describePreparedResult(ProtocolQuerySyntax(portalIt->second.preparedSql), session, columns,
                                                portalIt->second.parameterOids);
                 } catch (const DbError& error) {

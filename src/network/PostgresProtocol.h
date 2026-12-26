@@ -44,6 +44,8 @@ struct PgColumnDescription {
     // Set only from the actual bound scalar type's catalog identity.
     bool enumType = false;
     DatumTypePtr typeMetadata;
+    // Row type revalidation only. The wire RowDescription has no collation field.
+    uint32_t collationOid = 0;
 };
 
 class PostgresProtocol {

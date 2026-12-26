@@ -28,6 +28,7 @@
 #include "commands/IdentitySequenceOptions.h"
 #include "commands/SequenceParameters.h"
 #include "process/StatementNotice.h"
+#include "process/PortalRelations.h"
 #include "parser/parser.h"
 #include "parser/CompositeTypeSyntax.h"
 #include "parser/ViewOptions.h"
@@ -3256,6 +3257,37 @@ static PendingIdentitySequence createIdentityColumnSequence(
 static void attachIdentityColumnSequences(CatalogManager&, Oid,
     const std::vector<PendingIdentitySequence>&);
 
+// Use the resolved storage target, including inherited and cascading
+// targets. A different table of the same name must remain usable.
+static void checkPortalUse(const Session& session, const std::string& physical,
+                           const char* operation) {
+    if (!PortalRelations::active()) return;
+    const auto catalog = g_engine.catalogService().acquire(session.currentDB);
+    const auto check = [&](const std::string& storage, bool inherited) {
+        auto candidate = CatalogService::logicalName(storage);
+        // The physical separator is also legal in a public table name.
+        if (!candidate.schema.empty()) {
+            const auto publicSchema = catalog->getNamespaceByName("public");
+            if (publicSchema && catalog->getClassByName(storage, publicSchema->oid))
+                candidate = {"public", storage};
+        }
+        const auto ns = catalog->getNamespaceByName(candidate.schema.empty() ? "public" : candidate.schema);
+        if (!ns) return;
+        const auto table = catalog->getClassByName(candidate.name, ns->oid);
+        if (table && PortalRelations::contains(table->oid, inherited))
+            throw DbError("55006", std::string("cannot ") + operation + " \"" + candidate.name +
+                "\" because it is being used by active queries in this session");
+    };
+    check(physical, false);
+    // Scanning a parent opens its descendants unless ONLY was specified.
+    // Walk upwards at DDL time, never on the hot point-lookup path.
+    auto reverse = inheritance_graph::read(g_engine.dbPath(session.currentDB) / ".inherits");
+    for (auto& edge : reverse.edges) std::swap(edge.parent, edge.child);
+    std::set<std::string> ancestors;
+    InheritanceTraversal(reverse).includeDescendants(physical, ancestors);
+    for (const auto& parent : ancestors) check(parent, true);
+}
+
 bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
     if (!stmt) return true;
     if (!checkDB(s)) return true;
@@ -3406,6 +3438,24 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
         if (!standaloneRename && !changesOnlyColumnDefaultsOrAdds && !txn.prepareSnapshot()) {
             std::cout << "DDL transaction begin failed" << std::endl;
             return true;
+        }
+    }
+    // Standalone renames and SET SCHEMA do not rewrite the underlying scan.
+    using Action = AlterTableStmt::Action;
+    const auto action = stmt->subCommands.front().action;
+    if (stmt->subCommands.size() != 1 ||
+        (action != Action::RenameColumn && action != Action::RenameTable &&
+         action != Action::RenameConstraint && action != Action::SetSchema)) {
+        checkPortalUse(s, tableName, "ALTER TABLE");
+        if (PortalRelations::active() && !stmt->only && std::any_of(stmt->subCommands.begin(),
+            stmt->subCommands.end(), [](const auto& sub) {
+                return sub.action == Action::AddColumn || sub.action == Action::DropColumn ||
+                       sub.action == Action::AlterColumn;
+            })) {
+            std::set<std::string> descendants;
+            InheritanceTraversal(inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits"))
+                .includeDescendants(tableName, descendants);
+            for (const auto& child : descendants) checkPortalUse(s, child, "ALTER TABLE");
         }
     }
     // A list of ADD/DEFAULT actions needs one image of the state before
@@ -5649,7 +5699,10 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
         const auto name = resolveTruncateTarget(s, target.tableName, *catalogLease, searchPath);
         // A later explicit name still needs permission even if an earlier
         // parent already added it through inheritance.
-        if (permissionChecked.insert(name).second) checkTruncatePrivilege(name);
+        if (permissionChecked.insert(name).second) {
+            checkTruncatePrivilege(name);
+            checkPortalUse(s, name, "TRUNCATE");
+        }
         if (!targets.insert(name).second) continue;
         triggerOrder.push_back(name);
         if (target.only) {
@@ -5802,6 +5855,9 @@ bool DdlExecutor::executeTruncate(const TruncateStmt* stmt, Session& s) {
     }
     const ActiveTruncate current{targets, active, active};
     active = &current;
+
+    for (const auto& name : targets)
+        if (!permissionChecked.count(name)) checkPortalUse(s, name, "TRUNCATE");
 
     // Acquire every target before copying rollback files or changing a heap.
     // A conflict on the last table leaves the earlier tables untouched.
@@ -6153,6 +6209,10 @@ SchemaNamespaceResult dropSchemaNamespace(StorageEngine& engine,
     for (const auto& object : plan.objectsToDrop) {
         if (object.first == PgClassOid_Type) droppedTypes.insert(object.second);
         if (object.first == PgClassOid_Class) droppedRelations.insert(object.second);
+    }
+    if (sqlSession && PortalRelations::active()) {
+        for (const auto& [physical, oid] : registeredRelations)
+            if (droppedRelations.count(oid)) checkPortalUse(*sqlSession, physical, "DROP TABLE");
     }
     for (const auto& type : metadata.types) {
         if (type.typtype != 'c' || !droppedTypes.count(type.oid)) continue;
@@ -9539,6 +9599,7 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
         return true;
     }
 
+    checkPortalUse(s, tname, "DROP TABLE");
     if (plannedTables.empty() && failedToLockDropTarget(tname)) return true;
     const auto inheritance = inheritance_graph::read(g_engine.dbPath(s.currentDB) / ".inherits");
     std::vector<std::string> inheritanceParents;
@@ -9724,6 +9785,7 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
     std::set<std::string> droppedTableStorageNames{tname};
     for (const auto& action : physicalCascadeActions) {
         if (action.kind == PhysicalCascadeAction::Kind::Table) {
+            checkPortalUse(s, action.name, "DROP TABLE");
             droppedTableStorageNames.insert(action.name);
         }
     }
@@ -9982,6 +10044,12 @@ bool DdlExecutor::executeDropTable(const DropStmt* stmt, Session& s) {
         if (seen.insert(physical).second)
             targets.push_back({logical, physical,
                 g_engine.tableExists(s.currentDB, physical)});
+    }
+    // Resolve the whole list before checking the first open scan.
+    if (!stmt->ifExists) {
+        for (const auto& target : targets)
+            if (!target.initiallyPresent && !g_engine.viewExists(s.currentDB, target.physical))
+                throw DbError("42P01", "table \"" + target.logical + "\" does not exist");
     }
     orderInheritedDrops(s, stmt->cascade, targets, seen);
     std::set<std::string> existing;

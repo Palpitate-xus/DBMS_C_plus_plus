@@ -38,6 +38,7 @@
 #include "common/DbError.h"
 #include "common/DatabaseMetadataWrite.h"
 #include "process/StatsPersistence.h"
+#include "process/PortalSnapshot.h"
 #include "commands/InheritanceGraph.h"
 #include "commands/InheritanceAdjacency.h"
 #include "commands/SessionTemporaryRelation.h"
@@ -67271,6 +67272,10 @@ bool StorageEngine::beginSqlCommand() {
     context.triggerRoutines.clear();
     context.routineReads.clear();
     context.commandCatalogRevision = context.catalogSchemaRevision;
+    if (PortalSnapshotScope::begin(context.readView)) {
+        context.readView.commandIdVisibility = true;
+        return true;
+    }
     // PostgreSQL READ COMMITTED takes one snapshot per command.  Complex SQL
     // can call query/queryExpr repeatedly; refreshing in those helpers would
     // let later scans observe commits that happened midway through the same
@@ -67287,6 +67292,7 @@ bool StorageEngine::beginSqlCommand() {
 bool StorageEngine::finishSqlCommand() {
     auto& context = transactionContext();
     if (!context.inTransaction) return false;
+    PortalSnapshotScope::finish(context.readView);
     context.readView.commandIdVisibility = false;
     context.commandInternalRelations.clear();
     context.triggerRoutines.clear();
