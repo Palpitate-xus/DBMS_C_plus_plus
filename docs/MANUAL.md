@@ -154,6 +154,22 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="index-writeback-20261226"></a>
+
+## 哪些表适合存放临时计算结果
+
+要保留订单等业务数据，请用普通表。可以随时重新计算的数据才适合放在 `UNLOGGED` 表里。它能跨连接使用，但在数据库异常退出并恢复后会清空。
+
+```sql
+CREATE UNLOGGED TABLE a(id integer PRIMARY KEY, v integer);
+CREATE TABLE a_b(id integer PRIMARY KEY, v integer);
+INSERT INTO a VALUES (1, 10);
+INSERT INTO a_b VALUES (1, 10);
+SELECT v FROM a_b WHERE id = 1;
+```
+
+示例中的两个主键索引分别跟随各自的表。查询返回 `10`。异常重启后，普通表 `a_b` 的已提交行仍在，`a` 需要重新填充。[恢复测试](test-report.md#index-writeback-20261226)
+
 <a id="database-locks-20261226"></a>
 
 ## 导入中断后继续查询

@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="index-writeback-20261226"></a>
+
+## 2026-12-26 · 索引所属的表和写入持久性
+
+[PostgreSQL 18 的建表说明](https://www.postgresql.org/docs/18/sql-createtable.html)规定 `UNLOGGED` 表的索引也不记日志。[18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/include/utils/rel.h#L583-L598)按关系的持久性和创建状态判断是否需要写日志。本库 `f6cdce09` 通过缓存中的表名识别所属表，并核对存储目录。只提交部分表时，跳过与这些表无关的结构读取。
+
+[SQLite](https://www.sqlite.org/atomiccommit.html)区分日志和数据库文件的同步时机。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/common/local_file_system.cpp#L788-L810)在支持的平台上使用 `fdatasync`。[Linux 手册](https://man7.org/linux/man-pages/man2/fsync.2.html)说明该调用仍同步读取数据所需的元数据，包括文件长度。本库 `55e50183` 在普通 B+ 树数据页上使用它，保留原有提交顺序。
+
+`WAL-01`、`IDX-03` 和 `STO-04` 仍为部分实现。现有测试只覆盖指定索引、写回失败和进程异常退出。完整的按页重放、共享缓冲管理和断电恢复仍需单独验证。[测试报告](test-report.md#index-writeback-20261226) · [写入耗时](performance-report-2026-10-30.md#index-writeback-20261226)
+
 <a id="database-locks-20261226"></a>
 
 ## 2026-12-26 · 导入错误、数据库名称锁和事务号读取
