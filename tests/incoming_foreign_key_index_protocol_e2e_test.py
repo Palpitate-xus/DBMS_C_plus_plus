@@ -16,7 +16,7 @@ def cascade(w, local):
         before = scan_counts(w, "copy_fk") if local else None
         w.command(sql, tag)
         if local:
-            delta = tuple(a-b for a,b in zip(scan_counts(w, "copy_fk"), before))
+            delta = tuple(a - b for a, b in zip(scan_counts(w, "copy_fk"), before))
             assert delta == (0, 0, 1, 1), (sql, delta)
 
     probe("UPDATE pk_fk SET k=105 WHERE k=-5", "UPDATE 1")
@@ -30,20 +30,20 @@ def cascade(w, local):
     w.command("ROLLBACK TO s", "ROLLBACK", b"T")
     w.command("COMMIT", "COMMIT")
     w.query("SELECT k FROM copy_fk WHERE k IN(0,1,2,3) ORDER BY k",
-            tag="SELECT 4", rows=[("0",),("1",),("2",),("3",)])
+            tag="SELECT 4", rows=[("0",), ("1",), ("2",), ("3",)])
 
 
 def duplicates(w):
     w.command("CREATE TABLE batch_fk(k bigint PRIMARY KEY)", "CREATE TABLE")
     w.command("CREATE TABLE refs_fk(id integer PRIMARY KEY, k bigint REFERENCES batch_fk(k) "
               "ON UPDATE CASCADE ON DELETE SET NULL)", "CREATE TABLE")
-    w.command("INSERT INTO batch_fk VALUES(-9223372036854775808),(-1),(0),(9223372036854775807)",
+    w.command("INSERT INTO batch_fk VALUES(-9223372036854775808), (-1), (0), (9223372036854775807)",
               "INSERT 0 4")
-    w.command("INSERT INTO refs_fk VALUES (1,NULL),(2,0),(3,-1),(4,-1),(5,-9223372036854775808),"
+    w.command("INSERT INTO refs_fk VALUES (1,NULL), (2,0), (3,-1), (4,-1), (5,-9223372036854775808),"
               "(6,9223372036854775807)", "INSERT 0 6")
     w.command("CREATE INDEX refs_by_key ON refs_fk(k)", "CREATE INDEX")
     w.command("UPDATE batch_fk SET k=7 WHERE k=-1", "UPDATE 1")
-    w.query("SELECT id FROM refs_fk WHERE k=7 ORDER BY id", rows=[("3",),("4",)], tag="SELECT 2")
+    w.query("SELECT id FROM refs_fk WHERE k=7 ORDER BY id", rows=[("3",), ("4",)], tag="SELECT 2")
     w.command("DELETE FROM batch_fk WHERE k IN (-9223372036854775808,7,0)", "DELETE 3")
     check_after(w)
 
@@ -51,8 +51,46 @@ def duplicates(w):
 def check_after(w):
     rows = [(str(i), None) for i in range(1, 6)] + [("6", "9223372036854775807")]
     w.query("SELECT id,k FROM refs_fk ORDER BY id", rows=rows, tag="SELECT 6",
-            fields=[("id", 23),("k", 20)])
+            fields=[("id", 23), ("k", 20)])
     w.query("SELECT count(*) AS n FROM copy_fk", rows=[("127",)], fields=[("n", 20)])
+
+
+def self_reference(w):
+    for action, state in (("RESTRICT", "23001"), ("NO ACTION", "23503")):
+        w.command("CREATE TABLE tree_fk(k int PRIMARY KEY, v int REFERENCES tree_fk(k) "
+                  f"ON UPDATE {action} ON DELETE {action})", "CREATE TABLE")
+        w.command("INSERT INTO tree_fk VALUES(1,1), (2,1)", "INSERT 0 2")
+        w.query("UPDATE tree_fk SET k=11 WHERE k=1", state=state, tag=None)
+        w.query("DELETE FROM tree_fk WHERE k=1", state=state, tag=None)
+        w.command("DELETE FROM tree_fk WHERE k=2", "DELETE 1")
+        w.query("UPDATE tree_fk SET k=11 WHERE k=1", state=state, tag=None)
+        w.command("DELETE FROM tree_fk WHERE k=1", "DELETE 1")
+        w.command("DROP TABLE tree_fk", "DROP TABLE")
+
+
+def restrict(w, local):
+    w.command("CREATE TABLE owner_fk(k int PRIMARY KEY)", "CREATE TABLE")
+    w.command("CREATE TABLE dependent_fk(id int PRIMARY KEY, k int REFERENCES owner_fk(k) "
+              "ON DELETE RESTRICT ON UPDATE RESTRICT)", "CREATE TABLE")
+    w.command("INSERT INTO owner_fk VALUES(1),(2),(3),(4)", "INSERT 0 4")
+    w.command("INSERT INTO dependent_fk VALUES(10,2), (11,2), (12,NULL)", "INSERT 0 3")
+    w.command("CREATE INDEX partial_fk ON dependent_fk(k) WHERE id=50", "CREATE INDEX")
+    w.query("DELETE FROM owner_fk WHERE k IN(1,2,3) RETURNING k", state="23001", tag=None)
+    w.query("UPDATE owner_fk SET k=12 WHERE k=2 RETURNING k", state="23001", tag=None)
+    w.query("SELECT k FROM owner_fk ORDER BY k", rows=[("1",), ("2",), ("3",), ("4",)], tag="SELECT 4")
+    w.command("DROP INDEX partial_fk", "DROP INDEX")
+    w.command("CREATE INDEX full_fk ON dependent_fk(k)", "CREATE INDEX")
+    for sql in ("DELETE FROM owner_fk WHERE k=2", "UPDATE owner_fk SET k=12 WHERE k=2"):
+        before = scan_counts(w, "dependent_fk") if local else None
+        w.query(sql, state="23001", tag=None)
+        if local:
+            delta = tuple(a - b for a, b in zip(scan_counts(w, "dependent_fk"), before))
+            assert delta == (0, 0, 1, 1), (sql, delta)
+    w.command("DELETE FROM dependent_fk WHERE id=10", "DELETE 1")
+    w.query("DELETE FROM owner_fk WHERE k=2", state="23001", tag=None)
+    w.command("DELETE FROM dependent_fk WHERE id=11", "DELETE 1")
+    w.command("DELETE FROM owner_fk WHERE k=2", "DELETE 1")
+    w.query("SELECT k FROM owner_fk ORDER BY k", rows=[("1",), ("3",), ("4",)], tag="SELECT 3")
 
 
 def main():
@@ -61,6 +99,8 @@ def main():
         w = Wire(review.client, review.sock)
         cascade(w, bool(review.server))
         duplicates(w)
+        restrict(w, bool(review.server))
+        self_reference(w)
         if review.server:
             runner.restart_ours_after_crash(review.server, review.client)
             w = Wire(review.client, review.server["sock"])

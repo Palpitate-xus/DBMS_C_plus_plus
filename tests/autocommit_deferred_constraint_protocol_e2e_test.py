@@ -20,7 +20,7 @@ def action_runner(client, runner, sock):
     return run
 
 
-def check_referenced_actions(client, runner, sock, restrict_sqlstate="23503"):
+def check_referenced_actions(client, runner, sock):
     run = action_runner(client, runner, sock)
 
     run("CREATE TABLE deferred_parent(id int PRIMARY KEY, code int UNIQUE)", "CREATE TABLE", ready=b"I")
@@ -62,10 +62,10 @@ def check_referenced_actions(client, runner, sock, restrict_sqlstate="23503"):
         "ON DELETE RESTRICT ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE", ready=b"I")
     run("INSERT INTO restricted_child VALUES(1,20)", "INSERT 0 1", ready=b"I")
     run("BEGIN", "BEGIN")
-    run("UPDATE deferred_parent SET code=21 WHERE id=3", state=restrict_sqlstate, ready=b"E")
+    run("UPDATE deferred_parent SET code=21 WHERE id=3", state="23001", ready=b"E")
     run("ROLLBACK", "ROLLBACK", ready=b"I")
     run("BEGIN", "BEGIN")
-    run("DELETE FROM deferred_parent WHERE id=3", state=restrict_sqlstate, ready=b"E")
+    run("DELETE FROM deferred_parent WHERE id=3", state="23001", ready=b"E")
     run("ROLLBACK", "ROLLBACK", ready=b"I")
 
     run("CREATE TABLE deferred_node(id int PRIMARY KEY, pid int REFERENCES deferred_node(id) "

@@ -41569,6 +41569,14 @@ std::optional<StoredIntegerField> incomingIntegerField(const TableSchema& table,
     return storedSignedIntegerField(table, ordinal, ExprHelper::canonicalResultTypeName(column.dataType));
 }
 
+// SQL distinguishes a parent-side RESTRICT failure from NO ACTION.
+// Native storage callers keep their existing foreign-key status.
+DBStatus blockedParentKey(const std::string& action, bool sqlCommand) {
+    if (sqlCommand && action == "restrict")
+        throw DbError("23001", "update or delete on parent table violates RESTRICT constraint");
+    return DBStatus::FOREIGN_KEY_VIOLATION;
+}
+
 struct IncomingIntegerKeys {
     StoredIntegerField parent;
     StoredIntegerField child;
@@ -42069,7 +42077,7 @@ DBStatus StorageEngine::removeInternal(
                 struct SetNullAction { std::string table; int64_t rid; std::vector<size_t> colIndices; };
                 std::vector<CascadeAction> cascadeActions;
                 std::vector<SetNullAction> setNullActions;
-                std::set<std::string> restrictTables;
+                std::optional<std::string> blockingAction;
                 DBStatus dependencyScanStatus = DBStatus::OK;
 
                 // The exact RIDs collected below stay meaningful only while
@@ -42097,6 +42105,12 @@ DBStatus StorageEngine::removeInternal(
                 for (const auto& otherTable : candidates.inspect) {
                     if (dependencyScanStatus != DBStatus::OK) break;
                     TableSchema otherTbl = getTableSchema(dbname, otherTable);
+                    if (candidates.lock.count(otherTable) &&
+                        std::none_of(otherTbl.fks.begin(), otherTbl.fks.end(),
+                            [&](const ForeignKey& fk) { return fk.refTable == tablename; })) {
+                        dependencyScanStatus = DBStatus::CORRUPTED_DATA;
+                        break;
+                    }
                     for (size_t fi = 0; fi < otherTbl.fkLen(); ++fi) {
                         const ForeignKey& fk = otherTbl.fks[fi];
                         if (fk.refTable != tablename) continue;
@@ -42216,7 +42230,7 @@ DBStatus StorageEngine::removeInternal(
                             } else if (fk.onDelete == "setnull") {
                                 setNullActions.push_back({otherTable, orid, fkColIndices});
                             } else {
-                                restrictTables.insert(otherTable);
+                                if (!blockingAction) blockingAction = fk.onDelete;
                             }
                         };
                         if (!scanIncomingReferences(*this, dbname, otherTbl, integers,
@@ -42236,12 +42250,12 @@ DBStatus StorageEngine::removeInternal(
                     return dependencyScanStatus;
                 }
 
-                if (!restrictTables.empty()) {
+                if (blockingAction) {
                     for (const auto& acquired : acquiredTables) {
                         lockManager_.unlock(acquired);
                     }
                     lockManager_.unlock(tablename);
-                    return DBStatus::FOREIGN_KEY_VIOLATION;
+                    return blockedParentKey(*blockingAction, context.readView.commandIdVisibility);
                 }
 
                 // Publish every affected relation as unsafe before changing
@@ -44871,7 +44885,7 @@ DBStatus StorageEngine::updateInternal(
                 }
                 if (newRowStillReferencesOldKey) {
                     lockManager_.unlock(tablename);
-                    return DBStatus::FOREIGN_KEY_VIOLATION;
+                    return blockedParentKey(foreignKey.onUpdate, context.readView.commandIdVisibility);
                 }
             }
         }
@@ -45781,7 +45795,7 @@ DBStatus StorageEngine::updateInternal(
             struct UpdateSetNullAction { std::string table; int64_t rid; std::vector<size_t> colIndices; };
             std::vector<UpdateCascadeAction> updateCascadeActions;
             std::vector<UpdateSetNullAction> updateSetNullActions;
-            std::set<std::string> restrictTables;
+            std::optional<std::string> blockingAction;
 
             std::vector<std::string> sortedTables;
             std::vector<std::string> acquiredTables;
@@ -45811,6 +45825,12 @@ DBStatus StorageEngine::updateInternal(
                 for (const auto& otherTable : candidates.inspect) {
                     if (dependencyScanStatus != DBStatus::OK) break;
                     TableSchema otherTbl = getTableSchema(dbname, otherTable);
+                    if (candidates.lock.count(otherTable) &&
+                        std::none_of(otherTbl.fks.begin(), otherTbl.fks.end(),
+                            [&](const ForeignKey& fk) { return fk.refTable == tablename; })) {
+                        dependencyScanStatus = DBStatus::CORRUPTED_DATA;
+                        break;
+                    }
                     for (size_t fi = 0; fi < otherTbl.fkLen(); ++fi) {
                         const ForeignKey& fk = otherTbl.fks[fi];
                         if (fk.refTable != tablename) continue;
@@ -45955,7 +45975,7 @@ DBStatus StorageEngine::updateInternal(
                             } else if (fk.onUpdate == "setnull") {
                                 updateSetNullActions.push_back({otherTable, orid, fkColIndices});
                             } else {
-                                restrictTables.insert(otherTable);
+                                if (!blockingAction) blockingAction = fk.onUpdate;
                             }
                         };
                         if (!scanIncomingReferences(*this, dbname, otherTbl, integers,
@@ -45975,12 +45995,12 @@ DBStatus StorageEngine::updateInternal(
                 }
             }
 
-            if (!restrictTables.empty()) {
+            if (blockingAction) {
                 for (const auto& acquired : acquiredTables) {
                     lockManager_.unlock(acquired);
                 }
                 lockManager_.unlock(tablename);
-                return DBStatus::FOREIGN_KEY_VIOLATION;
+                return blockedParentKey(*blockingAction, context.readView.commandIdVisibility);
             }
 
             bool cascadeMarkersOk = markUpdateSpecialized();
