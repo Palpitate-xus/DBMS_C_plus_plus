@@ -317,6 +317,44 @@ def named_modes(w):
     w.command("DROP TABLE mode_parent", "DROP TABLE")
 
 
+def named_unique(w):
+    w.command("CREATE SCHEMA key_names", "CREATE SCHEMA")
+    w.command("CREATE TABLE key_names.products(sku int CONSTRAINT sku_code UNIQUE, "
+              "region int, store int, v int, UNIQUE(region,store))", "CREATE TABLE")
+    w.command("ALTER TABLE key_names.products ADD UNIQUE(store,v)", "ALTER TABLE")
+    w.command("INSERT INTO key_names.products VALUES(1,2,3,4)", "INSERT 0 1")
+    w.command("CREATE TABLE key_names.orders(item int REFERENCES key_names.products(sku))",
+              "CREATE TABLE")
+    w.command("INSERT INTO key_names.orders VALUES(1)", "INSERT 0 1")
+    reject(w, "INSERT INTO key_names.orders VALUES(2)")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS key_names.sku_code, key_names.products_region_store_key, "
+              "key_names.products_store_v_key IMMEDIATE", "SET CONSTRAINTS", b"T")
+    reject(w, "SET CONSTRAINTS key_names.products_sku_key IMMEDIATE", "42704", b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("BEGIN", "BEGIN", b"T")
+    reject(w, "SET CONSTRAINTS key_names.sku_code DEFERRED", "42809", b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("ALTER TABLE key_names.products RENAME CONSTRAINT sku_code TO sku_renamed", "ALTER TABLE")
+
+
+def check_unique_names(w):
+    reject(w, "DELETE FROM key_names.products WHERE sku=1")
+    w.command("DROP TABLE key_names.orders", "DROP TABLE")
+    for values in ("1,5,6,7", "9,2,3,8", "8,9,3,4"):
+        reject(w, f"INSERT INTO key_names.products VALUES({values})", "23505")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS key_names.sku_renamed IMMEDIATE", "SET CONSTRAINTS", b"T")
+    reject(w, "SET CONSTRAINTS key_names.sku_code IMMEDIATE", "42704", b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    for name, values in (("sku_renamed", "1,5,6,7"), ("products_region_store_key", "9,2,3,8"),
+                         ("products_store_v_key", "8,9,3,4")):
+        w.command(f"ALTER TABLE key_names.products DROP CONSTRAINT {name}", "ALTER TABLE")
+        w.command(f"INSERT INTO key_names.products VALUES({values})", "INSERT 0 1")
+    w.command("DROP TABLE key_names.products", "DROP TABLE")
+    w.command("DROP SCHEMA key_names", "DROP SCHEMA")
+
+
 def main():
     review = Review("foreign_key_match")
     try:
@@ -335,9 +373,11 @@ def main():
         with peer_socket(review) as sock:
             concurrent(w, Wire(review.client, sock))
             wait_for_parent(w, Wire(review.client, sock))
+        named_unique(w)
         if review.server:
             runner.restart_ours_after_crash(review.server, review.client)
             w = Wire(review.client, review.server["sock"])
+        check_unique_names(w)
         describe_modes(w)
         check_target(w)
         child_rows(w)

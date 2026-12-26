@@ -1646,14 +1646,13 @@ static void synchronizeForeignKeys(const std::string& database, const std::strin
     if (!catalog.persistAll()) throw DbError("58030", "could not persist foreign key identities");
 }
 
-static std::string foreignKeyName(const std::string& table, const std::vector<std::string>& columns,
-                                  size_t suffix = 0) {
+static std::string generatedKeyName(const std::string& table, const std::vector<std::string>& columns,
+                                    std::string ending, size_t suffix = 0) {
     std::string names;
     for (const auto& column : columns) {
         if (!names.empty()) names += '_';
         names += column;
     }
-    std::string ending = "_fkey";
     if (suffix) ending += std::to_string(suffix);
     // Keep the distinguishing suffix and clip the longer component first.
     size_t left = table.size(), right = names.size();
@@ -4680,19 +4679,26 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
             case AlterTableStmt::Action::AddConstraint: {
                 const auto& tc = sub.constraint;
                 const std::string type = toLower(tc.type);
+                std::string constraintName = tc.name;
                 if(type=="primary key" || type=="unique" || type=="foreign key") {
                     const auto actual=g_engine.getTableSchema(s.currentDB,tableName);
                     if (type != "foreign key") resolveIndexKeyColumns(actual, tc.columns, type);
                     rejectVirtualKey(actual,tc.columns,type=="foreign key"?"foreign keys":"indexes");
+                    if (type == "unique" && constraintName.empty()) {
+                        const auto table = CatalogService::logicalName(tableName).name;
+                        const auto& names = actual.uniqueConstraintNames;
+                        size_t suffix = 0;
+                        do {
+                            constraintName = generatedKeyName(table, tc.columns, "_key", suffix++);
+                        } while (std::find(names.begin(), names.end(), constraintName) != names.end());
+                    }
                     if(type=="foreign key") {
                         const auto referenced=resolveTableName(s,tc.refTable);
                         if(g_engine.tableExists(s.currentDB,referenced))
                             rejectVirtualKey(g_engine.getTableSchema(s.currentDB,referenced),tc.refColumns,"foreign keys");
                     }
                 }
-                std::string constraintName = tc.name;
                 if (constraintName.empty()) {
-                    std::string suffix = tc.columns.empty() ? "constraint" : tc.columns.front();
                     if (type == "primary key") {
                         const auto logical = CatalogService::logicalName(tableName);
                         const auto& catalog = g_engine.catalogService().get(s.currentDB);
@@ -4700,9 +4706,8 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         constraintName = !tableIsTemporary && space
                             ? availablePrimaryKeyName(catalog, space->oid, logical.name) : tableName + "_pkey";
                     }
-                    else if (type == "unique") constraintName = tableName + "_" + suffix + "_key";
                     else if (type == "foreign key")
-                        constraintName = foreignKeyName(CatalogService::logicalName(tableName).name, tc.columns);
+                        constraintName = generatedKeyName(CatalogService::logicalName(tableName).name, tc.columns, "_fkey");
                     else if (type == "check") constraintName = tableName + "_check";
                     else if (type == "exclude") constraintName = tableName + "_excl";
                     else {
@@ -8436,14 +8441,12 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             rejectVirtualKey(tbl,tc.columns,"indexes");
             tbl.uniqueConstraints.push_back(std::move(idxs));
             auto name = tc.name;
-            if (name.empty() && tc.deferrable) {
-                std::string base = targetName.name;
-                for (const auto& column : tc.columns) base += "_" + column;
-                base += "_key";
-                name = base;
-                for (size_t suffix = 1; !usedConstraintNames.insert(name).second; ++suffix)
-                    name = base + std::to_string(suffix);
-                unnamedDeferredUnique.emplace(name, &tc);
+            if (name.empty()) {
+                size_t suffix = 0;
+                do {
+                    name = generatedKeyName(targetName.name, tc.columns, "_key", suffix++);
+                } while (!usedConstraintNames.insert(name).second);
+                if (tc.deferrable) unnamedDeferredUnique.emplace(name, &tc);
             }
             tbl.uniqueConstraintNames.push_back(std::move(name));
         } else if (t == "foreign key") {
@@ -8456,7 +8459,7 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             if (fk.name.empty()) {
                 size_t suffix = 0;
                 do {
-                    fk.name = foreignKeyName(targetName.name, tc.columns, suffix++);
+                    fk.name = generatedKeyName(targetName.name, tc.columns, "_fkey", suffix++);
                 } while (!usedConstraintNames.insert(fk.name).second);
                 unnamedForeignKeys.emplace(fk.name, &tc);
             }

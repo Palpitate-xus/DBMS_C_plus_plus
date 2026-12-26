@@ -9550,11 +9550,9 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                         constraint.columns.push_back(col.name);
                         pos += 3;
                         parseConstraintDeferrability(tokens, pos, constraint);
-                        if (constraint.deferrable) {
-                            stmt->constraints.push_back(std::move(constraint));
-                        } else {
-                            col.isUnique = true;
-                        }
+                        // A flag alone loses the explicit constraint name on
+                        // restart, rename, DROP and SET CONSTRAINTS.
+                        stmt->constraints.push_back(std::move(constraint));
                     } else if (ckw == "not" && pos + 1 < tokens.size() && toLower(tokens[pos + 1]) == "null") {
                         col.isNull = false;
                         col.constraints.push_back("NOT NULL");
