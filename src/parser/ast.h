@@ -1150,6 +1150,7 @@ struct TableConstraint {
     std::string onDelete;
     std::string onUpdate;
     std::vector<std::string> deleteSetColumns;
+    bool matchFull = false;  // MATCH SIMPLE unless all-or-none NULLs were requested.
     ExprPtr checkExpr;
     bool deferrable = false;
     bool initiallyDeferred = false;

@@ -615,21 +615,27 @@ static bool parseForeignKeyTarget(
     if (pos > first + 1) {
         name += "." + relationPart(tokens[first + 2]);
     }
-    if (pos == tokens.size() || tokens[pos] != "(") return true;
-    ++pos;
-    // Keep the complete list even for an inline REFERENCES clause. The
-    // definition validator must see both arities to report invalid keys.
-    while (pos < tokens.size()) {
-        if (!identifierToken(tokens[pos])) return false;
-        auto column = parseRoutineIdentifier(tokens[pos++]);
-        if (column.empty()) return false;
-        constraint.refColumns.push_back(std::move(column));
-        if (pos == tokens.size()) return false;
-        const auto& separator = tokens[pos++];
-        if (separator == ")") return true;
-        if (separator != ",") return false;
+    if (pos < tokens.size() && tokens[pos] == "(") {
+        ++pos;
+        // Retain every referenced column so the validator can check the arity.
+        for (;;) {
+            if (pos == tokens.size() || !identifierToken(tokens[pos])) return false;
+            auto column = parseRoutineIdentifier(tokens[pos++]);
+            if (column.empty() || pos == tokens.size()) return false;
+            constraint.refColumns.push_back(std::move(column));
+            const auto& separator = tokens[pos++];
+            if (separator == ")") break;
+            if (separator != ",") return false;
+        }
     }
-    return false;
+    if (pos < tokens.size() && SQLParser::toLower(tokens[pos]) == "match") {
+        if (++pos == tokens.size()) return false;
+        const auto mode = SQLParser::toLower(tokens[pos++]);
+        if (mode == "partial") throw DbError("0A000", "MATCH PARTIAL not yet implemented");
+        if (mode != "simple" && mode != "full") return false;
+        constraint.matchFull = mode == "full";
+    }
+    return true;
 }
 static ExprPtr parseExpr(const std::vector<std::string>& tokens, size_t& pos);
 static SelectItem parseSelectItem(const std::vector<std::string>& tokens, size_t& pos);
@@ -9101,9 +9107,11 @@ static std::string parseReferentialAction(
     return "invalid";
 }
 
-static bool parseReferentialActions(
+enum class ForeignKeyContext { Table, Column, Alter };
+
+static bool parseForeignKeyOptions(
     const std::vector<std::string>& tokens, size_t& pos,
-    TableConstraint& constraint) {
+    TableConstraint& constraint, ForeignKeyContext context = ForeignKeyContext::Table) {
     while (pos + 1 < tokens.size() &&
            SQLParser::toLower(tokens[pos]) == "on") {
         const std::string event = SQLParser::toLower(tokens[pos + 1]);
@@ -9128,6 +9136,39 @@ static bool parseReferentialActions(
                 throw DbError("0A000", "a column list for a foreign key action is only supported for ON DELETE");
         }
         destination = action;
+    }
+    // Constraint attributes can follow the actions in either order.
+    // INITIALLY DEFERRED implies DEFERRABLE unless explicitly contradicted.
+    const bool inColumn = context == ForeignKeyContext::Column;
+    bool hasTiming = false, hasDeferrability = false;
+    while (pos < tokens.size()) {
+        const auto option = SQLParser::toLower(tokens[pos]);
+        const auto next = pos + 1 < tokens.size() ? SQLParser::toLower(tokens[pos + 1]) : std::string{};
+        if (option == "deferrable" || (option == "not" && next == "deferrable")) {
+            if (hasDeferrability && (inColumn || constraint.deferrable != (option == "deferrable"))) return false;
+            hasDeferrability = true;
+            constraint.deferrable = option == "deferrable";
+            pos += constraint.deferrable ? 1 : 2;
+        } else if (option == "initially") {
+            if (next != "deferred" && next != "immediate") return false;
+            if (hasTiming && (inColumn || constraint.initiallyDeferred != (next == "deferred"))) return false;
+            hasTiming = true;
+            constraint.initiallyDeferred = next == "deferred";
+            pos += 2;
+        } else if (option == "not" && next == "valid") {
+            if (inColumn) return false;
+            // CREATE has no historical rows. Only ALTER can defer validation.
+            constraint.notValid = context == ForeignKeyContext::Alter;
+            pos += 2;
+        } else if (option == "match" || option == "on") {
+            return false;
+        } else {
+            break;
+        }
+    }
+    if (constraint.initiallyDeferred) {
+        if (hasDeferrability && !constraint.deferrable) return false;
+        constraint.deferrable = true;
     }
     return true;
 }
@@ -9371,9 +9412,8 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                         if (pos < tokens.size() && toLower(tokens[pos]) == "references") {
                             ++pos;
                             if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
-                            if (!parseReferentialActions(tokens, pos, tc)) return nullptr;
+                            if (!parseForeignKeyOptions(tokens, pos, tc)) return nullptr;
                         }
-                        parseConstraintDeferrability(tokens, pos, tc);
                         stmt->constraints.push_back(std::move(tc));
                     } else if (ctype == "check") {
                         ++pos;
@@ -9434,9 +9474,8 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                 if (pos < tokens.size() && toLower(tokens[pos]) == "references") {
                     ++pos;
                     if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
-                    if (!parseReferentialActions(tokens, pos, tc)) return nullptr;
+                    if (!parseForeignKeyOptions(tokens, pos, tc)) return nullptr;
                 }
-                parseConstraintDeferrability(tokens, pos, tc);
                 stmt->constraints.push_back(std::move(tc));
             } else if (ltok == "check") {
                 ++pos;
@@ -9684,8 +9723,7 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                         tc.type = "FOREIGN KEY";
                         tc.columns.push_back(col.name);
                         if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
-                        if (!parseReferentialActions(tokens, pos, tc)) return nullptr;
-                        parseConstraintDeferrability(tokens, pos, tc);
+                        if (!parseForeignKeyOptions(tokens, pos, tc, ForeignKeyContext::Column)) return nullptr;
                         stmt->constraints.push_back(std::move(tc));
                     } else {
                         // Unknown token, skip
@@ -12803,34 +12841,33 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
                 ++pos;
                 if (!parseForeignKeyTarget(tokens, pos, sub.constraint)) return nullptr;
             }
-            while (pos < tokens.size() && tokens[pos] != "," && tokens[pos] != ";") {
-                const std::string option = toLower(tokens[pos]);
-                if (option == "on" &&
-                    sub.constraint.type == "FOREIGN KEY" &&
-                    pos + 1 < tokens.size() &&
-                    (toLower(tokens[pos + 1]) == "delete" ||
-                     toLower(tokens[pos + 1]) == "update")) {
-                    if (!parseReferentialActions(tokens, pos, sub.constraint)) return nullptr;
-                } else if (option == "not" && pos + 1 < tokens.size() &&
-                    toLower(tokens[pos + 1]) == "valid") {
-                    sub.constraint.notValid = true;
-                    pos += 2;
-                } else if (option == "deferrable") {
-                    sub.constraint.deferrable = true;
-                    ++pos;
-                } else if (option == "not" && pos + 1 < tokens.size() &&
-                           toLower(tokens[pos + 1]) == "deferrable") {
-                    sub.constraint.deferrable = false;
-                    sub.constraint.initiallyDeferred = false;
-                    pos += 2;
-                } else if (option == "initially" && pos + 1 < tokens.size()) {
-                    const std::string mode = toLower(tokens[pos + 1]);
-                    if (mode != "deferred" && mode != "immediate") break;
-                    sub.constraint.initiallyDeferred = mode == "deferred";
-                    if (sub.constraint.initiallyDeferred) sub.constraint.deferrable = true;
-                    pos += 2;
-                } else {
-                    ++pos;
+            if (sub.constraint.type == "FOREIGN KEY") {
+                if (sub.constraint.refTable.empty() || !parseForeignKeyOptions(tokens, pos, sub.constraint, ForeignKeyContext::Alter))
+                    return nullptr;
+                if (pos < tokens.size() && tokens[pos] != "," && tokens[pos] != ";") return nullptr;
+            } else {
+                while (pos < tokens.size() && tokens[pos] != "," && tokens[pos] != ";") {
+                    const std::string option = toLower(tokens[pos]);
+                    if (option == "not" && pos + 1 < tokens.size() && toLower(tokens[pos + 1]) == "valid") {
+                        sub.constraint.notValid = true;
+                        pos += 2;
+                    } else if (option == "deferrable") {
+                        sub.constraint.deferrable = true;
+                        ++pos;
+                    } else if (option == "not" && pos + 1 < tokens.size() &&
+                               toLower(tokens[pos + 1]) == "deferrable") {
+                        sub.constraint.deferrable = false;
+                        sub.constraint.initiallyDeferred = false;
+                        pos += 2;
+                    } else if (option == "initially" && pos + 1 < tokens.size()) {
+                        const std::string mode = toLower(tokens[pos + 1]);
+                        if (mode != "deferred" && mode != "immediate") break;
+                        sub.constraint.initiallyDeferred = mode == "deferred";
+                        if (sub.constraint.initiallyDeferred) sub.constraint.deferrable = true;
+                        pos += 2;
+                    } else {
+                        ++pos;
+                    }
                 }
             }
         } else if (kw == "drop" && pos + 1 < tokens.size() && toLower(tokens[pos + 1]) == "column") {

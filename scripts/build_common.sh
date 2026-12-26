@@ -887,6 +887,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/incoming_foreign_key_discovery_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/incoming_foreign_key_index_protocol_e2e_test.py tests/incoming_foreign_key_lock_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/foreign_key_set_default_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/foreign_key_match_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/cli_error_recovery_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/no_fake_compat_objects_test.py)
     DBMS_E2E_TESTS+=(tests/compat_fallback_registry_test.py)

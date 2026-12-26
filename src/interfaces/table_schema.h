@@ -135,6 +135,7 @@ struct ForeignKey {
 
     // Empty means all local columns. Explicit columns keep declaration order.
     std::vector<std::string> deleteSetColumns;
+    bool matchFull = false;  // MATCH SIMPLE unless all-or-none NULLs were requested.
 
     // Back-compat helpers
     bool isSingleColumn() const { return colNames.size() <= 1; }

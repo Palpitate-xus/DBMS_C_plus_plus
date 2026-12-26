@@ -2020,7 +2020,7 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
         const auto row = reader.readPrimary(owner, identity.index);
         result.push_back({oid(identity.oid), ExprValue("name", row.name), oid(row.ownerNamespace), code('p'),
             boolean(row.deferrable), boolean(row.initiallyDeferred), boolean(true), boolean(true),
-            oid(owner), oid(0), oid(identity.index), oid(0), oid(0), code(' '), code(' '),
+            oid(owner), oid(0), oid(identity.index), oid(0), oid(0), code(' '), code(' '), code(' '),
             boolean(true), ExprValue("smallint", "0"), boolean(false), array(row.numbers),
             ExprValue("smallint[]", "", true), ExprValue("smallint[]", "", true)});
     }
@@ -2036,6 +2036,7 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
             boolean(row.deferrable), boolean(row.initiallyDeferred), boolean(true), boolean(row.validated),
             oid(owner), oid(0), std::move(supporting), oid(0), oid(identity.referenced),
             code(referentialAction(row.key.onUpdate).code), code(referentialAction(row.key.onDelete).code),
+            code(row.key.matchFull ? 'f' : 's'),
             boolean(true), ExprValue("smallint", "0"), boolean(false), array(row.localColumns), array(row.referencedColumns),
             row.deleteSetColumns.empty() ? ExprValue("smallint[]", "", true) : array(row.deleteSetColumns)});
     }
@@ -2063,6 +2064,7 @@ std::optional<std::string> definition(const StorageEngine& engine, const std::st
     const auto row = reader.read(entry);
     auto sql = "FOREIGN KEY (" + quotedColumns(row.key.colNames) + ") REFERENCES " +
         regclass_detail::output(entry.second.referenced, reader.metadata(), session) + '(' + quotedColumns(row.key.refCols) + ')';
+    if (row.key.matchFull) sql += " MATCH FULL";
     if (const auto update = referentialAction(row.key.onUpdate).sql) sql += std::string(" ON UPDATE ") + update;
     if (const auto deletion = referentialAction(row.key.onDelete).sql) sql += std::string(" ON DELETE ") + deletion;
     if (!row.key.deleteSetColumns.empty()) sql += " (" + quotedColumns(row.key.deleteSetColumns) + ')';

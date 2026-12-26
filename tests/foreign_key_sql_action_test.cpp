@@ -1,3 +1,4 @@
+#include "access/PrimaryKeyIndex.h"
 #include "catalog/type_registry.h"
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
@@ -42,6 +43,45 @@ ChildReference childReference(const std::string& database,
                 row, table, 1, database, true);
         }));
     return result;
+}
+
+void checkCompositeParentProbe(dbms::DdlExecutor& ddl, Session& session) {
+    using namespace dbms;
+    const auto& database = session.currentDB;
+    assert(!ddl.executeSql("CREATE TABLE pair_parent (a int, b int, PRIMARY KEY (a,b))", session));
+    assert(!ddl.executeSql("CREATE TABLE pair_child (id int PRIMARY KEY, x int, y int, "
+                           "CONSTRAINT pair_fk FOREIGN KEY (x,y) REFERENCES pair_parent(b,a) MATCH FULL)", session));
+    const auto child = g_engine.getTableSchema(database, "pair_child");
+    assert(child.fks.size() == 1 && child.fks.front().matchFull);
+    const auto parent = g_engine.getTableSchema(database, "pair_parent");
+    const std::map<std::string, std::string> one{{"a", "1"}, {"b", "7"}};
+    const std::map<std::string, std::string> two{{"a", "2"}, {"b", "7"}};
+    assert(g_engine.insert(database, "pair_parent", one) == DBStatus::OK);
+    assert(g_engine.insert(database, "pair_parent", two) == DBStatus::OK);
+    const auto tree = [&] { return g_engine.getPKIndex(database, "pair_parent"); };
+    auto* index = tree();
+    assert(index && index->hasCompletePrimaryKeys());
+    const auto key = primary_key_index::keyForValues(parent, *index, one);
+    const auto wrong = primary_key_index::keyForValues(parent, *index, {{"a", "3"}, {"b", "7"}});
+    const auto first = index->searchMulti(key);
+    const auto second = index->searchMulti(primary_key_index::keyForValues(parent, *index, two));
+    assert(first.size() == 1 && second.size() == 1);
+
+    // A missing index entry must not hide a visible parent. A stale entry
+    // with one equal field must not satisfy the complete foreign key.
+    assert(index->removeMulti(key, first.front()));
+    assert(index->insertMulti(wrong, second.front()));
+    assert(g_engine.beginTransaction(database) == DBStatus::OK);
+    assert(g_engine.insert(database, "pair_child", {{"id", "1"}, {"x", "7"}, {"y", "1"}}) == DBStatus::OK);
+    assert(g_engine.commitTransaction() == DBStatus::OK);
+    assert(g_engine.beginTransaction(database) == DBStatus::OK);
+    assert(g_engine.insert(database, "pair_child", {{"id", "2"}, {"x", "7"}, {"y", "3"}}) ==
+           DBStatus::FOREIGN_KEY_VIOLATION);
+    assert(g_engine.rollbackTransaction() == DBStatus::OK);
+    index = tree();
+    assert(index && index->removeMulti(wrong, second.front()));
+    assert(index->insertMulti(key, first.front()));
+    assert(g_engine.query(database, "pair_child", {}, {"id"}, {}).size() == 1);
 }
 
 }  // namespace
@@ -191,6 +231,7 @@ int main() {
         session));
     assert(!g_engine.tableExists(database, "duplicate_action_child"));
 
+    checkCompositeParentProbe(ddl, session);
     assert(g_engine.dropDatabase(database) == dbms::DBStatus::OK);
     finalCleanupTestData();
     std::cout << "[FOREIGN KEY SQL ACTION] multi-word actions preserved OK"
