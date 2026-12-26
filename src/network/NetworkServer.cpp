@@ -434,6 +434,8 @@ struct QueryResult {
     std::vector<std::vector<std::string>> rows;
     std::vector<std::vector<bool>> nulls;
     std::vector<QueryNotice> notices;
+    // Simple Query describes a result after analysis but before execution.
+    size_t noticesBeforeExecution = 0;
     std::string commandTag;
     QueryRowDescriptor rowDescriptor;
     std::optional<PreparedQueryRows> typedRows;
@@ -7071,6 +7073,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
                     }
             }
             ScopedTypedResultCapture captureTypedScope(captureTyped);
+            result.noticesBeforeExecution = result.notices.size();
             executionError = execute(sql, session);
         } catch (const dbms::StatementCommitError& e) {
             executionError = true;
@@ -7740,10 +7743,16 @@ bool appendResultRow(PostgresProtocol::DataRowBatch& batch, const QueryResult& r
 
 void sendQueryResult(PostgresProtocol& protocol, const QueryResult& result,
                      char transactionStatus, bool sendReady = true) {
-    for (const auto& notice : result.notices) {
-        protocol.sendNoticeResponse(notice.message, notice.severity,
-                                    notice.sqlState);
-    }
+    size_t sent = 0;
+    const auto sendNoticesThrough = [&](size_t count) {
+        while (sent < count) {
+            const auto& notice = result.notices[sent++];
+            protocol.sendNoticeResponse(notice.message, notice.severity, notice.sqlState);
+        }
+    };
+    sendNoticesThrough(result.resultSet
+        ? std::min(result.noticesBeforeExecution, result.notices.size())
+        : result.notices.size());
     if (!result.error && result.commandTag.empty() && !result.resultSet) {
         protocol.sendEmptyQueryResponse();
         if (sendReady) protocol.sendReadyForQuery(transactionStatus);
@@ -7757,6 +7766,7 @@ void sendQueryResult(PostgresProtocol& protocol, const QueryResult& result,
             for (const auto& name : result.columns) columns.push_back(PgColumnDescription{name});
         }
         protocol.sendRowDescription(columns);
+        sendNoticesThrough(result.notices.size());
         PostgresProtocol::DataRowBatch batch(protocol, columns);
         for (size_t rowIndex = 0; rowIndex < result.rows.size(); ++rowIndex)
             appendResultRow(batch, result, rowIndex);

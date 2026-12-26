@@ -68,9 +68,25 @@ def unlock_warnings(wire):
             assert [(d[b"S"], d[b"C"], d[b"M"]) for d in warnings] == [
                 (b"WARNING", b"01000", f"you don't own a lock of type {mode}".encode())], messages
             kinds = [kind for kind, _ in messages]
-            assert kinds.index(b"N") < kinds.index(b"D")
+            assert b"".join(kinds) == (b"12TNDCZ" if wire.extended else b"TNDCZ"), messages
             wire.check(sql, [(kind, body) for kind, body in messages if kind != b"N"],
                        rows=[("f",)], fields=[(name, 16)])
+
+    # A precision warning is produced by analysis. Only the failed unlock
+    # belongs between RowDescription and DataRow, even in the same query.
+    sql = "SELECT CAST(NULL AS timetz(7)) AS clock, pg_advisory_unlock(99) AS ok"
+    messages = wire.send_statements(sql)
+    assert b"".join(k for k, _ in messages) == (b"N12TNDCZ" if wire.extended else b"NTNDCZ"), messages
+    assert [wire.client.diagnostic_fields(v)[b"C"] for k, v in messages if k == b"N"] == [
+        b"22023", b"01000"], messages
+    wire.check(sql, [(k, v) for k, v in messages if k != b"N"],
+               rows=[(None, "f")], fields=[("clock", 1266), ("ok", 16)])
+
+    sql = "SELECT pg_advisory_unlock(99) AS a, pg_advisory_unlock_shared(99) AS b"
+    messages = wire.send_statements(sql)
+    assert b"".join(k for k, _ in messages) == (b"12TNNDCZ" if wire.extended else b"TNNDCZ"), messages
+    wire.check(sql, [(k, v) for k, v in messages if k != b"N"],
+               rows=[("f", "f")], fields=[("a", 16), ("b", 16)])
 
 
 def effects(wire, peer):
