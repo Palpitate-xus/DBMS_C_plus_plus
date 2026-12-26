@@ -154,6 +154,32 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="insert-errors-20261226"></a>
+
+## 查看插入时哪个值重复了
+
+每个店铺都可以给商品分配编号，同一店铺内的编号必须唯一。逐条执行下面的 SQL。
+
+```sql
+CREATE TABLE shop_item (
+    id integer PRIMARY KEY,
+    shop integer,
+    code text,
+    CONSTRAINT shop_code UNIQUE (shop, code)
+);
+INSERT INTO shop_item VALUES (1, 7, 'B12');
+INSERT INTO shop_item VALUES (2, 7, 'B12');
+```
+
+第二次插入的主键是新的，但店铺 `7` 已经用过编号 `B12`。在客户端查看错误消息和详情，表主可以看到以下内容。
+
+```text
+ERROR:  duplicate key value violates unique constraint "shop_code"
+DETAIL:  Key (shop, code)=(7, B12) already exists.
+```
+
+应用可以先检查错误码 `23505`，再用模式名、表名和约束名区分哪条规则被违反。上例分别是 `public`、`shop_item` 和 `shop_code`。只有相关列都可读且当前角色不受行安全策略限制时，才会返回键值详情。部分写入方式仍只有错误码，详见[支持范围](compatibility-contract.md#insert-errors-20261226)。
+
 <a id="unique-insert-20261226"></a>
 
 ## 同一张表要求多个编号唯一

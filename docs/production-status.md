@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#early-unique-20261226)使用版本 `96f2b2a4`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#insert-errors-20261226)使用版本 `8ea41189`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 插入失败时区分重复的键
+
+应用可以按模式、表和约束定位普通表插入时的即时重复键错误。已核对权限变化、临时表、约束改名和重启。更新、批量导入和推迟检查的错误字段仍需分别补齐。[支持范围](compatibility-contract.md#insert-errors-20261226) · [性能测试](performance-report-2026-10-30.md#insert-errors-20261226)
 
 ## 2026-12-26 · 同时检查多个唯一键
 

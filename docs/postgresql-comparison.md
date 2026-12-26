@@ -2,13 +2,25 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="insert-errors-20261226"></a>
+
+## 2026-12-26 · 应用能从报错中读到哪些信息
+
+上次比较中缺少对象信息的 14 次插入报错，在 `8ea41189` 上复测时，错误码、消息、模式、表、约束和详情均与 PostgreSQL 18.6 一致。权限不足时，应用仍能知道哪条规则冲突，但收不到具体的键值。`UPDATE`、`COPY` 和延迟到提交时才报错的情况仍需单独处理。
+
+只有一个整数唯一键时，简单查询拒绝重复插入的耗时从 1.9806 增至 2.1980 毫秒，PostgreSQL 为 0.4666 毫秒，本库约为它的 4.7 倍。在 128 个唯一键的表上正常插入一行，本库用 9.0382 毫秒，PostgreSQL 用 1.2730 毫秒，约相差 7.1 倍。
+
+实现参考了 [PostgreSQL 的错误字段定义](https://www.postgresql.org/docs/18/protocol-error-fields.html)和[构造索引键详情时的权限判断](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/index/genam.c#L178-L274)。[SQLite](https://github.com/sqlite/sqlite/blob/master/src/build.c#L5398) 会根据索引定义生成唯一约束错误，[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/execution/index/art/art.cpp#L1024) 在索引检查时区分冲突类型。本库在确认冲突时记录键和候选值，执行语句的角色决定哪些字段可见，客户端无需解析错误消息。
+
+[协议和恢复测试](test-report.md#insert-errors-20261226) · [计时和复测方法](performance-report-2026-10-30.md#insert-errors-20261226)
+
 <a id="early-unique-20261226"></a>
 
 ## 2026-12-26 · 提前拒绝重复键时的开销
 
 表上有 128 个整数唯一键时，第一个键重复的报错耗时从 8.907 降到 **6.921 毫秒**。PostgreSQL 18.6 用 0.991 毫秒，本库用时约为它的 7 倍。正常插入一行从 9.513 降到 8.869 毫秒，PostgreSQL 用 1.292 毫秒。
 
-拒绝重复值时，本库与 PostgreSQL 都返回 `23505`。另查 14 次报错，新旧版本都缺少 PostgreSQL 返回的模式名、表名、约束名和详情，客户端仍不能根据约束名区分冲突的列。
+拒绝重复值时，本库与 PostgreSQL 都返回 `23505`。另查 14 次报错，当时测试的两个版本都缺少 PostgreSQL 返回的模式名、表名、约束名和详情。[后续版本](#insert-errors-20261226)已补上这些用例的字段。
 
 [各项数据和复测步骤](performance-report-2026-10-30.md#early-unique-20261226) · [测试范围](test-report.md#early-unique-20261226)
 

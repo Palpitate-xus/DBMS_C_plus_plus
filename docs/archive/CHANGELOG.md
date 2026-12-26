@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-26 · 可以查询表上的唯一约束
+
+查询 `pg_constraint` 可以看到普通表上的唯一约束、列顺序和检查时间。用 `pg_get_constraintdef` 可以读出定义，例如 `UNIQUE (region, store)`。
+
+[查询示例](../MANUAL.md#unique-catalog-20261226) · [测试结果](../test-report.md#unique-catalog-20261226) · [读写耗时](../performance-report-2026-10-30.md#unique-catalog-20261226)
+
 ## 2026-12-26 · 可以按名称管理更多唯一约束
 
 给商品编号加上 `CONSTRAINT sku_code UNIQUE` 后，数据库会记住 `sku_code`，重启后也能按这个名字修改或删除约束。如果在同一笔事务里反复切换约束的检查时间，数据库会复用已经读取的表结构。
