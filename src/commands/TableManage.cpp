@@ -60547,6 +60547,24 @@ static void publishLogicalChanges(
     ReplicationManager::instance().publishLogicalBatch(database, batch);
 }
 
+// Call only after verifying ownership or for our own staging directory.
+// databaseExists recognizes a directory containing tlist.lst and no backup
+// marker. remove_all has no ordering guarantee: a crash after unlinking the
+// marker first would expose a partially deleted image as a live database.
+static bool discardPhysicalBackupTree(const std::filesystem::path& path) {
+    const int directory = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (directory < 0) return errno == ENOENT;
+    // A failed staging copy may not have created its table list. Sync even
+    // then: an earlier attempt may have unlinked it but failed to sync.
+    const bool retired = (::unlinkat(directory, "tlist.lst", 0) == 0 || errno == ENOENT) &&
+                         ::fsync(directory) == 0;
+    const bool closed = ::close(directory) == 0;
+    if (!retired || !closed) return false;
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+    return !error;
+}
+
 static bool validPhysicalBackupSource(
     const std::filesystem::path& source, std::string& sourceDatabase);
 
@@ -61300,8 +61318,7 @@ bool StorageEngine::recoverAllDatabases() {
             }
         }
         if (discarded) {
-            std::error_code ec;
-            std::filesystem::remove_all(backup, ec);
+            (void)discardPhysicalBackupTree(backup);
             continue;
         }
 
@@ -61319,8 +61336,7 @@ bool StorageEngine::recoverAllDatabases() {
                       << dbname << ":" << xid << std::endl;
             return false;
         }
-        std::error_code ec;
-        std::filesystem::remove_all(backup, ec);
+        (void)discardPhysicalBackupTree(backup);
     }
 
     // A full image can have been taken after an earlier ordinary CREATE.
@@ -61372,8 +61388,7 @@ bool StorageEngine::recoverAllDatabases() {
                 sourceDatabase != dbname) {
                 continue;
             }
-            std::error_code cleanupError;
-            std::filesystem::remove_all(entry.path(), cleanupError);
+            (void)discardPhysicalBackupTree(entry.path());
         } catch (...) {
             continue;
         }
@@ -63516,9 +63531,7 @@ static bool discardOwnedPhysicalBackup(
         !replaceablePhysicalBackupDestination(backup, database)) {
         return false;
     }
-    std::error_code error;
-    std::filesystem::remove_all(backup, error);
-    return !error;
+    return discardPhysicalBackupTree(backup);
 }
 
 static uint64_t maintenancePathBytes(const std::filesystem::path& path) {
@@ -63621,8 +63634,7 @@ bool StorageEngine::physicalBackupLocked(
     std::filesystem::path stagedBackup;
     const auto discardStagedBackup = [&]() {
         if (stagedBackup.empty()) return;
-        std::error_code cleanupError;
-        std::filesystem::remove_all(stagedBackup, cleanupError);
+        (void)discardPhysicalBackupTree(stagedBackup);
         stagedBackup.clear();
     };
     try {
@@ -63941,9 +63953,7 @@ bool StorageEngine::physicalBackupLocked(
             }
             const std::filesystem::path oldBackup = stagedBackup;
             stagedBackup.clear();
-            fileError.clear();
-            std::filesystem::remove_all(oldBackup, fileError);
-            if (fileError || !index_file::syncDirectory(parent)) {
+            if (!discardPhysicalBackupTree(oldBackup) || !index_file::syncDirectory(parent)) {
                 std::cerr << "[storage] published backup but could not durably "
                           << "remove the previous generation: " << oldBackup
                           << std::endl;

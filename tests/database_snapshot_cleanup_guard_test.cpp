@@ -2,8 +2,29 @@
 #include "test_utils.h"
 
 #include <cassert>
+#include <cerrno>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
+
+namespace {
+thread_local struct stat watchedDirectory {};
+thread_local bool failDirectorySync = false;
+}
+
+// Interrupt only the sync of the statement backup being discarded.
+extern "C" int fsync(int fd) noexcept {
+    struct stat target {};
+    if (failDirectorySync && ::fstat(fd, &target) == 0 &&
+        target.st_dev == watchedDirectory.st_dev && target.st_ino == watchedDirectory.st_ino) {
+        failDirectorySync = false;
+        errno = EIO;
+        return -1;
+    }
+    return static_cast<int>(::syscall(SYS_fsync, fd));
+}
 
 int main() {
     namespace fs = std::filesystem;
@@ -48,8 +69,22 @@ int main() {
     assert(fs::exists(rollbackAlias + "/keep.txt"));
 
     assert(engine.beginTransaction(source, true) == dbms::DBStatus::OK);
+    std::string backup;
+    assert(engine.createDdlStatementBackup(backup));
+    assert(fs::exists(backup + "/tlist.lst"));
+    assert(::stat(backup.c_str(), &watchedDirectory) == 0);
+    failDirectorySync = true;
+    engine.discardDdlStatementBackup(backup);
+    assert(!failDirectorySync);
+    assert(!fs::exists(backup + "/tlist.lst"));
+    assert(fs::exists(backup + "/.dbms_physical_backup"));
+    assert(fs::exists(backup + "/.dbms_backup_manifest"));
+    assert(!engine.databaseExists(backup));
+    engine.discardDdlStatementBackup(backup);
+    assert(!fs::exists(backup));
+
     const std::string statementAlias = source + ".ddl_statement_backup." +
-        std::to_string(engine.currentTxnId()) + ".fake";
+        std::to_string(engine.currentTxnId()) + ".900001";
     assert(engine.createDatabase(statementAlias) == dbms::DBStatus::OK);
     std::ofstream(statementAlias + "/keep.txt") << "another database";
     engine.discardDdlStatementBackup(statementAlias);
