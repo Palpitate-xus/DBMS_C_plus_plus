@@ -2921,7 +2921,7 @@ static bool normalizeForeignKeyAction(const std::string& action,
         normalized = "restrict";
         return true;
     }
-    if (compact == "noaction" || compact == "cascade" || compact == "setnull") {
+    if (compact == "noaction" || compact == "cascade" || compact == "setnull" || compact == "setdefault") {
         normalized = std::move(compact);
         return true;
     }
@@ -41661,6 +41661,28 @@ bool scanIncomingReferences(StorageEngine& storage, const std::string& database,
         }
     }
     // A missing, stale or incomplete index entry does not disprove a reference.
+    // Share the visibility status cache across each pinned page. Read NULL
+    // bits from that same tuple, without a second heap lookup per match.
+    if (integers && explicitView && child.partitionType == TableSchema::PartitionType::None &&
+        !child.rowLevelSecurity && storage.getIsolationLevel() != IsolationLevel::SERIALIZABLE) {
+        auto* heap = storage.getPageAllocator(database, child.tablename);
+        if (!heap) return false;
+        const auto& keys = integers->keys;
+        bool valid = true;
+        const bool scanned = scanVisibleUniqueHeap(storage.getLockManager(), *heap, database,
+            child.tablename, child, *explicitView, [](int64_t) {},
+            [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
+                const auto value = integers->child.read({data, length});
+                if (!value || !scanPayloadMatchesTuple(child, data, length, g_scanHeapTuple)) {
+                    valid = false;
+                    return;
+                }
+                if (std::binary_search(keys.begin(), keys.end(), *value) &&
+                    (!child.cols[integers->ordinal].isNull || !dbms::isNull(g_scanHeapTuple, integers->ordinal)))
+                    accept(StorageEngine::encodeRid(page, slot));
+            });
+        return scanned && valid;
+    }
     return storage.forEachRow(database, child.tablename,
         [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
             const int64_t rid = StorageEngine::encodeRid(page, slot);
@@ -41677,6 +41699,110 @@ bool scanIncomingReferences(StorageEngine& storage, const std::string& database,
             if (matches(rid, std::string(data, length))) accept(rid);
         }, explicitView);
 }
+
+// SET DEFAULT must see the final parent keys. Keep old key values rather
+// than child RIDs across parent writes, cascades and BEFORE triggers.
+class ForeignKeyDefaults {
+    using Key = std::vector<std::string>;
+    struct Pending {
+        ForeignKey fk;
+        std::vector<Key> keys;
+    };
+    std::map<std::pair<std::string, size_t>, Pending> pending_;
+
+public:
+    void add(const std::string& table, size_t ordinal, const ForeignKey& fk, Key key) {
+        auto [it, inserted] = pending_.try_emplace({table, ordinal});
+        if (inserted) it->second.fk = fk;
+        it->second.keys.push_back(std::move(key));
+    }
+
+    DBStatus apply(StorageEngine& storage, const std::string& database, const TableSchema& parent,
+            const std::function<StorageEngine::ReadView()>& readView,
+            const std::function<DBStatus(const std::string&, const std::set<int64_t>&,
+                                         const StorageEngine::SqlUpdateResolver&)>& update) const {
+        for (const auto& [identity, action] : pending_) {
+            const auto& [table, ordinal] = identity;
+            if (!storage.lockDataRelation(database, table, LockManager::LockMode::IntentExclusive))
+                return DBStatus::LOCK_CONFLICT;
+            ResourceUnlockGuard unlock(storage.getLockManager(), table);
+            const auto child = storage.getTableSchema(database, table);
+            if (ordinal >= child.fks.size()) return DBStatus::CORRUPTED_DATA;
+            const auto& fk = child.fks[ordinal];
+            ValidatedForeignKeyDefinition definition;
+            if (fk.name != action.fk.name || fk.refTable != parent.tablename ||
+                fk.colNames != action.fk.colNames || fk.refCols != action.fk.refCols ||
+                validateForeignKeyDefinition(child, parent, fk.colNames, fk.refCols, definition) != DBStatus::OK)
+                return DBStatus::CORRUPTED_DATA;
+            const auto& local = definition.localColumnIndices;
+            const auto& referenced = definition.referencedColumnIndices;
+            auto integers = incomingIntegerKeys(parent, child, definition, action.keys.size());
+            if (integers) {
+                for (const auto& key : action.keys) {
+                    auto value = parseStoredInteger(key.front());
+                    if (!value) { integers.reset(); break; }
+                    integers->keys.push_back(*value);
+                }
+            }
+            const auto matches = [&](int64_t rid, const std::string& row) {
+                Key values;
+                for (const auto column : local) {
+                    if (child.cols[column].isNull && detail::storedRowColumnIsNull(
+                            storage, database, table, child, rid, column)) return false;
+                    values.push_back(storage.extractColumnValue(row, child, column, database));
+                }
+                return std::any_of(action.keys.begin(), action.keys.end(), [&](const Key& key) {
+                    for (size_t i = 0; i < values.size(); ++i)
+                        if (!foreignKeyColumnValuesEqual(parent.cols[referenced[i]], values[i], key[i]))
+                            return false;
+                    return true;
+                });
+            };
+            std::set<int64_t> rows;
+            const auto collect = [&] {
+                const auto view = readView();
+                return scanIncomingReferences(storage, database, child, integers, &view,
+                    table == parent.tablename, "setdefault", matches,
+                    [&](int64_t rid) { rows.insert(rid); });
+            };
+            if (!collect()) return DBStatus::IO_ERROR;
+            if (rows.empty()) continue;
+
+            // Evaluate volatile defaults once per updated row, inside normal
+            // UPDATE processing, before row triggers and constraint checks.
+            const auto resolve = [&](const StorageEngine::SqlRow&, StorageEngine::SqlRow& values) {
+                for (const auto index : local) {
+                    const auto& col = child.cols[index];
+                    auto& value = values[col.dataName];
+                    if (col.identitySequenceOid) {
+                        value = std::to_string(storage.nextIdentityValue(database, col.identitySequenceOid));
+                    } else if (col.defaultValue.empty()) {
+                        value.reset();
+                    } else {
+                        const bool reference = stored_regtype_detail::scalarType(col.dataType);
+                        auto result = ExprHelper::evalString(col.defaultValue, {}, {}, database, "", &storage, reference);
+                        if (!result.ok)
+                            throw DbError(result.sqlState.empty() ? "22000" : result.sqlState, result.error);
+                        if (result.isNull) value.reset();
+                        else if (reference) {
+                            if (!result.owningValue) throw DbError("XX001", "missing object-reference default");
+                            value = stored_regtype_detail::storageText(*result.owningValue);
+                        } else value = std::move(result.value);
+                    }
+                }
+                return true;
+            };
+            const auto status = update(table, rows, resolve);
+            if (status != DBStatus::OK) return status;
+            // An unchanged key or a suppressed UPDATE skips the ordinary
+            // changed-key check. Never leave a reference to a removed key.
+            rows.clear();
+            if (!collect()) return DBStatus::IO_ERROR;
+            if (!rows.empty()) return DBStatus::FOREIGN_KEY_VIOLATION;
+        }
+        return DBStatus::OK;
+    }
+};
 } // namespace
 
 struct IncomingForeignKeyTables {
@@ -42037,6 +42163,7 @@ DBStatus StorageEngine::removeInternal(
     if (!checkForeignKeysAfter && context.inTransaction && dbname == context.txnDB) context.hasWrite = true;
     ActiveReferentialRows activeDeleteGuard(
         referentialContext.activeDeletes, std::move(activeDeleteKeys));
+    ForeignKeyDefaults defaultActions;
     std::set<int64_t> pendingDeletes;
     if (incremental) pendingDeletes.swap(toDelete);
 
@@ -42127,7 +42254,8 @@ DBStatus StorageEngine::removeInternal(
                         const auto& referencedColumnIndices =
                             definition.referencedColumnIndices;
 
-                        if (fk.onDelete == "setnull" && definition.repeatsAssignmentTarget() &&
+                        if ((fk.onDelete == "setnull" || fk.onDelete == "setdefault") &&
+                            definition.repeatsAssignmentTarget() &&
                             std::any_of(deletedReferencedRows.begin(), deletedReferencedRows.end(), [&](const auto& row) {
                                 return std::none_of(referencedColumnIndices.begin(), referencedColumnIndices.end(),
                                     [&](size_t i) { return i < row.nullColumns.size() && row.nullColumns[i]; });
@@ -42135,10 +42263,11 @@ DBStatus StorageEngine::removeInternal(
                             dependencyScanStatus = DBStatus::SYNTAX_ERROR;
                             break;
                         }
+                        const bool setDefault = fk.onDelete == "setdefault";
                         const bool guarded = fk.onDelete == "noaction" && canDeferForeignKey(otherTbl, fk);
                         const bool lockKey = guarded || (context.inTransaction && otherTable != tablename);
                         const bool deferred = guarded && isConstraintCurrentlyDeferred(dbname, otherTable, fk.name);
-                        if (lockKey) {
+                        if (lockKey || setDefault) {
                             for (const auto& deleted : deletedReferencedRows) {
                                 BufferedNullRowBinding binding(tbl, deleted.nullColumns);
                                 std::vector<std::string> values;
@@ -42154,13 +42283,15 @@ DBStatus StorageEngine::removeInternal(
                                 dependencyScanStatus = lockConstraintKey(lockManager_, tbl, referencedColumnIndices,
                                     [&](size_t index) -> const std::string& { return values[index]; }, true);
                                 if (dependencyScanStatus != DBStatus::OK) break;
-                                if (deferred) {
+                                if (setDefault) {
+                                    defaultActions.add(otherTable, fi, fk, std::move(values));
+                                } else if (deferred) {
                                     queueDeferredParentForeignKeyCheck(dbname, otherTable, fk, std::move(values));
                                 }
                             }
                             if (dependencyScanStatus != DBStatus::OK) break;
                         }
-                        if (deferred) continue;
+                        if (deferred || setDefault) continue;
 
                         std::optional<ReadView> referenceView;
                         if (lockKey) referenceView = foreignKeyReadView();
@@ -43293,6 +43424,14 @@ DBStatus StorageEngine::removeInternal(
     if (!incremental) logDeletedRows(0, rowRids.size());
     lockManager_.unlock(tablename);
 
+    const auto defaultsStatus = defaultActions.apply(*this, dbname, tbl,
+        [&] { return foreignKeyReadView(); },
+        [&](const std::string& table, const std::set<int64_t>& rows, const SqlUpdateResolver& resolve) {
+            return updateInternal(dbname, table, {}, {}, {}, nullptr, resolve, {}, &rows,
+                referentialContext, nullptr, nullptr, nullptr, nullptr, deferVirtualInputs);
+        });
+    if (defaultsStatus != DBStatus::OK) return defaultsStatus;
+
     const auto populate = [&](TriggerTransitionRelation& relation) {
         relation.rows.reserve(logicalRowsToDelete.size());
         for (size_t rowIndex = 0; rowIndex < logicalRowsToDelete.size(); ++rowIndex) {
@@ -44309,6 +44448,7 @@ DBStatus StorageEngine::updateInternal(
         return lockStatus;
     };
 
+    ForeignKeyDefaults defaultActions;
     std::vector<std::string> activeUpdateKeys;
     if (!incremental) {
         const auto status = lockTargets(matchIds);
@@ -44830,6 +44970,8 @@ DBStatus StorageEngine::updateInternal(
                 oldReferencedValues.push_back(oldReferencedValue);
             }
             if (!referencedKeyChanged || !oldRowReferencesOldKey) continue;
+            // SET DEFAULT is applied to the successor after the key change.
+            if (foreignKey.onUpdate == "setdefault") continue;
             if ((foreignKey.onUpdate == "cascade" || foreignKey.onUpdate == "setnull") &&
                 definition.repeatsAssignmentTarget()) {
                 lockManager_.unlock(tablename);
@@ -45213,10 +45355,10 @@ DBStatus StorageEngine::updateInternal(
         }
 
         // A user-visible UPDATE of foreign-key columns must not create a
-        // dangling reference. Internal ON UPDATE/DELETE actions carry exact
-        // RIDs and are validated by the parent operation that generated them.
+        // dangling reference. SET DEFAULT uses a per-row resolver, so its
+        // result must pass the same foreign-key checks as user updates.
         std::vector<DeferredCheck> pendingDeferredForeignKeyChecks;
-        if (!exactRids || lockedConflict) {
+        if (!exactRids || lockedConflict || updateResolver) {
             for (size_t foreignKeyIndex = 0;
                  foreignKeyIndex < tbl.fkLen(); ++foreignKeyIndex) {
                 const ForeignKey& foreignKey = tbl.fks[foreignKeyIndex];
@@ -45881,17 +46023,22 @@ DBStatus StorageEngine::updateInternal(
                             continue;
                         }
 
-                        if ((fk.onUpdate == "cascade" || fk.onUpdate == "setnull") &&
+                        if ((fk.onUpdate == "cascade" || fk.onUpdate == "setnull" || fk.onUpdate == "setdefault") &&
                             definition.repeatsAssignmentTarget()) {
                             dependencyScanStatus = DBStatus::SYNTAX_ERROR;
                             break;
                         }
+                        const bool setDefault = fk.onUpdate == "setdefault";
                         const bool guarded = fk.onUpdate == "noaction" && canDeferForeignKey(otherTbl, fk);
                         const bool lockKey = guarded || (context.inTransaction && otherTable != tablename);
-                        if (lockKey) {
+                        if (lockKey || setDefault) {
                             dependencyScanStatus = lockConstraintKey(lockManager_, tbl, referencedColumnIndices,
                                 [&](size_t index) -> const std::string& { return oldReferencedValues[index]; }, true);
                             if (dependencyScanStatus != DBStatus::OK) break;
+                        }
+                        if (setDefault) {
+                            defaultActions.add(otherTable, fi, fk, std::move(oldReferencedValues));
+                            continue;
                         }
                         if (guarded && isConstraintCurrentlyDeferred(dbname, otherTable, fk.name)) {
                             queueDeferredParentForeignKeyCheck(dbname, otherTable, fk,
@@ -46939,6 +47086,14 @@ DBStatus StorageEngine::updateInternal(
         return DBStatus::IO_ERROR;
     }
     lockManager_.unlock(tablename);
+
+    const auto defaultsStatus = defaultActions.apply(*this, dbname, tbl,
+        [&] { return foreignKeyReadView(); },
+        [&](const std::string& table, const std::set<int64_t>& rows, const SqlUpdateResolver& resolve) {
+            return updateInternal(dbname, table, {}, {}, {}, nullptr, resolve, {}, &rows,
+                referentialContext, nullptr, nullptr, nullptr, nullptr, deferVirtualInputs);
+        });
+    if (defaultsStatus != DBStatus::OK) return defaultsStatus;
 
     for (auto& invocation : localUpdateQueue.afterRows) {
         checkForQueryInterrupt();

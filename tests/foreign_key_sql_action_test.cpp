@@ -160,13 +160,29 @@ int main() {
     assert(apiChild.fks[0].onDelete == "setnull");
     assert(apiChild.fks[0].onUpdate == "noaction");
 
-    assert(ddl.executeSql(
-        "CREATE TABLE unsupported_default_child ("
-        "id INT PRIMARY KEY, parent_id INT, "
+    assert(!ddl.executeSql(
+        "CREATE TABLE default_child ("
+        "id INT PRIMARY KEY, parent_id INT DEFAULT 100, "
         "FOREIGN KEY (parent_id) REFERENCES parent (id) "
-        "ON DELETE SET DEFAULT)",
+        "ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)",
         session));
-    assert(!g_engine.tableExists(database, "unsupported_default_child"));
+    const auto defaultChild = g_engine.getTableSchema(database, "default_child");
+    assert(defaultChild.fks.size() == 1);
+    assert(defaultChild.fks[0].onDelete == "setdefault");
+    assert(defaultChild.fks[0].onUpdate == "setdefault");
+    assert(g_engine.insert(database, "parent", {{"id", "90"}}) == dbms::DBStatus::OK);
+    assert(g_engine.insert(database, "default_child", {{"id", "1"}, {"parent_id", "90"}})
+           == dbms::DBStatus::OK);
+    // The new parent key can supply the default for the child.
+    assert(g_engine.update(database, "parent", {{"id", "100"}}, {"=id 90"}) == dbms::DBStatus::OK);
+    assert(childReference(database, "default_child", "1").value == "100");
+    assert(g_engine.remove(database, "parent", {"=id 100"}) == dbms::DBStatus::FOREIGN_KEY_VIOLATION);
+    assert(childReference(database, "default_child", "1").value == "100");
+    assert(g_engine.alterTableSetDefault(database, "default_child", "parent_id", "NULL")
+           == dbms::DBStatus::OK);
+    assert(g_engine.remove(database, "parent", {"=id 100"}) == dbms::DBStatus::OK);
+    assert(childReference(database, "default_child", "1").isNull);
+
     assert(ddl.executeSql(
         "CREATE TABLE duplicate_action_child ("
         "id INT PRIMARY KEY, parent_id INT, "

@@ -9101,7 +9101,7 @@ static std::string parseReferentialAction(
     return "invalid";
 }
 
-static void parseReferentialActions(
+static bool parseReferentialActions(
     const std::vector<std::string>& tokens, size_t& pos,
     TableConstraint& constraint) {
     while (pos + 1 < tokens.size() &&
@@ -9112,8 +9112,16 @@ static void parseReferentialActions(
         const std::string action = parseReferentialAction(tokens, pos);
         std::string& destination = event == "delete"
             ? constraint.onDelete : constraint.onUpdate;
-        destination = destination.empty() ? action : "invalid";
+        if (!destination.empty() || action == "invalid") return false;
+        if ((action == "setnull" || action == "setdefault") && pos < tokens.size() && tokens[pos] == "(") {
+            // Never silently replace every column when only a subset was requested.
+            throw DbError("0A000", event == "update"
+                ? "a column list for a foreign key action is only supported for ON DELETE"
+                : "column lists in ON DELETE actions are not implemented");
+        }
+        destination = action;
     }
+    return true;
 }
 
 // ============================================================================
@@ -9355,7 +9363,7 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                         if (pos < tokens.size() && toLower(tokens[pos]) == "references") {
                             ++pos;
                             if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
-                            parseReferentialActions(tokens, pos, tc);
+                            if (!parseReferentialActions(tokens, pos, tc)) return nullptr;
                         }
                         parseConstraintDeferrability(tokens, pos, tc);
                         stmt->constraints.push_back(std::move(tc));
@@ -9418,7 +9426,7 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                 if (pos < tokens.size() && toLower(tokens[pos]) == "references") {
                     ++pos;
                     if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
-                    parseReferentialActions(tokens, pos, tc);
+                    if (!parseReferentialActions(tokens, pos, tc)) return nullptr;
                 }
                 parseConstraintDeferrability(tokens, pos, tc);
                 stmt->constraints.push_back(std::move(tc));
@@ -9656,17 +9664,21 @@ StmtPtr SQLParser::parseCreateTable(const std::vector<std::string>& tokens, size
                                 return nullptr;
                             }
                         }
-                    } else if (ckw == "references") {
-                        ++pos;
-                        if (pos < tokens.size()) {
-                            TableConstraint tc;
-                            tc.type = "FOREIGN KEY";
-                            tc.columns.push_back(col.name);
-                            if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
-                            parseReferentialActions(tokens, pos, tc);
-                            parseConstraintDeferrability(tokens, pos, tc);
-                            stmt->constraints.push_back(std::move(tc));
+                    } else if (ckw == "references" ||
+                               (ckw == "constraint" && pos + 2 < tokens.size() &&
+                                toLower(tokens[pos + 2]) == "references")) {
+                        TableConstraint tc;
+                        if (ckw == "constraint") {
+                            tc.name = parseRoutineIdentifier(tokens[pos + 1]);
+                            pos += 2;
                         }
+                        ++pos;
+                        tc.type = "FOREIGN KEY";
+                        tc.columns.push_back(col.name);
+                        if (!parseForeignKeyTarget(tokens, pos, tc)) return nullptr;
+                        if (!parseReferentialActions(tokens, pos, tc)) return nullptr;
+                        parseConstraintDeferrability(tokens, pos, tc);
+                        stmt->constraints.push_back(std::move(tc));
                     } else {
                         // Unknown token, skip
                         ++pos;
@@ -12790,7 +12802,7 @@ StmtPtr SQLParser::parseAlterTable(const std::vector<std::string>& tokens, size_
                     pos + 1 < tokens.size() &&
                     (toLower(tokens[pos + 1]) == "delete" ||
                      toLower(tokens[pos + 1]) == "update")) {
-                    parseReferentialActions(tokens, pos, sub.constraint);
+                    if (!parseReferentialActions(tokens, pos, sub.constraint)) return nullptr;
                 } else if (option == "not" && pos + 1 < tokens.size() &&
                     toLower(tokens[pos + 1]) == "valid") {
                     sub.constraint.notValid = true;

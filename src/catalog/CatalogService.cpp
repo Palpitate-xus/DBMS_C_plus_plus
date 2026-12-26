@@ -1817,6 +1817,7 @@ ReferentialAction referentialAction(std::string_view stored) {
     if (stored == "restrict" || stored.empty()) return {'r', "RESTRICT"};
     if (stored == "cascade") return {'c', "CASCADE"};
     if (stored == "setnull") return {'n', "SET NULL"};
+    if (stored == "setdefault") return {'d', "SET DEFAULT"};
     throw DbError("XX001", "invalid stored foreign key action");
 }
 
