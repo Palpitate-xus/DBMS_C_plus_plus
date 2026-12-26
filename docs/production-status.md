@@ -6,7 +6,13 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#catalog-sort-20261226)使用版本 `781fa879`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#unique-insert-20261226)使用版本 `de875fc8`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 同时检查多个唯一键
+
+插入普通表时，多条整数唯一约束可以共用一次读表。已核对冲突等待、整条语句回滚、重启和两阶段提交。表越大，逐行比较的成本仍然越高。
+
+[用法](MANUAL.md#unique-insert-20261226) · [测试](test-report.md#unique-insert-20261226) · [读写耗时](performance-report-2026-10-30.md#unique-insert-20261226)
 
 ## 2026-12-26 · 约束查询和排序方式
 

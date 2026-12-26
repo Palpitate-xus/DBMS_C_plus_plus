@@ -154,6 +154,33 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="unique-insert-20261226"></a>
+
+## 同一张表要求多个编号唯一
+
+下面的商品表要求商品编号和条码分别唯一。货架号可以重复，但一个仓库的同一货架只能分配给一件商品。
+
+```sql
+CREATE TABLE product_slot (
+    id integer PRIMARY KEY,
+    sku integer UNIQUE,
+    barcode bigint UNIQUE,
+    warehouse integer,
+    shelf integer,
+    UNIQUE (warehouse, shelf)
+);
+INSERT INTO product_slot VALUES (1, 101, 900001, 1, 5);
+INSERT INTO product_slot VALUES (2, 102, 900002, 2, 5);
+INSERT INTO product_slot VALUES (3, 103, 900003, 1, 5);
+SELECT id FROM product_slot ORDER BY id;
+```
+
+在自动提交模式下逐条运行。第三次插入占用了第一件商品的位置，返回 `23505`。最后查询只返回 `1` 和 `2`。
+
+无需更改 SQL。插入时，数据库可以一次读表检查多个整数唯一键。若另一个事务刚删除冲突行，插入可能等待它结束。对方提交删除后可以继续，对方回滚后仍会报重复。
+
+[适用条件](compatibility-contract.md#unique-insert-20261226) · [并发和恢复测试](test-report.md#unique-insert-20261226)
+
 <a id="catalog-sort-20261226"></a>
 
 ## 查看排序是否用了磁盘
