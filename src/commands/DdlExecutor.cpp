@@ -38,6 +38,7 @@
 #include "catalog/PgAccessMethodCatalog.h"
 #include "catalog/PgCollationCatalog.h"
 #include "catalog/PgForeignKeyCatalog.h"
+#include "catalog/KeyName.h"
 #include "catalog/PgIndexCatalog.h"
 #include "catalog/PgIndexPredicate.h"
 #include "catalog/PgRolesCatalog.h"
@@ -1631,7 +1632,7 @@ static void registerTableInCatalog(CatalogManager& cat, const TableSchema& tbl,
     }
 }
 
-static void synchronizeForeignKeys(const std::string& database, const std::string& physical,
+static void synchronizeConstraintIdentities(const std::string& database, const std::string& physical,
     const std::optional<std::pair<std::string, std::string>>& rename = {}) {
     auto& catalog = g_engine.catalogService().get(database);
     const auto logical = CatalogService::logicalName(physical);
@@ -1643,28 +1644,7 @@ static void synchronizeForeignKeys(const std::string& database, const std::strin
     }
     if (!owner) return;
     foreign_key_catalog::synchronize(g_engine, database, catalog, *owner, physical, rename);
-    if (!catalog.persistAll()) throw DbError("58030", "could not persist foreign key identities");
-}
-
-static std::string generatedKeyName(const std::string& table, const std::vector<std::string>& columns,
-                                    std::string ending, size_t suffix = 0) {
-    std::string names;
-    for (const auto& column : columns) {
-        if (!names.empty()) names += '_';
-        names += column;
-    }
-    if (suffix) ending += std::to_string(suffix);
-    // Keep the distinguishing suffix and clip the longer component first.
-    size_t left = table.size(), right = names.size();
-    while (left + 1 + right + ending.size() >= MAX_TABLE_NAME_LEN) {
-        if (left > right) --left;
-        else --right;
-    }
-    const auto prefix = [](const std::string& value, size_t count) {
-        while (count && count < value.size() && (value[count] & 0xc0) == 0x80) --count;
-        return value.substr(0, count);
-    };
-    return prefix(table, left) + "_" + prefix(names, right) + ending;
+    if (!catalog.persistAll()) throw DbError("58030", "could not persist constraint identities");
 }
 
 static std::string availablePrimaryKeyName(const CatalogManager& catalog, Oid schema, const std::string& table) {
@@ -3630,6 +3610,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                               << std::endl;
                     return true;
                 }
+                if (!tableIsTemporary && column.isUnique) synchronizeConstraintIdentities(s.currentDB, tableName);
                 if (!addedIdentity.empty()) {
                     auto& catalog = g_engine.catalogService().get(s.currentDB);
                     const auto name = CatalogService::logicalName(tableName);
@@ -3933,7 +3914,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 if (!alterStatusOk(status, "Constraint")) return true;
                 if (!tableIsTemporary) {
                     synchronizePrimaryIndex(s.currentDB, tableName);
-                    synchronizeForeignKeys(s.currentDB, tableName, std::make_pair(sub.name, sub.newName));
+                    synchronizeConstraintIdentities(s.currentDB, tableName, std::make_pair(sub.name, sub.newName));
                 }
                 break;
             case AlterTableStmt::Action::RenameTable: {
@@ -4826,7 +4807,8 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                     s.currentDB, tableName, constraintName, !tc.notValid, tc.notValid,
                     tc.deferrable, tc.initiallyDeferred);
                 if (!alterStatusOk(status, "Constraint")) return true;
-                if (!tableIsTemporary && type == "foreign key") synchronizeForeignKeys(s.currentDB, tableName);
+                if (!tableIsTemporary && (type == "foreign key" || type == "unique"))
+                    synchronizeConstraintIdentities(s.currentDB, tableName);
                 if (!tableIsTemporary && type == "primary key") synchronizePrimaryIndex(s.currentDB, tableName);
                 if (!tableIsTemporary &&
                     (type == "primary key" || type == "unique") &&
@@ -4869,7 +4851,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                      {constraintMetadataKey(sub.name, "deferrable"), ""},
                      {constraintMetadataKey(sub.name, "initially_deferred"), ""}});
                 if (!alterStatusOk(status, "Constraint")) return true;
-                if (!tableIsTemporary && !isExclusion) synchronizeForeignKeys(s.currentDB, tableName);
+                if (!tableIsTemporary && !isExclusion) synchronizeConstraintIdentities(s.currentDB, tableName);
                 if (!tableIsTemporary && !isExclusion) synchronizePrimaryIndex(s.currentDB, tableName, true);
                 if (!tableIsTemporary && !isExclusion &&
                     !synchronizeTableCheckCountInCatalog(
@@ -8734,7 +8716,9 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             if (!tableRelation || tableRelation->relkind != 'r') {
                 throw std::runtime_error("created table catalog row is missing");
             }
-            if (!tbl.fks.empty()) foreign_key_catalog::synchronize(g_engine, s.currentDB, cat, *tableRelation, tname);
+            if (!tbl.fks.empty() || !tbl.uniqueConstraints.empty() ||
+                std::any_of(tbl.cols.begin(), tbl.cols.end(), [](const auto& c) { return c.isUnique; }))
+                foreign_key_catalog::synchronize(g_engine, s.currentDB, cat, *tableRelation, tname);
             if (tbl.hasPrimaryKey()) index_catalog::synchronizePrimary(g_engine, s.currentDB, cat, *tableRelation, tname);
             attachIdentityColumnSequences(cat, tableRelation->oid, identitySequences);
             for (const auto& parent : inheritedParents) {

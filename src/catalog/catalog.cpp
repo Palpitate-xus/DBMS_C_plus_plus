@@ -1626,6 +1626,8 @@ bool CatalogManager::dropClassUnlocked(Oid oid) {
         if (key->first.first == oid || key->second.referenced == oid) key = foreignKeys_.erase(key);
         else ++key;
     }
+    auto unique = uniqueKeys_.lower_bound({oid, {}});
+    while (unique != uniqueKeys_.end() && unique->first.first == oid) unique = uniqueKeys_.erase(unique);
     primaryKeys_.erase(oid);
     if (classes_[idx].relkind == 'i') {
         const auto key = std::find_if(primaryKeys_.begin(), primaryKeys_.end(),
@@ -3714,6 +3716,26 @@ void CatalogManager::reconcileForeignKeyIdentities(Oid relation, const ForeignKe
     foreignKeys_.merge(replacement);
 }
 
+void CatalogManager::reconcileUniqueKeyIdentities(Oid relation,
+    const std::map<std::string, int16_t>& definitions,
+    const std::optional<std::pair<std::string, std::string>>& rename) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!findClassUnlocked(relation)) throw DbError("XX001", "unique key owner has no catalog relation");
+    const auto start = uniqueKeys_.lower_bound({relation, {}});
+    const auto end = std::find_if(start, uniqueKeys_.end(), [&](const auto& row) { return row.first.first != relation; });
+    UniqueKeyIdentities replacement;
+    for (const auto& [name, attribute] : definitions) {
+        if (name.empty() || name.find('\0') != std::string::npos || attribute < 0)
+            throw DbError("XX001", "invalid unique constraint definition");
+        const auto old = uniqueKeys_.find({relation, rename && rename->second == name ? rename->first : name});
+        const auto oid = old != uniqueKeys_.end() && old->second.inlineAttribute == attribute
+            ? old->second.oid : oidGen_->allocate();
+        replacement.emplace(std::make_pair(relation, name), UniqueKeyIdentity{oid, attribute});
+    }
+    uniqueKeys_.erase(start, end);
+    uniqueKeys_.merge(replacement);
+}
+
 void CatalogManager::ensurePrimaryKeyIdentity(Oid relation, Oid index) {
     std::lock_guard<std::mutex> lock(mutex_);
     ensurePrimaryKeyIdentityUnlocked(relation, index);
@@ -3757,6 +3779,9 @@ CatalogManager::ConstraintIdentities CatalogManager::constraintIdentities(std::o
             result.referencedPrimaryIndexes.emplace(key.referenced, primary->second.index);
     }
     if (referenced && *referenced != INVALID_OID) return result;
+    auto unique = relation ? uniqueKeys_.lower_bound({*relation, {}}) : uniqueKeys_.begin();
+    for (; unique != uniqueKeys_.end() && (!relation || unique->first.first == *relation); ++unique)
+        if (!constraint || unique->second.oid == *constraint) result.unique.insert(*unique);
     auto primary = relation ? primaryKeys_.lower_bound(*relation) : primaryKeys_.begin();
     for (; primary != primaryKeys_.end() && (!relation || primary->first == *relation); ++primary)
         if (!constraint || primary->second.oid == *constraint) result.primary.insert(*primary);
@@ -3974,6 +3999,9 @@ CatalogImageSet CatalogManager::serializeAllLocked(WriteScope scope) const {
     persist("constraint", [&](std::ostream& out) {
         for (const auto& [owner, key] : foreignKeys_)
             out << "F1," << key.oid << ',' << owner.first << ',' << key.referenced
+                << ',' << hexEncode(owner.second) << '\n';
+        for (const auto& [owner, key] : uniqueKeys_)
+            out << "U1," << key.oid << ',' << owner.first << ',' << key.inlineAttribute
                 << ',' << hexEncode(owner.second) << '\n';
         for (const auto& [owner, key] : primaryKeys_)
             out << "P1," << key.oid << ',' << owner << ',' << key.index << '\n';
@@ -4252,7 +4280,7 @@ void CatalogManager::loadAllLocked() {
         std::move(namespaces_), std::move(classes_), std::move(attributes_),
         std::move(types_), std::move(enums_), std::move(procs_),
         std::move(depends_), std::move(authIds_), std::move(authMembers_),
-        std::move(descriptions_), std::move(attrdefs_), std::move(foreignKeys_), std::move(primaryKeys_));
+        std::move(descriptions_), std::move(attrdefs_), std::move(foreignKeys_), std::move(primaryKeys_), std::move(uniqueKeys_));
     auto priorIndexes = std::make_tuple(
         std::move(nsByOid_), std::move(classByOid_), std::move(typeByOid_),
         std::move(procByOid_), std::move(authIdByOid_), std::move(authMemberByOid_),
@@ -4263,7 +4291,7 @@ void CatalogManager::loadAllLocked() {
     try {
     namespaces_.clear(); classes_.clear(); attributes_.clear(); types_.clear();
     enums_.clear(); procs_.clear(); depends_.clear(); authIds_.clear();
-    authMembers_.clear(); descriptions_.clear(); attrdefs_.clear(); foreignKeys_.clear(); primaryKeys_.clear();
+    authMembers_.clear(); descriptions_.clear(); attrdefs_.clear(); foreignKeys_.clear(); primaryKeys_.clear(); uniqueKeys_.clear();
     // All image families are emitted even by an empty model. Reuse their
     // names for both inspections so one-shot readers need no serialized copy
     // of the parsed rows.
@@ -4680,6 +4708,7 @@ void CatalogManager::loadAllLocked() {
         if (!in.is_open() && std::filesystem::exists(std::filesystem::path(dbPath_) / ".foreign_key_catalog_version"))
             throw DbError("58030", "published foreign key identity file is missing");
         std::set<Oid> identities;
+        std::set<std::pair<Oid, int16_t>> inlineKeys;
         std::string line;
         while (readCatalogLine(in, line)) {
             std::istringstream input(line);
@@ -4688,7 +4717,15 @@ void CatalogManager::loadAllLocked() {
             if (!std::getline(input, version, ',') || !readCatalogCsvField(input, oid) ||
                 !readCatalogCsvField(input, owner) || !oid || !owner || !identities.insert(oid).second)
                 throw DbError("XX001", "invalid constraint identity row");
-            if (version == "P1") {
+            if (version == "U1") {
+                int16_t attribute = 0;
+                if (oid == owner || !readCatalogCsvField(input, attribute) || attribute < 0 ||
+                    (attribute && !inlineKeys.emplace(owner, attribute).second) ||
+                    !std::getline(input, encoded) || !hexDecode(encoded, name) || name.empty() ||
+                    name.find('\0') != std::string::npos ||
+                    !uniqueKeys_.emplace(std::make_pair(owner, std::move(name)), UniqueKeyIdentity{oid, attribute}).second)
+                    throw DbError("XX001", "invalid unique key identity row");
+            } else if (version == "P1") {
                 if (!readCatalogCsvLastField(input, backing) || !backing || oid == owner || oid == backing ||
                     !primaryKeys_.emplace(owner, PrimaryKeyIdentity{oid, backing}).second)
                     throw DbError("XX001", "invalid primary key identity row");
@@ -4776,6 +4813,12 @@ void CatalogManager::loadAllLocked() {
     for (const auto& [owner, key] : foreignKeys_) {
         if (!findClassUnlocked(owner.first) || !findClassUnlocked(key.referenced))
             throw DbError("XX001", "foreign key identity has no catalog relation");
+    }
+    for (const auto& [owner, key] : uniqueKeys_) {
+        const auto* relation = findClassUnlocked(owner.first);
+        if (!relation || relation->relkind != 'r' || relation->relispartition ||
+            relation->relpersistence == 't' || key.inlineAttribute > relation->relnatts)
+            throw DbError("XX001", "unique key identity has an invalid owner or column");
     }
     const bool publishedPrimaryKeys = std::filesystem::exists(std::filesystem::path(dbPath_) / ".primary_key_catalog_version");
     if (publishedPrimaryKeys || !primaryKeys_.empty()) {
@@ -4907,6 +4950,7 @@ void CatalogManager::loadAllLocked() {
         include(authIds_);
         include(authMembers_);
         for (const auto& entry : foreignKeys_) largest = std::max(largest, entry.second.oid);
+        for (const auto& entry : uniqueKeys_) largest = std::max(largest, entry.second.oid);
         for (const auto& entry : primaryKeys_) largest = std::max(largest, entry.second.oid);
         if (largest >= oidGen_->peekNext())
             oidGen_->advanceToAtLeast(largest == std::numeric_limits<Oid>::max() ? largest : largest + 1);
@@ -4925,7 +4969,7 @@ void CatalogManager::loadAllLocked() {
     } catch (...) {
         persistence_->reuse = priorReuse;
         std::tie(namespaces_, classes_, attributes_, types_, enums_, procs_,
-                 depends_, authIds_, authMembers_, descriptions_, attrdefs_, foreignKeys_, primaryKeys_) = std::move(priorRows);
+                 depends_, authIds_, authMembers_, descriptions_, attrdefs_, foreignKeys_, primaryKeys_, uniqueKeys_) = std::move(priorRows);
         std::tie(nsByOid_, classByOid_, typeByOid_, procByOid_, authIdByOid_,
                  authMemberByOid_, nsByName_, authIdByName_, classByName_, descriptionOrder_) =
             std::move(priorIndexes);

@@ -20,6 +20,7 @@
 #include "catalog/PgAccessMethodCatalog.h"
 #include "catalog/PgCollationCatalog.h"
 #include "catalog/PgForeignKeyCatalog.h"
+#include "catalog/KeyName.h"
 #include "catalog/PgRolesCatalog.h"
 #include "catalog/PgPublicationTables.h"
 #include "catalog/PgSequences.h"
@@ -476,7 +477,9 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
         foreign_key_catalog::relationOid, foreign_key_catalog::name, foreign_key_catalog::fields, publishedForeignKeys);
     if (publishedForeignKeys && !fs::is_regular_file(directory / "pg_constraint.cat"))
         throw DbError("58030", "published foreign key identity file is missing");
-    if (!publishedForeignKeys) {
+    const auto uniqueKeyMarker = directory / ".unique_key_catalog_version";
+    const bool publishedUniqueKeys = catalogVersionPublished(uniqueKeyMarker, foreign_key_catalog::uniqueKeyVersion);
+    if (!publishedForeignKeys || !publishedUniqueKeys) {
         for (const auto& relation : catalog->listClasses()) {
             if (relation.relkind != 'r' || relation.relnamespace == 11 || relation.relpersistence == 't') continue;
             const auto space = catalog->getNamespace(relation.relnamespace);
@@ -560,11 +563,14 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     // Preserve init-time identities and legacy object numbers. Once all
     // built-in declarations exist, ordinary allocations use the normal range.
     const bool upgradedTableTypes = catalog->finishOidBootstrap();
-    if((upgradedTableTypes || initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedInformationSchema || initializedSequenceView || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
+    if((upgradedTableTypes || initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedInformationSchema || initializedSequenceView || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || !publishedUniqueKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
         throw DbError("58030","could not publish initialized system view identities");
     if (!publishedExplicitIndexAttributes && index_file::writeAtomicallyNoReplace(
             explicitIndexAttributesMarker, explicitIndexAttributesVersion) != index_file::WriteResult::OK)
         throw DbError("58030", "could not publish explicit index attribute catalog version");
+    if (!publishedUniqueKeys && index_file::writeAtomicallyNoReplace(uniqueKeyMarker,
+            foreign_key_catalog::uniqueKeyVersion) != index_file::WriteResult::OK)
+        throw DbError("58030", "could not publish unique key catalog version");
     if (!publishedPrimaryKeys && index_file::writeAtomicallyNoReplace(primaryKeyMarker,
             foreign_key_catalog::primaryKeyVersion) != index_file::WriteResult::OK)
         throw DbError("58030", "could not publish primary key catalog version");
@@ -1811,6 +1817,38 @@ void synchronize(const StorageEngine& engine, const std::string& database,
             throw DbError("XX001", "duplicate stored foreign key name");
     }
     catalog.reconcileForeignKeyIdentities(owner.oid, references, rename);
+
+    std::map<std::string, int16_t> definitions;
+    for (const auto& name : table->uniqueConstraintNames) {
+        // Older schemas can contain anonymous table keys without a name.
+        if (!name.empty() && !definitions.emplace(name, 0).second)
+            throw DbError("XX001", "duplicate stored unique constraint name");
+    }
+    if (std::any_of(table->cols.begin(), table->cols.end(), [](const auto& c) { return c.isUnique; })) {
+        std::map<int16_t, std::string> existing;
+        const auto keys = catalog.constraintIdentities(owner.oid, INVALID_OID, {});
+        for (const auto& [key, identity] : keys.unique)
+            if (identity.inlineAttribute) existing.emplace(identity.inlineAttribute, key.second);
+        for (const auto& column : table->cols) {
+            if (!column.isUnique) continue;
+            const auto field = catalog.getAttribute(owner.oid, column.dataName);
+            if (!field || field->attisdropped || field->attnum <= 0)
+                throw DbError("XX001", "unique column has no catalog attribute");
+            const auto found = existing.find(field->attnum);
+            if (found != existing.end()) {
+                if (!definitions.emplace(found->second, field->attnum).second)
+                    throw DbError("42710", "unique constraint name already exists");
+                continue;
+            }
+            size_t suffix = 0;
+            std::string name;
+            do {
+                name = generatedKeyName(owner.relname, {column.dataName}, "_key", suffix++);
+            } while (references.count(name) || definitions.count(name));
+            definitions.emplace(std::move(name), field->attnum);
+        }
+    }
+    catalog.reconcileUniqueKeyIdentities(owner.oid, definitions, rename);
 }
 
 ReferentialAction referentialAction(std::string_view stored) {
@@ -1905,7 +1943,7 @@ struct StoredDefinition {
     bool validated;
 };
 
-struct PrimaryDefinition {
+struct KeyDefinition {
     std::string name;
     Oid ownerNamespace;
     std::vector<std::string> columns;
@@ -1921,13 +1959,14 @@ public:
     DefinitionReader(const StorageEngine& engine, const std::string& database,
                      const CatalogManager::ConstraintIdentities& keys)
         : engine_(engine), database_(database), metadata_(engine.catalogService().declarationSnapshot(database)),
-          multipleKeys_(keys.foreign.size() > 1) {
+          multipleKeys_(keys.foreign.size() + keys.unique.size() > 1) {
         // Keep the current immutable declaration generation alive. Only
         // group attributes belonging to the selected tables and indexes.
         for (const auto& [owner, identity] : keys.primary) {
             attributes_.try_emplace(owner);
             attributes_.try_emplace(identity.index);
         }
+        for (const auto& entry : keys.unique) attributes_.try_emplace(entry.first.first);
         for (const auto& [key, identity] : keys.foreign) {
             attributes_.try_emplace(key.first);
             attributes_.try_emplace(identity.referenced);
@@ -1965,7 +2004,7 @@ public:
             flag(name, "initially_deferred"), flag(name, "validated", !flag(name, "not_valid"))};
     }
 
-    PrimaryDefinition readPrimary(Oid owner, Oid index) {
+    KeyDefinition readPrimary(Oid owner, Oid index) {
         checkForQueryInterrupt();
         const auto& table = relation(owner);
         const auto& backing = relation(index);
@@ -1976,6 +2015,41 @@ public:
         auto numbers = columnNumbers(owner, columns);
         return {backing.relname, table.relnamespace, std::move(columns), std::move(numbers),
             flag(backing.relname, "deferrable"), flag(backing.relname, "initially_deferred")};
+    }
+
+    KeyDefinition readUnique(const CatalogManager::UniqueKeyIdentities::value_type& entry) {
+        checkForQueryInterrupt();
+        const auto& [owner, name] = entry.first;
+        const auto& table = relation(owner);
+        readOwner(table);
+        if (uniqueKeys_.empty() && inlineKeys_.empty()) {
+            for (size_t i = 0; i < table_->uniqueConstraintNames.size(); ++i) {
+                const auto& stored = table_->uniqueConstraintNames[i];
+                if (!stored.empty()) uniqueKeys_.emplace(stored, i);
+            }
+            for (const auto& column : table_->cols) {
+                if (!column.isUnique) continue;
+                const auto* field = attributes_.at(owner).find(column.dataName);
+                if (field) inlineKeys_.emplace(field->attnum, &field->attname);
+            }
+        }
+        if (const auto number = entry.second.inlineAttribute) {
+            const auto field = inlineKeys_.find(number);
+            if (field == inlineKeys_.end()) throw DbError("XX001", "unique key column differs from the owning table");
+            return {name, table.relnamespace, {*field->second}, {number}, false, false};
+        }
+        const auto key = uniqueKeys_.find(name);
+        if (key == uniqueKeys_.end() || key->second >= table_->uniqueConstraints.size())
+            throw DbError("XX001", "unique key identity has no stored definition");
+        std::vector<std::string> columns;
+        for (const auto index : table_->uniqueConstraints[key->second]) {
+            if (index >= table_->cols.size()) throw DbError("XX001", "invalid unique constraint column");
+            columns.push_back(table_->cols[index].dataName);
+        }
+        if (columns.empty()) throw DbError("XX001", "unique constraint has no columns");
+        auto numbers = columnNumbers(owner, columns);
+        return {name, table.relnamespace, std::move(columns), std::move(numbers),
+            flag(name, "deferrable"), flag(name, "initially_deferred")};
     }
 
     bool referencesPrimaryIndex(Oid index, const std::vector<std::string>& referencedColumns) const {
@@ -2010,6 +2084,8 @@ private:
     Oid current_ = INVALID_OID;
     std::optional<TableSchema> table_;
     std::unordered_map<std::string_view, const ForeignKey*> foreignKeys_;
+    std::unordered_map<std::string_view, size_t> uniqueKeys_;
+    std::unordered_map<int16_t, const std::string*> inlineKeys_;
     std::map<std::string, std::string> params_;
 
     const PgClassRow& relation(Oid oid) const {
@@ -2027,6 +2103,8 @@ private:
     void readOwner(const PgClassRow& owner) {
         if (current_ == owner.oid) return;
         foreignKeys_.clear(); // keys and values borrow the current table
+        uniqueKeys_.clear();
+        inlineKeys_.clear();
         auto storage = physical(owner);
         table_ = engine_.readPersistedSchemaForCatalog(database_, storage);
         if (!table_ && namespaces_.at(owner.relnamespace) == "public") {
@@ -2107,7 +2185,7 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
     if (!fence.mayReadCurrentFiles)
         throw DbError("55P03", "constraint catalog read conflicts with an active database writer");
     const auto keys = engine.catalogService().constraintIdentities(database, ownerFilter, referencedFilter, constraintFilter);
-    if (keys.foreign.empty() && keys.primary.empty()) return {};
+    if (keys.foreign.empty() && keys.primary.empty() && keys.unique.empty()) return {};
     DefinitionReader reader(engine, database, keys);
     DatumMetadataFactory factory(reader.metadata());
     const auto keyType = factory.type(1005);
@@ -2143,18 +2221,20 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
     const auto boolean = [](bool value) { return ExprValue("boolean", value ? "t" : "f"); };
     const auto code = [](char value) { return ExprValue("\"char\"", std::string(1, value)); };
     std::vector<std::vector<ExprValue>> result;
-    result.reserve(keys.foreign.size() + keys.primary.size());
-    // Registered ordinary-table primary and foreign keys are local and
-    // non-inheritable. Column 19 (connoinherit) precedes conperiod.
-    for (const auto& [owner, identity] : keys.primary) {
-        const auto row = reader.readPrimary(owner, identity.index);
-        result.push_back({oid(identity.oid), ExprValue("name", row.name), oid(row.ownerNamespace), code('p'),
+    result.reserve(keys.foreign.size() + keys.primary.size() + keys.unique.size());
+    const auto appendKey = [&](Oid owner, Oid id, char kind, ExprValue index, const KeyDefinition& row) {
+        result.push_back({oid(id), ExprValue("name", row.name), oid(row.ownerNamespace), code(kind),
             boolean(row.deferrable), boolean(row.initiallyDeferred), boolean(true), boolean(true),
-            oid(owner), oid(0), oid(identity.index), oid(0), oid(0), code(' '), code(' '), code(' '),
+            oid(owner), oid(0), std::move(index), oid(0), oid(0), code(' '), code(' '), code(' '),
             boolean(true), ExprValue("smallint", "0"), boolean(true), boolean(false), array(row.numbers),
             ExprValue("smallint[]", "", true), ExprValue("oid[]", "", true), ExprValue("oid[]", "", true),
             ExprValue("oid[]", "", true), ExprValue("smallint[]", "", true)});
-    }
+    };
+    for (const auto& [owner, identity] : keys.primary)
+        appendKey(owner, identity.oid, 'p', oid(identity.index), reader.readPrimary(owner, identity.index));
+    // No separate pg_class identity exists for the implicit unique index yet.
+    for (const auto& entry : keys.unique)
+        appendKey(entry.first.first, entry.second.oid, 'u', ExprValue("oid", "", true), reader.readUnique(entry));
     for (const auto& entry : keys.foreign) {
         const auto& [owner, name] = entry.first;
         const auto& identity = entry.second;
@@ -2183,12 +2263,13 @@ std::optional<std::string> definition(const StorageEngine& engine, const std::st
     if (!fence.mayReadCurrentFiles)
         throw DbError("55P03", "constraint definition read conflicts with an active database writer");
     const auto keys = engine.catalogService().constraintIdentities(database, {}, {}, constraint);
-    if (keys.foreign.empty() && keys.primary.empty()) return {};
+    if (keys.foreign.empty() && keys.primary.empty() && keys.unique.empty()) return {};
     DefinitionReader reader(engine, database, keys);
-    if (!keys.primary.empty()) {
-        const auto& [owner, identity] = *keys.primary.begin();
-        const auto row = reader.readPrimary(owner, identity.index);
-        auto sql = "PRIMARY KEY (" + quotedColumns(row.columns) + ')';
+    if (!keys.primary.empty() || !keys.unique.empty()) {
+        const auto primary = keys.primary.begin();
+        const auto row = primary != keys.primary.end()
+            ? reader.readPrimary(primary->first, primary->second.index) : reader.readUnique(*keys.unique.begin());
+        auto sql = (keys.primary.empty() ? "UNIQUE (" : "PRIMARY KEY (") + quotedColumns(row.columns) + ')';
         if (row.deferrable) sql += " DEFERRABLE";
         if (row.initiallyDeferred) sql += " INITIALLY DEFERRED";
         return sql;

@@ -14,6 +14,7 @@ inline constexpr Oid relationOid = 2606;
 inline constexpr char name[] = "pg_constraint";
 inline constexpr char version[] = "DBMS_FOREIGN_KEY_CATALOG1\n";
 inline constexpr char primaryKeyVersion[] = "DBMS_PRIMARY_KEY_CATALOG1\n";
+inline constexpr char uniqueKeyVersion[] = "DBMS_UNIQUE_KEY_CATALOG1\n";
 inline constexpr int16_t oidAttribute = 1;
 inline constexpr int16_t ownerAttribute = 9;
 inline constexpr int16_t referencedAttribute = 13;

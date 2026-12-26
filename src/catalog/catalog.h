@@ -305,9 +305,19 @@ public:
         Oid index;
     };
     using PrimaryKeyIdentities = std::map<Oid, PrimaryKeyIdentity>;
+    // Inline UNIQUE flags have no stored name. Bind the generated name to
+    // the durable attribute number so column and table renames preserve it.
+    struct UniqueKeyIdentity {
+        Oid oid;
+        int16_t inlineAttribute; // zero for definitions in uniqueConstraints
+    };
+    using UniqueKeyIdentities = std::map<std::pair<Oid, std::string>, UniqueKeyIdentity>;
+    void reconcileUniqueKeyIdentities(Oid relation, const std::map<std::string, int16_t>& definitions,
+        const std::optional<std::pair<std::string, std::string>>& rename = {});
     struct ConstraintIdentities {
         ForeignKeyIdentities foreign;
         PrimaryKeyIdentities primary;
+        UniqueKeyIdentities unique;
         std::map<Oid, Oid> referencedPrimaryIndexes;
     };
     void ensurePrimaryKeyIdentity(Oid relation, Oid index);
@@ -470,6 +480,7 @@ private:
     std::vector<PgAttrdefRow>    attrdefs_;
     ForeignKeyIdentities        foreignKeys_;
     PrimaryKeyIdentities        primaryKeys_;
+    UniqueKeyIdentities         uniqueKeys_;
     std::vector<PgAuthIdRow>     authIds_;
     std::vector<PgAuthMembersRow> authMembers_;
     std::vector<PgDescriptionRow> descriptions_;

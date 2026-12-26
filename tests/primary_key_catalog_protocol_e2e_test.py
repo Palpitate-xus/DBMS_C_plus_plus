@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Verify the primary key constraint's own identity and its backing index."""
+"""Verify primary and unique constraint identities over the PostgreSQL wire."""
 
 import struct
 
 from compat.numeric_type_review import Review
-from pg_foreign_key_catalog_protocol_e2e_test import assert_definition, catalog_oid, relation_oid
+from pg_foreign_key_catalog_protocol_e2e_test import assert_definition, catalog_oid, relation_oid, value
 from primary_index_catalog_protocol_e2e_test import INDEX, TABLE, setup
 from session_setting_functions_protocol_e2e_test import Wire
 
@@ -36,7 +36,7 @@ def check_primary(wire, constraint, owner, index, name, keys, ready=b"I"):
     assert wire.client.row_description_fields(frames)[3] == (b"conindid", 2606, 11, 26, 4, -1, 0), frames
 
 
-def binary_primary(wire, constraint, index):
+def binary_key(wire, constraint, index):
     sql = "SELECT conindid,conkey,confkey FROM pg_catalog.pg_constraint WHERE oid=$1"
     frames = wire.exchange(wire.parse(sql, oids=(26,)) + wire.bind(arguments=(constraint.encode(),), result_format=1) +
                            wire.describe_portal() + wire.execute() + wire.packet(b"S"))
@@ -45,7 +45,73 @@ def binary_primary(wire, constraint, index):
         (b"conindid", 2606, 11, 26, 4, -1, 1), (b"conkey", 2606, 21, 1005, -1, -1, 1),
         (b"confkey", 2606, 22, 1005, -1, -1, 1)], frames
     key = struct.pack("!IIIII", 1, 0, 21, 2, 1) + struct.pack("!IhIh", 2, 2, 2, 1)
-    assert wire.client.data_row_values(frames) == [[struct.pack("!I", int(index)), key, None]], frames
+    backing = struct.pack("!I", int(index)) if index else None
+    assert wire.client.data_row_values(frames) == [[backing, key, None]], frames
+
+
+def unique_constraints(review):
+    wire = Wire(review.client, review.sock)
+    wire.command("CREATE SCHEMA uq_catalog", "CREATE SCHEMA")
+    wire.command('CREATE TABLE uq_catalog.items(a int, b int, c int UNIQUE, d int CONSTRAINT label UNIQUE, '
+                 'CONSTRAINT "pair,key" UNIQUE (b,a) DEFERRABLE INITIALLY DEFERRED)', "CREATE TABLE")
+    wire.command("ALTER TABLE uq_catalog.items ADD UNIQUE (d,a)", "ALTER TABLE")
+    owner = relation_oid(wire, "uq_catalog.items")
+    names = ["items_c_key", "items_d_a_key", "label", "pair,key"]
+    ids = [catalog_oid(wire, owner, name) for name in names]
+    assert len(set(ids + [owner])) == 5
+    sql = ("SELECT conname,contype,condeferrable,condeferred,conenforced,convalidated,conkey,confkey,"
+           "connoinherit FROM pg_catalog.pg_constraint "
+           f"WHERE conrelid='{owner}' AND confrelid=0 AND contype='u' ORDER BY conname")
+    fields = [("conname", 19), ("contype", 18), ("condeferrable", 16), ("condeferred", 16),
+              ("conenforced", 16), ("convalidated", 16), ("conkey", 1005), ("confkey", 1005), ("connoinherit", 16)]
+    expected = [(name, "u", flag, flag, "t", "t", key, None, "t")
+                for name, flag, key in zip(names, "ffft", ["{3}", "{4,1}", "{4}", "{2,1}"])]
+    for mode in (wire, Wire(wire.client, wire.sock, extended=True)):
+        mode.query(sql, rows=expected, fields=fields, tag="SELECT 4")
+        for oid, definition in zip(ids, ["UNIQUE (c)", "UNIQUE (d, a)", "UNIQUE (d)",
+                                         "UNIQUE (b, a) DEFERRABLE INITIALLY DEFERRED"]):
+            assert_definition(mode, oid, definition)
+    # The local catalog does not yet expose an implicit UNIQUE index OID.
+    backing = None if review.server else value(wire, f"SELECT conindid FROM pg_constraint WHERE oid='{ids[-1]}'")
+    binary_key(wire, ids[-1], backing)
+    wire.command('ALTER TABLE uq_catalog.items RENAME CONSTRAINT "pair,key" TO pair_new', "ALTER TABLE")
+    wire.command("ALTER TABLE uq_catalog.items RENAME COLUMN c TO code", "ALTER TABLE")
+    wire.command("ALTER TABLE uq_catalog.items RENAME COLUMN b TO region", "ALTER TABLE")
+    wire.command("ALTER TABLE uq_catalog.items RENAME TO moved", "ALTER TABLE")
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("ALTER TABLE uq_catalog.moved DROP CONSTRAINT pair_new", "ALTER TABLE", b"T")
+    wire.query(PRIMARY_SQL.format(key=ids[-1]), fields=PRIMARY_FIELDS, tag="SELECT 0", ready=b"T")
+    if review.server:
+        review.runner.restart_ours_after_crash(review.server, review.client)
+        wire = Wire(review.client, review.server["sock"])
+    else:
+        wire.command("ROLLBACK", "ROLLBACK")
+    assert [catalog_oid(wire, owner, name) for name in names[:-1] + ["pair_new"]] == ids
+    assert_definition(wire, ids[0], "UNIQUE (code)")
+    assert_definition(wire, ids[-1], "UNIQUE (region, a) DEFERRABLE INITIALLY DEFERRED")
+    wire.command("ALTER TABLE uq_catalog.moved DROP CONSTRAINT pair_new", "ALTER TABLE")
+    wire.command("ALTER TABLE uq_catalog.moved ADD CONSTRAINT pair_new UNIQUE (region,a)", "ALTER TABLE")
+    replacement = catalog_oid(wire, owner, "pair_new")
+    assert replacement not in ids
+    assert_definition(wire, replacement, "UNIQUE (region, a)")
+    wire.query(PRIMARY_SQL.format(key=ids[-1]), fields=PRIMARY_FIELDS, tag="SELECT 0")
+    wire.command("DROP TABLE uq_catalog.moved", "DROP TABLE")
+    wire.query(sql, fields=fields, tag="SELECT 0")
+
+    # Removing an unrelated column shifts physical positions, not attnums.
+    wire.command("CREATE TABLE uq_catalog.shift(x int, y int UNIQUE, z int, UNIQUE(z,y))", "CREATE TABLE")
+    wire.command("ALTER TABLE uq_catalog.shift DROP COLUMN x", "ALTER TABLE")
+    wire.command("ALTER TABLE uq_catalog.shift RENAME COLUMN y TO renamed", "ALTER TABLE")
+    wire.command("ALTER TABLE uq_catalog.shift ADD UNIQUE(z)", "ALTER TABLE")
+    wire.command("ALTER TABLE uq_catalog.shift ADD COLUMN extra int UNIQUE", "ALTER TABLE")
+    wire.command("CREATE UNIQUE INDEX independent ON uq_catalog.shift(z,extra)", "CREATE INDEX")
+    wire.query("SELECT conname,conkey,pg_get_constraintdef(oid) FROM pg_constraint "
+               "WHERE conrelid='uq_catalog.shift'::regclass::oid AND contype='u' ORDER BY conname",
+               rows=[("shift_extra_key", "{4}", "UNIQUE (extra)"), ("shift_y_key", "{2}", "UNIQUE (renamed)"),
+                     ("shift_z_key", "{3}", "UNIQUE (z)"), ("shift_z_y_key", "{3,2}", "UNIQUE (z, renamed)")],
+               tag="SELECT 4")
+    wire.command("DROP TABLE uq_catalog.shift", "DROP TABLE")
+    wire.command("DROP SCHEMA uq_catalog", "DROP SCHEMA")
 
 
 def main():
@@ -64,7 +130,7 @@ def main():
                        rows=[("accounts_key", "t", "t", "f", "t",
                               f"CREATE UNIQUE INDEX accounts_key ON {TABLE} USING btree (b, a)",
                               "PRIMARY KEY (b, a)", "p", "f", "f", "f", "0", "f")])
-        binary_primary(wire, constraint, index)
+        binary_key(wire, constraint, index)
 
         wire.command("CREATE TABLE pk_catalog.child(a integer, b integer, "
                      f"CONSTRAINT child_key FOREIGN KEY (a,b) REFERENCES {TABLE}(a,b))", "CREATE TABLE")
@@ -102,6 +168,7 @@ def main():
 
         wire.command(f"DROP TABLE {moved}", "DROP TABLE")
         wire.query(PRIMARY_SQL.format(key=rebuilt), fields=PRIMARY_FIELDS, tag="SELECT 0")
+        unique_constraints(review)
         print("PRIMARY_KEY_CATALOG_COMPLETE", flush=True)
     finally:
         review.close()
