@@ -352,6 +352,48 @@ def check_multiple_insert_keys(w, peer):
     w.query("SELECT t FROM mixed_u", rows=[("x",)])
 
 
+def check_wide_insert_keys(w, peer):
+    from incoming_foreign_key_lock_protocol_e2e_test import wait_then
+
+    columns = ",".join(f"k{i} int CONSTRAINT key_{i} UNIQUE" for i in range(1, 43))
+    w.command(f"CREATE TABLE wide_u(id int PRIMARY KEY,{columns})", "CREATE TABLE")
+
+    def insert(row, overrides=None):
+        overrides = overrides or {}
+        data = ",".join(str(overrides.get(i, row)) for i in range(1, 43))
+        return f"INSERT INTO wide_u VALUES ({row},{data})"
+
+    w.command(insert(1), "INSERT 0 1")
+    for pos in (1, 8, 9, 40, 41, 42):
+        w.query(insert(2, {pos: 1}), tag=None, state="23505")
+    w.command(insert(2, {1: "NULL", 9: "NULL"}), "INSERT 0 1")
+    w.query(insert(3, {1: "NULL", 9: "NULL", 42: 2}), tag=None, state="23505")
+
+    # A busy key must not hide an earlier duplicate in a different group.
+    peer.command("SET lock_timeout='500ms'", "SET")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command(insert(3), "INSERT 0 1", b"T")
+    for pos in (1, 8, 9, 40):
+        peer.query(insert(4, {pos: 1, 42: 3}), tag=None, state="23505")
+    peer.query(insert(4, {42: 3}), tag=None, state="55P03")
+    peer.command("SET lock_timeout='5s'", "SET")
+    wait_then(w, peer, insert(4, {42: 3}), "ROLLBACK", tag="INSERT 0 1")
+
+    # While the peer waits for an early key, move the conflict to the last
+    # group. The peer must see the committed change before accepting its row.
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command(insert(5), "INSERT 0 1", b"T")
+    sql = insert(6, {8: 5})
+    peer.sock.sendall(peer.packet(b"Q", sql.encode() + b"\0"))
+    assert not select.select([peer.sock], [], [], 0.15)[0], sql
+    w.command("UPDATE wide_u SET k8=50, k42=6 WHERE id=5", "UPDATE 1", b"T")
+    w.command("COMMIT", "COMMIT")
+    peer.check(sql, peer.client.read_until_ready(peer.sock), tag=None, state="23505")
+    peer.command("RESET lock_timeout", "RESET")
+    w.query("SELECT id,k8,k42 FROM wide_u ORDER BY id", tag="SELECT 4",
+            rows=[("1", "1", "1"), ("2", "2", "2"), ("4", "4", "3"), ("5", "50", "6")])
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -465,6 +507,7 @@ def main():
             check_concurrent_key_reuse(client, runner, sock, peer)
             check_concurrent_immediate_unique_keys(client, runner, sock, peer)
             check_multiple_insert_keys(Wire(client, sock), Wire(client, peer))
+            check_wide_insert_keys(Wire(client, sock), Wire(client, peer))
         print("[UNIQUE UPDATE BATCH PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

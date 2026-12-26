@@ -37172,6 +37172,11 @@ DBStatus StorageEngine::insertInternal(
             (tbl.uniqueConstraints.size() > 1 ||
              tbl.uniqueConstraints.size() + std::count_if(tbl.cols.begin(), tbl.cols.end(),
                 [](const Column& column) { return column.isUnique; }) > 1);
+        // Limit speculative key locks when an early duplicate could reject
+        // the row. Grow the groups geometrically so successful inserts do not
+        // scan once per key. The page count is only a cost estimate: never
+        // use it to limit the visibility scan or carry a page across a wait.
+        size_t groupLimit = 8;
         const auto validateUnique = [&](const std::vector<size_t>& columns,
                                         std::vector<std::string> values) -> DBStatus {
             if (!combineKeys) return checkUniqueKey(columns, values);
@@ -37184,6 +37189,16 @@ DBStatus StorageEngine::insertInternal(
                     return status == DBStatus::OK ? checkUniqueKey(columns, values) : status;
                 }
                 fields.push_back(*field);
+            }
+            if (pending.size() == groupLimit) {
+                // A second scan of a large heap can cost more page locks than
+                // the key locks saved by stopping at the end of this group.
+                const auto* heap = getPageAllocator(dbname, tablename);
+                if (heap && heap->numPages() <= groupLimit) {
+                    const auto status = flushUniqueKeys();
+                    if (status != DBStatus::OK) return status;
+                }
+                groupLimit *= 4;
             }
             pending.push_back({columns, std::move(values), std::move(fields), {}});
             return DBStatus::OK;
