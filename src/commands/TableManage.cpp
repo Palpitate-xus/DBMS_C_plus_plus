@@ -37486,7 +37486,10 @@ DBStatus StorageEngine::insertInternal(
             referencedColumns.push_back(referencedColumn);
         }
         std::optional<ReadView> referenceView;
-        if (canDeferForeignKey(tbl, fk)) {
+        // Immediate references also need to survive until commit. Otherwise
+        // another transaction can remove the parent before this child is visible.
+        if (canDeferForeignKey(tbl, fk) ||
+            (transactionContext().inTransaction && fk.refTable != tablename)) {
             const auto status = lockConstraintKey(lockManager_, refTbl, referencedColumns,
                 [&](size_t index) -> const std::string& { return actualValues.at(fk.colNames[index]); }, false);
             if (status != DBStatus::OK) {
@@ -41508,7 +41511,168 @@ DBStatus StorageEngine::mutatePartitionRows(
     return DBStatus::OK;
 }
 
+// Only foreign key targets matter during discovery. A transaction snapshot
+// takes precedence over this cache. Revalidate every other physical schema
+// while the transaction holds the database metadata lock. A replacement can
+// preserve both file size and mtime, so also check device, inode and ctime.
+static DBStatus persistedForeignKeyMatch(const StorageEngine& engine,
+        const std::string& database, const std::string& name,
+        const std::string& target, bool& matches) {
+    struct Entry {
+        FileImageGeneration generation;
+        std::vector<std::string> targets;
+    };
+    thread_local std::unordered_map<std::string, Entry> recent;
+    if (!validStoredRelationName(name)) return DBStatus::CORRUPTED_DATA;
+    const auto path = (engine.dbPath(database) / (name + ".stc")).string();
+    struct stat status{};
+    if (::lstat(path.c_str(), &status) != 0)
+        return errno == ENOENT ? DBStatus::CORRUPTED_DATA : DBStatus::IO_ERROR;
+    if (!S_ISREG(status.st_mode)) return DBStatus::CORRUPTED_DATA;
+    const auto generation = FileImageGeneration::from(status);
+    const auto cached = recent.find(path);
+    if (cached != recent.end() && cached->second.generation == generation) {
+        const auto& targets = cached->second.targets;
+        matches = std::find(targets.begin(), targets.end(), target) != targets.end();
+        return DBStatus::OK;
+    }
+    Entry entry{generation, {}};
+    try {
+        const auto schema = engine.readPersistedSchemaForCatalog(database, name);
+        if (!schema) return DBStatus::CORRUPTED_DATA;
+        matches = false;
+        for (const auto& fk : schema->fks) {
+            entry.targets.push_back(fk.refTable);
+            matches |= fk.refTable == target;
+        }
+    } catch (const DbError& error) {
+        if (error.sqlState() == "XX001") return DBStatus::CORRUPTED_DATA;
+        if (error.sqlState() == "58030") return DBStatus::IO_ERROR;
+        throw;
+    }
+    if (::lstat(path.c_str(), &status) != 0 || !(generation == FileImageGeneration::from(status)))
+        return DBStatus::IO_ERROR;
+    // Retain only bounded lists of names, never column layouts or row data.
+    if (recent.size() >= 1024 && cached == recent.end()) recent.clear();
+    recent.insert_or_assign(path, std::move(entry));
+    return DBStatus::OK;
+}
+
+namespace {
+// The generic comparator also covers domains, composite keys, collations
+// and non-integer storage. Only use raw comparisons for signed SQL integers.
+std::optional<StoredIntegerField> incomingIntegerField(const TableSchema& table, size_t ordinal) {
+    const auto& column = table.cols[ordinal];
+    if (table.formatVersion != DATA_FILE_FORMAT_VERSION || column.isUnsigned ||
+        column.isArray || column.generatedKind || !column.domainName.empty() ||
+        !isIntegerStorageType(column.dataType) || !columnUsesBinaryCollation(column)) return {};
+    return storedSignedIntegerField(table, ordinal, ExprHelper::canonicalResultTypeName(column.dataType));
+}
+
+struct IncomingIntegerKeys {
+    StoredIntegerField parent;
+    StoredIntegerField child;
+    size_t ordinal;
+    std::vector<int64_t> keys;
+};
+
+std::optional<IncomingIntegerKeys> incomingIntegerKeys(const TableSchema& parent,
+        const TableSchema& child, const ValidatedForeignKeyDefinition& definition, size_t count) {
+    if (definition.localColumnIndices.size() != 1) return {};
+    const size_t ordinal = definition.localColumnIndices.front();
+    const auto from = incomingIntegerField(parent, definition.referencedColumnIndices.front());
+    const auto to = incomingIntegerField(child, ordinal);
+    if (!from || !to) return {};
+    const auto* session = currentSession();
+    const size_t kb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const size_t budget = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
+    if (count > budget / sizeof(int64_t)) return {};
+    IncomingIntegerKeys result{*from, *to, ordinal, {}};
+    result.keys.reserve(count);
+    return result;
+}
+
+// Probe only for a positive witness under the post-lock snapshot. A
+// primary key identifies at most one child. One secondary hit can prove a
+// violation but cannot identify all rows that need a referential action.
+std::optional<int64_t> incomingIndexHit(StorageEngine& storage, const std::string& database,
+        const TableSchema& child, size_t ordinal, int64_t key, const StorageEngine::ReadView& view,
+        const std::string& action) {
+    if (!child.physicalRelationId || child.partitionType != TableSchema::PartitionType::None ||
+        child.rowLevelSecurity || storage.getIsolationLevel() == IsolationLevel::SERIALIZABLE)
+        return {};
+    const auto& name = child.tablename;
+    const auto& column = child.cols[ordinal].dataName;
+    const bool primary = signedIntegerPrimaryKeyColumn(child) == ordinal;
+    if (!primary) {
+        if (action != "restrict" && action != "noaction") return {};
+        const auto indexes = storage.getIndexMetadata(database, name);
+        if (std::none_of(indexes.begin(), indexes.end(), [&](const auto& index) {
+                return index.name == column && !index.isExpression && index.whereCondition.empty();
+            })) return {};
+    }
+    auto* tree = primary ? storage.getPKIndex(database, name)
+                         : storage.getSecondaryIndex(database, name, column);
+    if (!tree) return {};
+    const auto value = std::to_string(key);
+    const auto encoded = primary ? value : child.columnIndexKey(column, value);
+    int64_t rid = 0;
+    if (encoded.empty() || tree->searchChecked(encoded, rid) != BPTree::SearchResult::Found)
+        return {};
+    auto* heap = storage.getPageAllocator(database, name);
+    uint32_t page;
+    uint16_t slot;
+    StorageEngine::decodeRid(rid, page, slot);
+    if (!heap || !page || page >= heap->numPages() || StorageEngine::encodeRid(page, slot) != rid)
+        return {};
+    IntegerIndexHeapReader reader(storage.getLockManager(), *heap, database, child, view, ordinal);
+    std::string row;
+    std::vector<bool> nulls(child.len(), false);
+    if (!reader.read(page, slot, key, IntegerIndexHeapReader::Retain::None, row, nulls))
+        return {};
+    recordTableScan(database, name, 1, true, false);
+    return rid;
+}
+
+bool scanIncomingReferences(StorageEngine& storage, const std::string& database,
+        const TableSchema& child, std::optional<IncomingIntegerKeys>& integers,
+        const StorageEngine::ReadView* explicitView, bool self, const std::string& action,
+        const std::function<bool(int64_t, const std::string&)>& matches,
+        const std::function<void(int64_t)>& accept) {
+    if (integers) {
+        auto& keys = integers->keys;
+        if (keys.empty()) return true;
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        if (!self && explicitView && keys.size() == 1) {
+            if (const auto rid = incomingIndexHit(storage, database, child, integers->ordinal,
+                                                 keys.front(), *explicitView, action)) {
+                accept(*rid);
+                return true;
+            }
+        }
+    }
+    // A missing, stale or incomplete index entry does not disprove a reference.
+    return storage.forEachRow(database, child.tablename,
+        [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
+            const int64_t rid = StorageEngine::encodeRid(page, slot);
+            if (integers) {
+                if (const auto value = integers->child.read({data, length})) {
+                    const auto& keys = integers->keys;
+                    if (std::binary_search(keys.begin(), keys.end(), *value) &&
+                        (!child.cols[integers->ordinal].isNull || !detail::storedRowColumnIsNull(
+                            storage, database, child.tablename, child, rid, integers->ordinal)))
+                        accept(rid);
+                    return;
+                }
+            }
+            if (matches(rid, std::string(data, length))) accept(rid);
+        }, explicitView);
+}
+} // namespace
+
 struct IncomingForeignKeyTables {
+    DBStatus status = DBStatus::OK;
     std::vector<std::string> inspect;
     std::set<std::string> lock;
 };
@@ -41549,8 +41713,16 @@ static IncomingForeignKeyTables findIncomingForeignKeyTables(
         const auto& name = names[i];
         if (!frozenDefinitions && name == targetName) continue;
         auto hasReference = frozenDefinitions ? cachedMatches[i] : std::optional<bool>{};
-        if (!hasReference.has_value())
-            hasReference = referencesTarget(storage.getTableSchema(database, name));
+        if (!hasReference.has_value()) {
+            if (frozenDefinitions) {
+                bool matches = false;
+                result.status = persistedForeignKeyMatch(storage, database, name, targetName, matches);
+                if (result.status != DBStatus::OK) return result;
+                hasReference = matches;
+            } else {
+                hasReference = referencesTarget(storage.getTableSchema(database, name));
+            }
+        }
         if (!*hasReference) continue;
         if (frozenDefinitions) result.inspect.push_back(name);
         if (name != targetName) result.lock.insert(name);
@@ -41865,6 +42037,10 @@ DBStatus StorageEngine::removeInternal(
         if (toDelete.empty()) return DBStatus::OK;
         const auto candidates = findIncomingForeignKeyTables(
             *this, dbname, tablename, tbl, context, catalogSnapshotMutex_);
+        if (candidates.status != DBStatus::OK) {
+            lockManager_.unlock(tablename);
+            return candidates.status;
+        }
         // Only the FK consumer needs this preliminary image. The regular
         // write still reads the locked versions below, after any cascade.
         if (!candidates.inspect.empty() || !candidates.lock.empty()) {
@@ -41946,8 +42122,9 @@ DBStatus StorageEngine::removeInternal(
                             break;
                         }
                         const bool guarded = fk.onDelete == "noaction" && canDeferForeignKey(otherTbl, fk);
+                        const bool lockKey = guarded || (context.inTransaction && otherTable != tablename);
                         const bool deferred = guarded && isConstraintCurrentlyDeferred(dbname, otherTable, fk.name);
-                        if (guarded) {
+                        if (lockKey) {
                             for (const auto& deleted : deletedReferencedRows) {
                                 BufferedNullRowBinding binding(tbl, deleted.nullColumns);
                                 std::vector<std::string> values;
@@ -41972,10 +42149,18 @@ DBStatus StorageEngine::removeInternal(
                         if (deferred) continue;
 
                         std::optional<ReadView> referenceView;
-                        if (guarded) referenceView = foreignKeyReadView();
-                        if (!forEachRow(dbname, otherTable, [&](uint32_t opid, uint16_t osid, const char* data, size_t len) {
-                            const std::string row(data, len);
-                            const int64_t orid = encodeRid(opid, osid);
+                        if (lockKey) referenceView = foreignKeyReadView();
+                        auto integers = incomingIntegerKeys(tbl, otherTbl, definition, deletedReferencedRows.size());
+                        if (integers) {
+                            const auto column = referencedColumnIndices.front();
+                            for (const auto& deleted : deletedReferencedRows) {
+                                if (column < deleted.nullColumns.size() && deleted.nullColumns[column]) continue;
+                                const auto key = integers->parent.read(deleted.row);
+                                if (!key) { integers.reset(); break; }
+                                integers->keys.push_back(*key);
+                            }
+                        }
+                        const auto matches = [&](int64_t orid, const std::string& row) {
                             bool matched = false;
                             for (const auto& deleted : deletedReferencedRows) {
                                 bool allMatch = true;
@@ -42016,23 +42201,27 @@ DBStatus StorageEngine::removeInternal(
                                 }
                                 if (allMatch) { matched = true; break; }
                             }
-                            if (matched) {
-                                // A self-referencing row selected by this same
-                                // DELETE disappears with its referenced row;
-                                // it cannot leave a dangling reference.
-                                if (otherTable == tablename &&
-                                    toDelete.count(orid) != 0) {
-                                    return;
-                                }
-                                if (fk.onDelete == "cascade") {
-                                    cascadeActions.push_back({otherTable, orid});
-                                } else if (fk.onDelete == "setnull") {
-                                    setNullActions.push_back({otherTable, orid, fkColIndices});
-                                } else {
-                                    restrictTables.insert(otherTable);
-                                }
+                            return matched;
+                        };
+                        const auto accept = [&](int64_t orid) {
+                            // A self-referencing row selected by this same
+                            // DELETE disappears with its referenced row;
+                            // it cannot leave a dangling reference.
+                            if (otherTable == tablename &&
+                                toDelete.count(orid) != 0) {
+                                return;
                             }
-                        }, referenceView ? &*referenceView : nullptr)) {
+                            if (fk.onDelete == "cascade") {
+                                cascadeActions.push_back({otherTable, orid});
+                            } else if (fk.onDelete == "setnull") {
+                                setNullActions.push_back({otherTable, orid, fkColIndices});
+                            } else {
+                                restrictTables.insert(otherTable);
+                            }
+                        };
+                        if (!scanIncomingReferences(*this, dbname, otherTbl, integers,
+                                referenceView ? &*referenceView : nullptr, otherTable == tablename,
+                                fk.onDelete, matches, accept)) {
                             dependencyScanStatus = DBStatus::IO_ERROR;
                             break;
                         }
@@ -45114,7 +45303,8 @@ DBStatus StorageEngine::updateInternal(
                     continue;
                 }
                 std::optional<ReadView> referenceView;
-                if (canDeferForeignKey(tbl, foreignKey)) {
+                if (canDeferForeignKey(tbl, foreignKey) ||
+                    (transactionContext().inTransaction && foreignKey.refTable != tablename)) {
                     const auto status = lockConstraintKey(lockManager_, referenced, referencedColumns,
                         [&](size_t index) -> const std::string& { return localValues[index]; }, false);
                     if (status != DBStatus::OK) {
@@ -45599,6 +45789,10 @@ DBStatus StorageEngine::updateInternal(
                 DBStatus dependencyScanStatus = DBStatus::OK;
                 const auto candidates = findIncomingForeignKeyTables(
                     *this, dbname, tablename, tbl, context, catalogSnapshotMutex_);
+                if (candidates.status != DBStatus::OK) {
+                    lockManager_.unlock(tablename);
+                    return candidates.status;
+                }
                 sortedTables.assign(candidates.lock.begin(), candidates.lock.end());
                 for (const auto& tableName : sortedTables) {
                     if (!lockDataRelation(dbname, tableName, LockManager::LockMode::IntentExclusive)) {
@@ -45673,7 +45867,8 @@ DBStatus StorageEngine::updateInternal(
                             break;
                         }
                         const bool guarded = fk.onUpdate == "noaction" && canDeferForeignKey(otherTbl, fk);
-                        if (guarded) {
+                        const bool lockKey = guarded || (context.inTransaction && otherTable != tablename);
+                        if (lockKey) {
                             dependencyScanStatus = lockConstraintKey(lockManager_, tbl, referencedColumnIndices,
                                 [&](size_t index) -> const std::string& { return oldReferencedValues[index]; }, true);
                             if (dependencyScanStatus != DBStatus::OK) break;
@@ -45691,10 +45886,14 @@ DBStatus StorageEngine::updateInternal(
                         }
 
                         std::optional<ReadView> referenceView;
-                        if (guarded) referenceView = foreignKeyReadView();
-                        if (!forEachRow(dbname, otherTable, [&](uint32_t opid, uint16_t osid, const char* data, size_t len) {
-                            const std::string oRow(data, len);
-                            const int64_t orid = encodeRid(opid, osid);
+                        if (lockKey) referenceView = foreignKeyReadView();
+                        auto integers = incomingIntegerKeys(tbl, otherTbl, definition, 1);
+                        if (integers) {
+                            const auto key = parseStoredInteger(oldReferencedValues.front());
+                            if (key) integers->keys.push_back(*key);
+                            else integers.reset();
+                        }
+                        const auto matches = [&](int64_t orid, const std::string& oRow) {
                             bool matched = true;
                             for (size_t valueIndex = 0;
                                  valueIndex < fkColIndices.size();
@@ -45719,45 +45918,49 @@ DBStatus StorageEngine::updateInternal(
                                     break;
                                 }
                             }
-                            if (matched) {
-                                // The active parent RID's self-reference was
-                                // folded into rowValues before validation.
-                                if (otherTable == tablename && orid == rid) {
-                                    return;
-                                }
-                                if (fk.onUpdate == "cascade") {
-                                    UpdateCascadeAction ca;
-                                    ca.table = otherTable;
-                                    ca.rid = orid;
-                                    for (size_t valueIndex = 0;
-                                         valueIndex < fk.colNames.size();
-                                         ++valueIndex) {
-                                        const size_t referencedColumnIndex =
-                                            referencedColumnIndices[
-                                                valueIndex];
-                                        if (newColumnIsNull(
-                                                referencedColumnIndex)) {
-                                            ca.newFkVals[
-                                                fk.colNames[valueIndex]] =
-                                                std::nullopt;
-                                        } else {
-                                            ca.newFkVals[
-                                                fk.colNames[valueIndex]] =
-                                                valueFromRowMap(
-                                                    rowValues,
-                                                    tbl.cols[
-                                                        referencedColumnIndex]
-                                                        .dataName);
-                                        }
-                                    }
-                                    if (!ca.newFkVals.empty()) updateCascadeActions.push_back(std::move(ca));
-                                } else if (fk.onUpdate == "setnull") {
-                                    updateSetNullActions.push_back({otherTable, orid, fkColIndices});
-                                } else {
-                                    restrictTables.insert(otherTable);
-                                }
+                            return matched;
+                        };
+                        const auto accept = [&](int64_t orid) {
+                            // The active parent RID's self-reference was
+                            // folded into rowValues before validation.
+                            if (otherTable == tablename && orid == rid) {
+                                return;
                             }
-                        }, referenceView ? &*referenceView : nullptr)) {
+                            if (fk.onUpdate == "cascade") {
+                                UpdateCascadeAction ca;
+                                ca.table = otherTable;
+                                ca.rid = orid;
+                                for (size_t valueIndex = 0;
+                                     valueIndex < fk.colNames.size();
+                                     ++valueIndex) {
+                                    const size_t referencedColumnIndex =
+                                        referencedColumnIndices[
+                                            valueIndex];
+                                    if (newColumnIsNull(
+                                            referencedColumnIndex)) {
+                                        ca.newFkVals[
+                                            fk.colNames[valueIndex]] =
+                                            std::nullopt;
+                                    } else {
+                                        ca.newFkVals[
+                                            fk.colNames[valueIndex]] =
+                                            valueFromRowMap(
+                                                rowValues,
+                                                tbl.cols[
+                                                    referencedColumnIndex]
+                                                    .dataName);
+                                    }
+                                }
+                                if (!ca.newFkVals.empty()) updateCascadeActions.push_back(std::move(ca));
+                            } else if (fk.onUpdate == "setnull") {
+                                updateSetNullActions.push_back({otherTable, orid, fkColIndices});
+                            } else {
+                                restrictTables.insert(otherTable);
+                            }
+                        };
+                        if (!scanIncomingReferences(*this, dbname, otherTbl, integers,
+                                referenceView ? &*referenceView : nullptr, otherTable == tablename,
+                                fk.onUpdate, matches, accept)) {
                             dependencyScanStatus = DBStatus::IO_ERROR;
                             break;
                         }
