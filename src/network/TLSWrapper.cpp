@@ -3,11 +3,19 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <cstdint>
 #include <fcntl.h>
 #include <limits>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+// Match the OpenSSL 1.1+ socket BIO API without exposing it to plain TCP builds.
+extern "C" {
+    struct bio_st;
+    bio_st* SSL_get_rbio(const SSL* ssl);
+    std::uint64_t BIO_number_read(bio_st* bio);
+}
 
 namespace dbms {
 
@@ -207,7 +215,10 @@ SocketReadResult SecureSocket::recvSomeUntil(
     } restore{fd, oldFlags, restoreBlocking};
 
     short waitEvents = POLLIN;
-    bool tlsReadReady = false;
+    // The first SSL_read can consume an already queued record prefix and
+    // still return WANT_READ. No poll event will report those bytes again.
+    auto* input = useTLS ? SSL_get_rbio(ssl) : nullptr;
+    const auto bytesAtStart = input ? BIO_number_read(input) : 0;
     while (true) {
         if (interrupted && interrupted())
             return SocketReadResult::Interrupted;
@@ -226,8 +237,6 @@ SocketReadResult SecureSocket::recvSomeUntil(
                 return SocketReadResult::Data;
             }
             const int sslError = SSL_get_error(ssl, count);
-            if (tlsReadReady) transportProgress = true;
-            tlsReadReady = false;
             if (sslError == SSL_ERROR_WANT_READ) {
                 waitEvents = POLLIN;
             } else if (sslError == SSL_ERROR_WANT_WRITE) {
@@ -239,6 +248,8 @@ SocketReadResult SecureSocket::recvSomeUntil(
             } else {
                 return SocketReadResult::Error;
             }
+            if (input && BIO_number_read(input) != bytesAtStart)
+                transportProgress = true;
         } else {
             const ssize_t count = ::recv(
                 fd, buf, len, MSG_DONTWAIT);
@@ -277,7 +288,6 @@ SocketReadResult SecureSocket::recvSomeUntil(
             return SocketReadResult::Error;
         if (useTLS && (waitEvents & POLLIN) != 0 &&
             (descriptor.revents & POLLIN) != 0) {
-            tlsReadReady = true;
             transportProgress = true;
         }
     }

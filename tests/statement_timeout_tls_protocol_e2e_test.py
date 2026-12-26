@@ -75,17 +75,21 @@ class MemoryBioSocket:
             except (ssl.SSLZeroReturnError, ssl.SSLEOFError):
                 return b""
 
-    def send_partial_tls_record(self, application_data, prefix_bytes):
+    def send_partial_tls_record(self, application_data, prefix_bytes, preceding_message=None):
         # Leave no unrelated ciphertext in the BIO, then encrypt a complete
         # PostgreSQL message but send only the TLS record header/prefix.
         self._flush()
+        preceding_record = b""
+        if preceding_message is not None:
+            assert self.tls.write(preceding_message) == len(preceding_message)
+            preceding_record = self.outgoing.read()
         view = memoryview(application_data)
         while view:
             count = self.tls.write(view)
             view = view[count:]
         encrypted = self.outgoing.read()
         assert len(encrypted) > prefix_bytes, len(encrypted)
-        self.raw.sendall(encrypted[:prefix_bytes])
+        self.raw.sendall(preceding_record + encrypted[:prefix_bytes])
 
 
 def load_protocol_client(root):
@@ -109,6 +113,11 @@ def main():
     if openssl is None:
         raise RuntimeError("TLS-enabled binary requires openssl for test certificates")
 
+    for prefix, queued in ((5, False), (1, True), (5, True), (8, True)):
+        exercise(client, openssl, prefix, queued)
+
+
+def exercise(client, openssl, prefix, queued):
     work_dir = tempfile.mkdtemp(prefix="dbms-tls-timeout-")
     process = None
     raw = None
@@ -187,19 +196,25 @@ def main():
         assert idle_elapsed < 3, f"idle TLS COPY timeout took {idle_elapsed:.3f}s"
 
         started = time.monotonic()
-        sock.sendall(client.typed(
-            b"Q", b"COPY tls_copy_timeout FROM STDIN\0"))
+        request = client.typed(b"Q", b"COPY tls_copy_timeout FROM STDIN\0")
+        row = client.typed(b"d", b"1\tpartial\n")
+        if queued:
+            # Queue both records in one write so the server can consume a
+            # prefix on its first SSL_read, before polling for readability.
+            sock.send_partial_tls_record(row, prefix, preceding_message=request)
+        else:
+            sock.sendall(request)
         kind, _ = client.read_message(sock)
         assert kind == b"G", kind
-        sock.send_partial_tls_record(
-            client.typed(b"d", b"1\tpartial\n"), prefix_bytes=5)
+        if not queued:
+            sock.send_partial_tls_record(row, prefix)
 
         kind, body = client.read_message(sock)
         elapsed = time.monotonic() - started
         assert kind == b"E" and b"C57014\0" in body, (kind, body)
         assert elapsed < 3, f"partial TLS record timeout took {elapsed:.3f}s"
         assert sock.recv(1) == b"", "partial TLS record must close the connection"
-        print("[STATEMENT TIMEOUT TLS E2E] partial TLS record timed out and closed")
+        print(f"[STATEMENT TIMEOUT TLS E2E] prefix={prefix} queued={queued} timed out and closed")
     finally:
         if raw is not None:
             raw.close()
