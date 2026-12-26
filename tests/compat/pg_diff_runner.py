@@ -538,59 +538,63 @@ def run_case(name, stmts, client, sock):
 
 def start_ours(client):
     work_dir = tempfile.mkdtemp(prefix="dbms-pgdiff-")
-    process = None
-    sock = None
+    server = {"dir": work_dir}
     try:
         os.mkdir(os.path.join(work_dir, "info"))
         open(os.path.join(work_dir, "info", "tlist.lst"), "wb").close()
         client.write_auth_catalog(work_dir, "alice", "secret")
         with open(os.path.join(work_dir, "pg_hba.conf"), "w", encoding="utf-8") as hba:
             hba.write("host all alice 127.0.0.1/32 scram-sha-256\n")
-        probe = socket.socket()
-        try:
-            probe.bind(("", 0))  # Match the server's INADDR_ANY bind.
-            port = probe.getsockname()[1]
-            # On Linux the server can bind its SO_REUSEADDR listener while
-            # this non-listening reservation is still held. Set the option
-            # only after exclusive allocation, so simultaneous probes cannot
-            # take the same port between selection and server startup.
-            if sys.platform.startswith("linux"):
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            else:
-                probe.close()
-                probe = None
-            process = subprocess.Popen(
-                [DBMS_MAIN, "--data-dir", work_dir,
-                 "--server", str(port), "--insecure"],
-                cwd=work_dir,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL)
-            deadline = time.monotonic() + max(20, wire_timeout())
-            while True:
-                try:
-                    sock = socket.create_connection(("127.0.0.1", port), timeout=wire_timeout())
-                    break
-                except OSError:
-                    if process.poll() is not None or time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
-        finally:
-            if probe is not None:
-                probe.close()
-        client.startup(sock, "alice", "info")
-        return {"process": process, "sock": sock, "dir": work_dir, "port": port}
+        launch_ours(server, client)
+        return server
     except BaseException:
-        if process is not None:
+        if server.get("process") is not None:
             try:
-                stop_ours({"process": process, "sock": sock, "dir": work_dir})
+                stop_ours(server)
             except Exception:
                 # Keep the startup exception as the primary failure.
                 shutil.rmtree(work_dir, ignore_errors=True)
         else:
-            if sock is not None:
-                sock.close()
             shutil.rmtree(work_dir, ignore_errors=True)
         raise
+
+
+def launch_ours(server, client):
+    """Start a stopped test database with a fresh port, including on restart."""
+    work_dir = server["dir"]
+    probe = socket.socket()
+    try:
+        probe.bind(("", 0))  # Match the server's INADDR_ANY bind.
+        port = probe.getsockname()[1]
+        # On Linux the server can bind its SO_REUSEADDR listener while
+        # this non-listening reservation is still held. Set the option
+        # only after exclusive allocation, so simultaneous probes cannot
+        # take the same port between selection and server startup.
+        if sys.platform.startswith("linux"):
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        else:
+            probe.close()
+            probe = None
+        server["port"] = port
+        server["process"] = subprocess.Popen(
+            [DBMS_MAIN, "--data-dir", work_dir,
+             "--server", str(port), "--insecure"],
+            cwd=work_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + max(20, wire_timeout())
+        while True:
+            try:
+                server["sock"] = socket.create_connection(("127.0.0.1", port), timeout=wire_timeout())
+                break
+            except OSError:
+                if server["process"].poll() is not None or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if probe is not None:
+            probe.close()
+    client.startup(server["sock"], "alice", "info")
 
 
 def stop_ours(server):

@@ -4,9 +4,6 @@
 import importlib.util
 import json
 from pathlib import Path
-import socket
-import subprocess
-import time
 from unittest import mock
 
 
@@ -49,19 +46,8 @@ def main():
         server["sock"] = None
         server["process"].terminate()
         assert server["process"].wait(timeout=20) == 0
-        server["process"] = subprocess.Popen(
-            [runner.DBMS_MAIN, "--data-dir", server["dir"], "--server", str(server["port"]), "--insecure"],
-            cwd=server["dir"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.monotonic() + 20
-        while True:
-            try:
-                server["sock"] = socket.create_connection(
-                    ("127.0.0.1", server["port"]), timeout=runner.wire_timeout())
-                break
-            except ConnectionRefusedError:
-                assert server["process"].poll() is None and time.monotonic() < deadline
-                time.sleep(0.05)
-        client.startup(server["sock"], "alice", "info")
+        # A concurrent test may already be listening on the previous port.
+        runner.launch_ours(server, client)
 
     def check_selected_statistics():
         table = "targeted_stats"
