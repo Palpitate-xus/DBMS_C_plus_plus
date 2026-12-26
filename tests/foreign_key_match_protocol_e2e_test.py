@@ -11,20 +11,23 @@ def reject(w, sql, state="23503", ready=b"I"):
 
 
 def describe_modes(w):
-    sql = ("SELECT conname,confmatchtype,pg_get_constraintdef(oid) AS def FROM pg_catalog.pg_constraint "
+    sql = ("SELECT conname,confmatchtype,connoinherit,pg_get_constraintdef(oid) AS def FROM pg_catalog.pg_constraint "
            "WHERE conname IN ('pair_pk','both_fk','some_fk','pending_fk') ORDER BY conname")
     base = "FOREIGN KEY (x, y) REFERENCES pairs(a, b)"
-    w.query(sql, tag="SELECT 4", fields=[("conname", 19), ("confmatchtype", 18), ("def", 25)],
-            rows=[("both_fk", "f", base + " MATCH FULL ON UPDATE CASCADE ON DELETE SET NULL (y)"),
-                  ("pair_pk", " ", "PRIMARY KEY (a, b)"),
-                  ("pending_fk", "f", base + " MATCH FULL DEFERRABLE INITIALLY DEFERRED"),
-                  ("some_fk", "s", base)])
-    sql = ("SELECT confmatchtype FROM pg_catalog.pg_constraint "
+    w.query(sql, tag="SELECT 4", fields=[("conname", 19), ("confmatchtype", 18), ("connoinherit", 16), ("def", 25)],
+            rows=[("both_fk", "f", "t", base + " MATCH FULL ON UPDATE CASCADE ON DELETE SET NULL (y)"),
+                  ("pair_pk", " ", "t", "PRIMARY KEY (a, b)"),
+                  ("pending_fk", "f", "t", base + " MATCH FULL DEFERRABLE INITIALLY DEFERRED"),
+                  ("some_fk", "s", "t", base)])
+    sql = ("SELECT confmatchtype,connoinherit,conperiod FROM pg_catalog.pg_constraint "
            "WHERE conname IN ('both_fk','pair_pk','some_fk') ORDER BY conname")
     frames = w.exchange(w.parse(sql) + w.bind(result_format=1) + w.describe_portal() + w.execute() + w.packet(b"S"))
     assert b"".join(kind for kind, _ in frames) == b"12TDDDCZ", frames
-    assert w.client.row_description_fields(frames) == [(b"confmatchtype", 2606, 16, 18, 1, -1, 1)], frames
-    assert w.client.data_row_values(frames) == [[b"f"], [b" "], [b"s"]], frames
+    assert w.client.row_description_fields(frames) == [
+        (b"confmatchtype", 2606, 16, 18, 1, -1, 1),
+        (b"connoinherit", 2606, 19, 16, 1, -1, 1),
+        (b"conperiod", 2606, 20, 16, 1, -1, 1)], frames
+    assert w.client.data_row_values(frames) == [[mode, b"\x01", b"\x00"] for mode in (b"f", b" ", b"s")], frames
 
 
 def definitions(w):

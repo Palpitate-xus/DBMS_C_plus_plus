@@ -33447,12 +33447,16 @@ TableSchema StorageEngine::getTableSchema(const std::string& dbname,
         tablename.empty() || !validStoredRelationName(tablename)) {
         return {};
     }
+    auto& txn = transactionContext();
     const auto withDomainIdentity = [&](TableSchema schema) {
         // Older schema formats may not contain domainName. Recover the logical
         // declaration from pg_attribute on cache hits as well as cold reads.
         if (schema.len() == 0 || !catalogService_) return schema;
         const auto domains = catalogService_->domainColumns(dbname, tablename);
+        bool plain = domains.empty();
         for (size_t i = 0; i < schema.len(); ++i) {
+            if (!schema.cols[i].domainName.empty() ||
+                schema.cols[i].defaultOrigin == Column::DefaultOrigin::Domain) plain = false;
             const auto domain = domains.find(schema.cols[i].dataName);
             if (domain != domains.end()) schema.cols[i].domainName = domain->second;
             if (schema.cols[i].defaultOrigin == Column::DefaultOrigin::Domain && physicalSchemaReader != this) {
@@ -33461,6 +33465,11 @@ TableSchema StorageEngine::getTableSchema(const std::string& dbname,
                 schema.cols[i].defaultValue = ancestry.hasDefault ? ancestry.defaultValue : "";
             }
         }
+        // Binding, planning, RLS and the scan can all ask for the same
+        // schema. SQL DDL requires the exclusive lock. Remember a negative
+        // answer only while this command holds the same shared catalog.
+        if (plain && txn.catalogSnapshot && txn.holdsCommandCatalog(dbname))
+            txn.commandTablesWithoutDomains.insert(tablename);
         return schema;
     };
     std::optional<TableSchema> transactionSchema;
@@ -33474,7 +33483,11 @@ TableSchema StorageEngine::getTableSchema(const std::string& dbname,
             }
         }
     }
-    if (transactionSchema) return withDomainIdentity(std::move(*transactionSchema));
+    if (transactionSchema) {
+        if (txn.holdsCommandCatalog(dbname) && txn.commandTablesWithoutDomains.count(tablename))
+            return std::move(*transactionSchema);
+        return withDomainIdentity(std::move(*transactionSchema));
+    }
     const auto withCompositeLayouts = [&](TableSchema schema) {
         const auto status = attachCompositeReadLayouts(dbname, catalogService_.get(), schema);
         if (status != DBStatus::OK)
@@ -67931,6 +67944,7 @@ bool StorageEngine::beginSqlCommand() {
     if (context.rollbackPending && !context.rollbackRunning) return false;
     if (!context.inTransaction) return false;
     context.commandInternalRelations.clear();
+    context.commandTablesWithoutDomains.clear();
     context.triggerRoutines.clear();
     context.routineReads.clear();
     context.commandCatalogRevision = context.catalogSchemaRevision;
@@ -67957,6 +67971,7 @@ bool StorageEngine::finishSqlCommand() {
     PortalSnapshotScope::finish(context.readView);
     context.readView.commandIdVisibility = false;
     context.commandInternalRelations.clear();
+    context.commandTablesWithoutDomains.clear();
     context.triggerRoutines.clear();
     context.routineReads.clear();
     return advanceSqlCommandCounter();
@@ -68142,6 +68157,7 @@ DBStatus StorageEngine::beginTransaction(const std::string& dbname, bool ddlSnap
     transactionContext().currentCommandId = 0;
     transactionContext().nextComboCommandId = 1;
     transactionContext().commandInternalRelations.clear();
+    transactionContext().commandTablesWithoutDomains.clear();
     transactionContext().readView.currentCommandId = 0;
     transactionContext().readView.commandIdVisibility = false;
     transactionContext().readView.comboCommandIds.clear();

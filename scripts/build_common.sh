@@ -327,6 +327,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/domain_ancestry_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/domain_default_lifecycle_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/domain_default_transaction_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/command_domain_lookup_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/update_domain_default_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/update_domain_default_transaction_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/domain_foreign_key_base_protocol_e2e_test.py)

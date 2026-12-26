@@ -2016,12 +2016,14 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
     const auto code = [](char value) { return ExprValue("\"char\"", std::string(1, value)); };
     std::vector<std::vector<ExprValue>> result;
     result.reserve(keys.foreign.size() + keys.primary.size());
+    // Registered ordinary-table primary and foreign keys are local and
+    // non-inheritable. Column 19 (connoinherit) precedes conperiod.
     for (const auto& [owner, identity] : keys.primary) {
         const auto row = reader.readPrimary(owner, identity.index);
         result.push_back({oid(identity.oid), ExprValue("name", row.name), oid(row.ownerNamespace), code('p'),
             boolean(row.deferrable), boolean(row.initiallyDeferred), boolean(true), boolean(true),
             oid(owner), oid(0), oid(identity.index), oid(0), oid(0), code(' '), code(' '), code(' '),
-            boolean(true), ExprValue("smallint", "0"), boolean(false), array(row.numbers),
+            boolean(true), ExprValue("smallint", "0"), boolean(true), boolean(false), array(row.numbers),
             ExprValue("smallint[]", "", true), ExprValue("smallint[]", "", true)});
     }
     for (const auto& entry : keys.foreign) {
@@ -2037,7 +2039,7 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
             oid(owner), oid(0), std::move(supporting), oid(0), oid(identity.referenced),
             code(referentialAction(row.key.onUpdate).code), code(referentialAction(row.key.onDelete).code),
             code(row.key.matchFull ? 'f' : 's'),
-            boolean(true), ExprValue("smallint", "0"), boolean(false), array(row.localColumns), array(row.referencedColumns),
+            boolean(true), ExprValue("smallint", "0"), boolean(true), boolean(false), array(row.localColumns), array(row.referencedColumns),
             row.deleteSetColumns.empty() ? ExprValue("smallint[]", "", true) : array(row.deleteSetColumns)});
     }
     return result;

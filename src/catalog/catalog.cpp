@@ -184,6 +184,50 @@ struct CatalogImageReuse {
     void change() { captured = false; if (state != Borrowed) state = Changed; }
     void save() { if (state != Borrowed) state = Saved; }
 };
+
+// Keep row positions, not copies: attribute order is significant and a
+// relation's user and system columns need not be adjacent. All access is
+// serialized by the catalog mutex. A borrowed row can change attrelid
+// without a mutator, so borrowing disables the index until the next reload.
+struct AttributeReuse : CatalogImageReuse {
+    using Positions = std::unordered_map<Oid, std::vector<size_t>>;
+    std::shared_ptr<const Positions> positions;
+    unsigned scans = 0;
+
+    void change() {
+        CatalogImageReuse::change();
+        positions.reset();
+        scans = 0;
+    }
+    void borrow() {
+        positions.reset();
+        state = Borrowed;
+    }
+
+    // One-shot metadata readers and small catalogs stay allocation-free.
+    // Return the first matching row, or visit all rows if match always
+    // returns false. Build off to the side so a failed allocation cannot
+    // expose a partially filled index.
+    template<class Match>
+    const PgAttributeRow* visit(const std::vector<PgAttributeRow>& rows,
+                                Oid relation, Match match) {
+        if (!positions && state != Borrowed && rows.size() >= 64 && ++scans >= 4) {
+            auto index = std::make_shared<Positions>();
+            for (size_t i = 0; i < rows.size(); ++i) (*index)[rows[i].attrelid].push_back(i);
+            positions = std::move(index);
+        }
+        if (positions) {
+            const auto found = positions->find(relation);
+            if (found == positions->end()) return nullptr;
+            for (const size_t i : found->second)
+                if (match(rows[i])) return &rows[i];
+        } else {
+            for (const auto& row : rows)
+                if (row.attrelid == relation && match(row)) return &row;
+        }
+        return nullptr;
+    }
+};
 } // namespace
 
 struct CatalogPersistenceState {
@@ -195,7 +239,8 @@ struct CatalogPersistenceState {
     // Changes and borrows invalidate reuse under the catalog mutex. The
     // saved image still goes through the same physical generation checks.
     struct Reuse {
-        CatalogImageReuse descriptions, attributes, relations, dependencies, defaults;
+        CatalogImageReuse descriptions, relations, dependencies, defaults;
+        AttributeReuse attributes;
         CatalogImageReuse types, routines;
         CatalogManager::Declarations declarations;
         bool borrowedNamespace = false;
@@ -704,7 +749,7 @@ CatalogManager::Declarations CatalogManager::declarationSnapshot() const {
     auto& cache = persistence_->reuse;
     // The legacy pointer APIs can expose a later change without a setter.
     // Until a successful reload replaces those rows, always copy on read.
-    const auto families = {&cache.relations, &cache.attributes, &cache.types, &cache.routines};
+    const std::array<CatalogImageReuse*, 4> families = {&cache.relations, &cache.attributes, &cache.types, &cache.routines};
     const bool borrowed = cache.borrowedNamespace ||
         std::any_of(families.begin(), families.end(), [](const auto* family) {
             return family->state == CatalogImageReuse::Borrowed;
@@ -787,22 +832,23 @@ std::map<std::string, std::string> CatalogManager::domainColumns(
         for (char c : name) { value += c; if (c == '"') value += c; }
         return value + '"';
     };
-    for (const auto& attribute : attributes_) {
-        if (attribute.attrelid != relationOid || attribute.attnum <= 0 || attribute.attisdropped) continue;
+    persistence_->reuse.attributes.visit(attributes_, relationOid, [&](const PgAttributeRow& attribute) {
+        if (attribute.attnum <= 0 || attribute.attisdropped) return false;
         const auto* type = findTypeUnlocked(attribute.atttypid);
         const bool array = type && type->typtype == 'b' && type->typcategory == 'A' && type->typelem;
         if (array) {
             const auto* element = findTypeUnlocked(type->typelem);
-            if (!element || element->typtype != 'd') continue;
+            if (!element || element->typtype != 'd') return false;
             if (type->typnamespace != element->typnamespace || element->typarray != type->oid)
                 throw DbError("XX001", "domain array column has an inconsistent element identity");
             type = element;
         }
-        if (!type || type->typtype != 'd') continue;
+        if (!type || type->typtype != 'd') return false;
         const auto* domainNamespace = findNamespaceUnlocked(type->typnamespace);
         if (!domainNamespace) throw DbError("XX001", "domain catalog namespace is missing");
         result.emplace(attribute.attname, quote(domainNamespace->nspname) + "." + quote(type->typname) + (array ? "[]" : ""));
-    }
+        return false;
+    });
     return result;
 }
 
@@ -1032,17 +1078,17 @@ std::optional<PgAttributeRow> CatalogManager::resolveAttributeSnapshot(
     std::lock_guard<std::mutex> lock(mutex_);
     const auto* relation = resolveRelationUnlocked(tableName, searchPath);
     if (!relation) return std::nullopt;
-    for (const auto& row : attributes_)
-        if (row.attrelid == relation->oid && row.attname == colName) return row;
-    return std::nullopt;
+    const auto* row = persistence_->reuse.attributes.visit(attributes_, relation->oid,
+        [&](const PgAttributeRow& field) { return field.attname == colName; });
+    return row ? std::make_optional(*row) : std::nullopt;
 }
 
 std::optional<PgAttributeRow> CatalogManager::getAttribute(
     Oid relOid, const std::string& attname) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& row : attributes_)
-        if (row.attrelid == relOid && row.attname == attname && !row.attisdropped) return row;
-    return std::nullopt;
+    const auto* row = persistence_->reuse.attributes.visit(attributes_, relOid,
+        [&](const PgAttributeRow& field) { return field.attname == attname && !field.attisdropped; });
+    return row ? std::make_optional(*row) : std::nullopt;
 }
 
 std::optional<PgTypeRow> CatalogManager::getType(Oid oid) const {
@@ -1748,9 +1794,10 @@ void CatalogManager::addAttribute(const PgAttributeRow& row) {
 std::vector<PgAttributeRow> CatalogManager::findAttributesIncludingSystem(Oid relOid) const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<PgAttributeRow> result;
-    for (const auto& a : attributes_) {
-        if (a.attrelid == relOid) result.push_back(a);
-    }
+    persistence_->reuse.attributes.visit(attributes_, relOid, [&](const PgAttributeRow& row) {
+        result.push_back(row);
+        return false;
+    });
     return result;
 }
 
@@ -1868,15 +1915,10 @@ std::vector<PgAttributeRow> CatalogManager::findAttributesByNum(Oid relOid) cons
 
 const PgAttributeRow* CatalogManager::findAttribute(Oid relOid, const std::string& attname) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& a : attributes_) {
-        if (a.attrelid == relOid && a.attname == attname) {
-            // Native callers can edit a borrowed catalog row. Keep using the
-            // actual rows until a successful reload replaces their storage.
-            persistence_->reuse.attributes.state = CatalogImageReuse::Borrowed;
-            return &a;
-        }
-    }
-    return nullptr;
+    const auto* row = persistence_->reuse.attributes.visit(attributes_, relOid,
+        [&](const PgAttributeRow& field) { return field.attname == attname; });
+    if (row) persistence_->reuse.attributes.borrow();
+    return row;
 }
 
 bool CatalogManager::renameAttribute(

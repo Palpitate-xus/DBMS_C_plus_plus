@@ -1,3 +1,7 @@
+// test_link_flags: -Wl,--wrap=fstatat
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <cstring>
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
 #include "catalog/CatalogService.h"
@@ -11,6 +15,51 @@
 #include <iterator>
 
 extern dbms::StorageEngine g_engine;
+#if defined(__linux__) && defined(O_PATH)
+static thread_local int attributeChecks = 0;
+extern "C" int __real_fstatat(int, const char*, struct stat*, int);
+extern "C" int __wrap_fstatat(int fd, const char* name, struct stat* info, int flags) {
+    if (name && std::strcmp(name, "pg_attribute.cat") == 0) ++attributeChecks;
+    return __real_fstatat(fd, name, info, flags);
+}
+#endif
+
+static void commandDomainChecks(const std::string& db) {
+    using namespace dbms;
+    assert(g_engine.beginTransaction(db) == DBStatus::OK);
+    for (int command = 0; command < 2; ++command) {
+        assert(g_engine.beginSqlCommand());
+#if defined(__linux__) && defined(O_PATH)
+        attributeChecks = 0;
+#endif
+        const auto first = g_engine.getTableSchema(db, "plain_rows");
+        assert(first.len() == 1 && first.cols[0].domainName.empty());
+#if defined(__linux__) && defined(O_PATH)
+        const auto checked = attributeChecks;
+        assert(checked > 0);
+#endif
+        for (int i = 0; i < 4; ++i)
+            assert(g_engine.getTableSchema(db, "plain_rows").cols[0].domainName.empty());
+#if defined(__linux__) && defined(O_PATH)
+        assert(attributeChecks == checked);
+#endif
+        // A different relation must still resolve its domain and inherited default.
+        for (int i = 0; i < 2; ++i) {
+#if defined(__linux__) && defined(O_PATH)
+            attributeChecks = 0;
+#endif
+            const auto typed = g_engine.getTableSchema(db, "domain_rows");
+            assert(typed.cols[1].domainName == "\"public\".\"domain_outer\"");
+            assert(typed.cols[1].defaultValue == "'near'");
+#if defined(__linux__) && defined(O_PATH)
+            assert(attributeChecks > 0);
+#endif
+        }
+        assert(g_engine.finishSqlCommand());
+    }
+    assert(g_engine.commitTransaction() == DBStatus::OK);
+}
+
 int main() {
     using namespace dbms;
     TypeRegistry::instance().bootstrap();
@@ -32,6 +81,8 @@ int main() {
     assert(!ddl.executeSql("CREATE DOMAIN domain_null AS domain_middle DEFAULT NULL", session));
     assert(!ddl.executeSql("CREATE TABLE domain_null_rows(x domain_null)", session));
     assert(g_engine.insertDefaultValues(db,"domain_null_rows",g_engine.getTableSchema(db,"domain_null_rows")) == DBStatus::NULL_NOT_ALLOWED);
+    assert(!ddl.executeSql("CREATE TABLE plain_rows(id INT)", session));
+    commandDomainChecks(db);
     const auto schema = g_engine.getTableSchema(db,"domain_rows");
     assert(schema.cols[1].domainName == "\"public\".\"domain_outer\"");
     assert(schema.cols[1].isNull); // domain NOT NULL is not pg_attribute NOT NULL

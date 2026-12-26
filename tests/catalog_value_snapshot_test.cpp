@@ -128,12 +128,85 @@ static void independentRows(const fs::path& path) {
            overloadCopies[1].pronargs == 1);
 }
 
+static void interleavedAttributes(const fs::path& path) {
+    CatalogManager catalog(path.string(), false);
+    PgClassRow table;
+    table.relnamespace = catalog.createNamespace("public", 10);
+    table.relname = "first_table";
+    const auto first = catalog.createClass(table);
+    table.relname = "second_table";
+    const auto second = catalog.createClass(table);
+    PgTypeRow domain;
+    domain.typnamespace = table.relnamespace;
+    domain.typtype = 'd';
+    domain.typbasetype = 23;
+    domain.typname = "positive_id";
+    const auto type = catalog.createType(domain);
+
+    const auto field = [](Oid relation, int16_t number, std::string name, Oid type) {
+        PgAttributeRow row;
+        row.attrelid = relation;
+        row.attname = std::move(name);
+        row.attnum = number;
+        row.atttypid = type;
+        return row;
+    };
+    for (int16_t i = 1; i <= 160; ++i) {
+        catalog.addAttribute(field(first, i, "f" + std::to_string(i), i == 13 ? type : 23));
+        catalog.addAttribute(field(second, i, "f" + std::to_string(i), 23));
+    }
+    const auto verify = [&] {
+        for (int i = 0; i < 8; ++i) {
+            const auto columns = catalog.findAttributesIncludingSystem(first);
+            assert(columns.size() == 160 && columns[12].attnum == 13 && columns.back().attnum == 160);
+            assert(catalog.getAttribute(first, "f13")->atttypid == type);
+            assert(catalog.resolveAttributeSnapshot("second_table", "f13", {"public"})->atttypid == 23);
+            assert(!catalog.getAttribute(first, "unused"));
+            assert(catalog.domainColumns("public", "first_table").at("f13") == "\"public\".\"positive_id\"");
+            assert(catalog.domainColumns("public", "second_table").empty());
+        }
+    };
+    verify();
+    assert(catalog.persistAll());
+    catalog.loadAll();
+    verify();
+    assert(catalog.renameAttribute(first, "f13", "new_id"));
+    assert(!catalog.getAttribute(first, "f13") && catalog.getAttribute(first, "new_id")->atttypid == type);
+    assert(catalog.replaceAttributes(first, {field(first, 2, "v", 23), field(first, 1, "key", type)}));
+    for (int i = 0; i < 8; ++i) {
+        const auto rows = catalog.findAttributes(first);
+        assert(rows.size() == 2 && rows[0].attname == "v" && rows[1].attname == "key");
+        assert(catalog.findAttributesByNum(first).front().attname == "key");
+        assert(catalog.findAttributes(second).size() == 160);
+    }
+    catalog.addAttribute(field(second, 161, "extra", 23));
+    assert(catalog.getAttribute(second, "extra")->attnum == 161);
+    // Grow past the index threshold again after replacing the first table.
+    for (int16_t i = 162; i <= 330; ++i)
+        catalog.addAttribute(field(second, i, "f" + std::to_string(i), 23));
+    for (int i = 0; i < 8; ++i) assert(catalog.getAttribute(first, "key"));
+    auto* borrowed = const_cast<PgAttributeRow*>(catalog.findAttribute(first, "key"));
+    assert(borrowed && borrowed->atttypid == type);
+    borrowed->attrelid = second;
+    assert(!catalog.getAttribute(first, "key"));
+    assert(catalog.getAttribute(second, "key"));
+    assert(catalog.domainColumns("public", "second_table").count("key"));
+    borrowed->attrelid = first;
+    assert(catalog.persistAll());
+    catalog.loadAll();
+    for (int i = 0; i < 8; ++i) assert(catalog.getAttribute(second, "f330"));
+    assert(catalog.dropAttributes(first));
+    assert(catalog.findAttributes(first).empty());
+    assert(catalog.getAttribute(second, "f330")->attnum == 330);
+}
+
 int main() {
     char pattern[] = "/tmp/dbms-catalog-value-copy-XXXXXX";
     char* created = ::mkdtemp(pattern);
     assert(created);
     const fs::path root(created);
     independentRows(root / "native");
+    interleavedAttributes(root / "interleaved");
 
     const std::string db = testDbPath("catalog_value_snapshot");
     assert(g_engine.createDatabase(db) == DBStatus::OK);

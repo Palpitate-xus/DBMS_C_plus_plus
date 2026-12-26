@@ -3144,6 +3144,9 @@ private:
         uint32_t currentCommandId = 0;
         uint32_t nextComboCommandId = 1;
         std::set<std::string> commandInternalRelations;
+        // Only negative domain lookups on schemas already in catalogSnapshot.
+        // A new command or a change of catalog ownership ends their validity.
+        std::set<std::string> commandTablesWithoutDomains;
         ReadView readView;
         IsolationLevel txnIsolationLevel = IsolationLevel::REPEATABLE_READ;
         std::vector<TxnLogEntry> txnLog;
