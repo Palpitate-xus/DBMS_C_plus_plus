@@ -7165,6 +7165,15 @@ private:
     std::thread timeoutThread_;
 };
 
+bool sendQueryError(PostgresProtocol& protocol, const QueryResult& result, const std::string& message) {
+    const auto& violation = result.uniqueViolation;
+    if (violation && result.sqlState == violation->sqlState() && result.errorMessage == violation->message()) {
+        return protocol.sendErrorResponse("ERROR", result.sqlState, result.errorMessage, violation->detail,
+                                          violation->schema, violation->table, violation->constraint);
+    }
+    return protocol.sendErrorResponse("ERROR", result.sqlState, message);
+}
+
 CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
                                const CopyPlan& plan,
                                Session& session,
@@ -7176,6 +7185,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
     std::optional<CopyTextInput> text;
     std::optional<CopyCsvInput> csv;
     std::optional<CopyBinaryInput> binary;
+    ScopedUniqueViolationErrors structuredKeys(session);
     CopyRowWriter writer(g_engine, session.currentDB, plan, table);
     if (plan.binary) binary.emplace(plan, &writer);
     else if (plan.csv) csv.emplace(plan);
@@ -7210,8 +7220,14 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
                 "COPY transaction cleanup could not be completed",
                 "WARNING", "XX000");
         }
-        result.errorSent = protocol.sendErrorResponse(
-            "ERROR", result.sqlState, result.error);
+        const auto violation = structuredKeys.take();
+        if (violation && result.sqlState == violation->sqlState()) {
+            result.error = violation->message();
+            result.errorSent = protocol.sendErrorResponse("ERROR", result.sqlState, result.error,
+                violation->detail, violation->schema, violation->table, violation->constraint);
+        } else {
+            result.errorSent = protocol.sendErrorResponse("ERROR", result.sqlState, result.error);
+        }
         if (!result.errorSent) result.transportOk = false;
     };
     const auto insertFields = [&](CopyFields& fields, uint64_t lineNumber) {
@@ -7496,7 +7512,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
                                  bool retainOrdinarySourceDeclaration = true,
                                  bool captureTyped = false, ProtocolConstantPlan* constants = nullptr) {
     QueryResult result;
-    ScopedUniqueViolationErrors structuredKeys;
+    ScopedUniqueViolationErrors structuredKeys(session);
     ScopedDiagnosticCapture diagnostics([&result](StatementDiagnostic diagnostic) {
         result.notices.push_back(QueryNotice{std::move(diagnostic.severity),
             std::move(diagnostic.sqlState), std::move(diagnostic.message)});
@@ -7824,6 +7840,12 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
             result.sqlState = "54000";
         } else {
             result.sqlState = "XX000";
+        }
+        // A status-based failure (including an implicit commit recheck)
+        // has now finished rollback. Do not change RETURNING or tag handling.
+        if (result.sqlState == "23505" && !result.uniqueViolation) {
+            result.uniqueViolation = structuredKeys.take();
+            if (result.uniqueViolation) result.errorMessage = result.uniqueViolation->message();
         }
         if(structuredError && structuredDml.available && structuredDml.runtimeErrorMetadata &&
             (!structuredDml.columns.empty() || SimpleQueryResultScope::active())) {
@@ -8296,16 +8318,6 @@ bool appendResultRow(PostgresProtocol::DataRowBatch& batch, const QueryResult& r
     const auto* typed = result.typedRows && rowIndex < result.typedRows->size()
         ? &result.typedRows->at(rowIndex) : nullptr;
     return batch.append(result.rows[rowIndex], nulls, typed);
-}
-
-void sendQueryError(PostgresProtocol& protocol, const QueryResult& result, const std::string& message) {
-    const auto& violation = result.uniqueViolation;
-    if (violation && result.sqlState == violation->sqlState() && result.errorMessage == violation->message()) {
-        protocol.sendErrorResponse("ERROR", result.sqlState, result.errorMessage, violation->detail,
-                                   violation->schema, violation->table, violation->constraint);
-    } else {
-        protocol.sendErrorResponse("ERROR", result.sqlState, message);
-    }
 }
 
 void sendQueryResult(PostgresProtocol& protocol, const QueryResult& result,
@@ -9239,9 +9251,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             }
             if (!finished) {
                 (void)abortCopyTransaction();
-                outcome.connectionOk = protocol.sendErrorResponse(
-                    "ERROR", finishError.sqlState,
-                    trimText(finishError.errorMessage));
+                outcome.connectionOk = sendQueryError(protocol, finishError, trimText(finishError.errorMessage));
                 return outcome;
             }
             if (stream.rejectedRows != 0 && plan.verbosity != CopyVerbosity::Silent) {
@@ -9294,9 +9304,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         }
         if (!finished) {
             (void)abortCopyTransaction();
-            outcome.connectionOk = protocol.sendErrorResponse(
-                "ERROR", finishError.sqlState,
-                trimText(finishError.errorMessage));
+            outcome.connectionOk = sendQueryError(protocol, finishError, trimText(finishError.errorMessage));
             return outcome;
         }
         outcome.success = protocol.sendCommandComplete(
@@ -9323,9 +9331,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
     const auto finishExtendedSync = [&]() -> bool {
         const QueryResult endResult = finishExtendedImplicitTransaction(extendedQueryError);
         if (endResult.error) {
-            if (!protocol.sendErrorResponse(
-                    "ERROR", endResult.sqlState,
-                    trimText(endResult.errorMessage))) return false;
+            if (!sendQueryError(protocol, endResult, trimText(endResult.errorMessage))) return false;
         } else if (!g_engine.inTransaction()) {
             portals.clear();
         }
@@ -9547,8 +9553,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     transactionFailed = true;
                 }
                 const QueryResult completion = finishExtendedImplicitTransaction(!copy.success);
-                if (completion.error && !protocol.sendErrorResponse(
-                        "ERROR", completion.sqlState, trimText(completion.errorMessage))) break;
+                if (completion.error && !sendQueryError(protocol, completion, trimText(completion.errorMessage))) break;
                 if (!g_engine.inTransaction()) portals.clear();
                 updateProcessDb(pid, session.currentDB);
                 updateProcessIdle();

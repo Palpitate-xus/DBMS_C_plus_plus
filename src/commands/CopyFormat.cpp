@@ -7,6 +7,7 @@
 #include "utils/permissions.h"
 #include "catalog/systables.h"
 #include "common/BooleanCodec.h"
+#include "common/UniqueViolation.h"
 #include "common/GeometryValue.h"
 #include "common/SessionTimestamp.h"
 #include "expression/prepared_query_execution.h"
@@ -1284,6 +1285,10 @@ void CopyRowWriter::insert(CopyFields& fields, uint64_t lineNumber, CopyRowCount
         throw;
     }
     sendRejectedNotice();
+    if (status == DBStatus::DUPLICATE_KEY) {
+        if (const auto* key = batchSchema.keyConflict())
+            ScopedUniqueViolationErrors::recordNamed(database, table, key->constraint, key->columns, key->values);
+    }
     if (status != DBStatus::OK) {
         throw DbError(sqlstateForDBStatus(status),
             "COPY FROM failed while inserting row " + std::to_string(result.rows + 1));

@@ -3845,49 +3845,41 @@ bool loadConflictTargetRow(const std::string& currentDB,
 
 // Build the diagnostic while the statement's effective role and relation
 // are still in scope. Never disclose individual fields of a hidden key.
-void raiseInsertConflict(Session& session, const std::string& spelling,
-                         const std::string& physical, const TableSchema& table,
-                         const StorageEngine::InsertBatchSchema& batch) {
-    if (!ScopedUniqueViolationErrors::active()) return;
-    const auto* key = batch.keyConflict();
-    CatalogManager::QualifiedName name;
-    if (!key || !CatalogManager::parseQualifiedName(spelling, name, true)) return;
-    const bool temporary = ownedTemporaryWriteName(session, spelling) == physical;
-    std::string schema = "public";
-    if (temporary) {
-        schema = sessionTempSchemaName(session);
-    } else if (physical != name.name) {
-        const auto suffix = "__" + name.name;
-        if (physical.size() <= suffix.size() ||
-            physical.compare(physical.size() - suffix.size(), suffix.size(), suffix) != 0) return;
-        schema = physical.substr(0, physical.size() - suffix.size());
-    }
-
-    std::string constraint = key->constraint;
-    if (schema.find('\0') != std::string::npos || name.name.find('\0') != std::string::npos ||
-        constraint.find('\0') != std::string::npos) return;
+std::optional<UniqueViolation> describeKeyConflict(
+        Session& session, const TableSchema& table, std::string schema, std::string logical,
+        bool temporary, std::string constraint, const std::vector<std::string>& keyColumns,
+        const std::vector<std::string>& keyValues,
+        const ScopedUniqueViolationErrors::DeferredWriter* writer = nullptr) {
+    if (constraint.empty() || keyColumns.empty() || keyColumns.size() != keyValues.size()) return {};
+    const auto& physical = table.tablename;
+    if (schema.find('\0') != std::string::npos || logical.find('\0') != std::string::npos ||
+        constraint.find('\0') != std::string::npos) return {};
     const auto& db = session.currentDB;
-    const bool visible = (!table.rowLevelSecurity || !g_engine.rlsAppliesTo(db, physical)) &&
-        (temporary || sessionIsAdmin(session) ||
-         g_engine.hasColumnPermission(db, physical, effectiveSessionRole(session),
-                                      StorageEngine::TablePrivilege::Select, key->columns));
+    const auto role = writer ? writer->role : effectiveSessionRole(session);
+    const bool restricted = writer ? writer->rowSecurity :
+        (table.rowLevelSecurity && g_engine.rlsAppliesTo(db, physical));
+    const bool visible = !role.empty() && !restricted &&
+        (temporary || table.owner == role ||
+         (writer ? permissionQuery(role) == 1 : sessionIsAdmin(session)) ||
+         g_engine.hasColumnPermission(db, physical, role,
+                                      StorageEngine::TablePrivilege::Select, keyColumns));
     std::string columns, values;
-    for (size_t i = 0; i < key->columns.size(); ++i) {
-        const auto& column = key->columns[i];
+    for (size_t i = 0; i < keyColumns.size(); ++i) {
+        const auto& column = keyColumns[i];
         const auto field = std::find_if(table.cols.begin(), table.cols.end(),
             [&](const Column& c) { return c.dataName == column; });
-        if (field == table.cols.end()) return;
-        if (key->columns.size() == 1 && field->isUnique &&
+        if (field == table.cols.end()) return {};
+        if (keyColumns.size() == 1 && field->isUnique &&
             constraint == physical + "_" + column + "_key") {
-            constraint = generatedKeyName(name.name, {column}, "_key");
+            constraint = generatedKeyName(logical, {column}, "_key");
             if (!temporary) {
-                const auto names = inlineUniqueNames(g_engine.catalogService().get(db), schema, name.name);
+                const auto names = inlineUniqueNames(g_engine.catalogService().get(db), schema, logical);
                 const auto stored = names.find(column);
                 if (stored != names.end()) constraint = stored->second;
             }
         }
         if (!visible) continue;
-        auto value = key->values[i];
+        auto value = keyValues[i];
         if (!field->isArray) {
             const auto type = ExprHelper::canonicalResultTypeName(field->dataType);
             if (type == "smallint" || type == "integer" || type == "bigint") {
@@ -3907,7 +3899,30 @@ void raiseInsertConflict(Session& session, const std::string& spelling,
     std::string detail;
     if (visible && columns.find('\0') == std::string::npos && values.find('\0') == std::string::npos)
         detail = "Key (" + columns + ")=(" + values + ") already exists.";
-    throw UniqueViolation(std::move(schema), std::move(name.name), std::move(constraint), std::move(detail));
+    return UniqueViolation(std::move(schema), std::move(logical), std::move(constraint), std::move(detail));
+}
+
+void raiseInsertConflict(Session& session, const std::string& spelling,
+                         const std::string& physical, const TableSchema& table,
+                         const StorageEngine::InsertBatchSchema& batch) {
+    if (!ScopedUniqueViolationErrors::active()) return;
+    const auto* key = batch.keyConflict();
+    CatalogManager::QualifiedName name;
+    if (!key || !CatalogManager::parseQualifiedName(spelling, name, true)) return;
+    const bool temporary = ownedTemporaryWriteName(session, spelling) == physical;
+    std::string schema = "public";
+    if (temporary) {
+        schema = sessionTempSchemaName(session);
+    } else if (physical != name.name) {
+        const auto suffix = "__" + name.name;
+        if (physical.size() <= suffix.size() ||
+            physical.compare(physical.size() - suffix.size(), suffix.size(), suffix) != 0) return;
+        schema = physical.substr(0, physical.size() - suffix.size());
+    }
+
+    auto error = describeKeyConflict(session, table, std::move(schema), std::move(name.name),
+                                     temporary, key->constraint, key->columns, key->values);
+    if (error) throw std::move(*error);
 }
 
 bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
@@ -10420,6 +10435,64 @@ private:
     }
 };
 } // namespace
+
+void ScopedUniqueViolationErrors::record(const std::string& database, const TableSchema& table,
+        const std::string& constraint, const std::vector<size_t>& columns,
+        const std::vector<std::string>& values, const DeferredWriter* writer) noexcept {
+    if (!current_) return;
+    current_->error_.reset();
+    try {
+        std::vector<std::string> names;
+        names.reserve(columns.size());
+        for (const auto column : columns) {
+            if (column >= table.cols.size()) return;
+            names.push_back(table.cols[column].dataName);
+        }
+        recordNamed(database, table, constraint, names, values, writer);
+    } catch (...) {
+        // Diagnostic allocation must not interrupt status-based cleanup.
+    }
+}
+
+void ScopedUniqueViolationErrors::recordNamed(const std::string& database, const TableSchema& table,
+        const std::string& constraint, const std::vector<std::string>& columns,
+        const std::vector<std::string>& values, const DeferredWriter* writer) noexcept {
+    if (!current_) return;
+    current_->error_.reset();
+    auto& session = current_->session_;
+    if (database != session.currentDB || constraint.empty()) return;
+    try {
+        const auto& physical = table.tablename;
+        std::string schema = "public", logical = physical;
+        const auto prefix = tempTablePrefix(session, "");
+        const bool temporary = physical.rfind(prefix, 0) == 0 &&
+            isTempTable(session, physical.substr(prefix.size()));
+        if (temporary) {
+            schema = sessionTempSchemaName(session);
+            logical = physical.substr(prefix.size());
+        } else if (physical.find("__") != std::string::npos) {
+            // Physical names use "__" as a separator, but SQL identifiers
+            // may contain it too. Accept only an actual catalog relation.
+            const auto& catalog = g_engine.catalogService().get(database);
+            const auto exists = [&] {
+                const auto space = catalog.getNamespaceByName(schema);
+                return space && catalog.getClassByName(logical, space->oid).has_value();
+            };
+            for (size_t pos = 0; !exists(); ++pos) {
+                pos = physical.find("__", pos);
+                if (pos == std::string::npos) return;
+                schema = physical.substr(0, pos);
+                logical = physical.substr(pos + 2);
+            }
+        }
+        auto error = describeKeyConflict(session, table, std::move(schema), std::move(logical),
+                                         temporary, constraint, columns, values, writer);
+        if (error) current_->error_ = std::make_shared<UniqueViolation>(std::move(*error));
+    } catch (...) {
+        // If catalog or ACL lookup failed keep the original status and
+        // disclose no information. Commit and COPY must still roll back.
+    }
+}
 
 DmlResult executeMergeWithSources(const MergeStmt& statement, Session& session,
                                  const MergeQueryInputs& sources, size_t returningLimit) {

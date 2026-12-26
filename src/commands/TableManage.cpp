@@ -2,6 +2,7 @@
 #include "commands/CopyInputOrder.h"
 #include "catalog/SystemCatalogRows.h"
 #include "catalog/InlineUniqueNames.h"
+#include "common/UniqueViolation.h"
 #include "catalog/PgDefaultCatalog.h"
 #include "catalog/RelationSearchPath.h"
 #include "expression/LocalExpressionSyntax.h"
@@ -13521,6 +13522,20 @@ bool parseNamedIndex(std::string_view line, StorageEngine::NamedIndexInfo& entry
     return true;
 }
 
+// Single-column B-trees use a column name as the storage key. Read the
+// SQL index name only after a duplicate has been confirmed.
+std::string duplicateIndexName(const StorageEngine& engine, const std::string& db,
+                               const std::string& relation, const std::string& column) {
+    std::ifstream names(namedIndexMetaPath(engine, db, relation));
+    std::string line;
+    StorageEngine::NamedIndexInfo index;
+    while (std::getline(names, line)) {
+        if (!parseNamedIndex(line, index)) break;
+        if (index.accessMethod == "btree" && index.key == column) return index.name;
+    }
+    return {};
+}
+
 void writeNamedIndex(std::ostream& out, const StorageEngine::NamedIndexInfo& entry) {
     out << entry.name << '\t' << entry.accessMethod << '\t' << entry.key;
     if (!entry.ordering.empty()) out << "\tO1:" << entry.ordering;
@@ -17264,7 +17279,7 @@ const Check* deferredUniqueGroupEnd(const std::vector<Check>& checks,
         const auto& next = checks[nextIndex];
         if (next.kind != first.kind || next.dbname != first.dbname ||
             next.tablename != first.tablename || next.constraintName != first.constraintName ||
-            next.uniqueCol != first.uniqueCol) break;
+            next.uniqueCol != first.uniqueCol || next.payloadValue != first.payloadValue) break;
     }
     return checks.data() + nextIndex;
 }
@@ -17298,13 +17313,17 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
 
     const StoredUniqueKeyComparison comparison(engine, database, table, columns);
     const auto typedLess = [&](const auto& a, const auto& b) { return comparison.compare(a, b) < 0; };
-    std::map<StoredUniqueKeyComparison::Key, size_t, decltype(typedLess)> typedKeys(typedLess);
+    // Remember the affected row, never copy a key from a pre-existing
+    // tuple into the error. Read its display values only on failure and
+    // after the scan has released its page.
+    struct Candidate { size_t pass; int64_t rid; };
+    std::map<StoredUniqueKeyComparison::Key, Candidate, decltype(typedLess)> typedKeys(typedLess);
     const bool canonical = !comparison.typed() && std::all_of(columns.begin(), columns.end(), [&](size_t column) {
         return columnUsesCanonicalEquality(table.cols[column]);
     });
     using Key = std::vector<std::string>;
-    std::map<Key, size_t> canonicalKeys;
-    std::vector<std::pair<Key, size_t>> collatedKeys;
+    std::map<Key, Candidate> canonicalKeys;
+    std::vector<std::pair<Key, Candidate>> collatedKeys;
     auto* heap = engine.getPageAllocator(database, relation);
     if (!heap) return DBStatus::IO_ERROR;
     std::string row;
@@ -17332,15 +17351,15 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
             [&](size_t i) -> const std::string& { return key[i]; }, true);
         if (locked != DBStatus::OK) return locked;
         if (comparison.typed()) {
-            typedKeys.try_emplace(comparison.prepare(key), 0);
+            typedKeys.try_emplace(comparison.prepare(key), Candidate{0, currentRid});
         } else if (canonical) {
             for (size_t i = 0; i < columns.size(); ++i)
                 key[i] = canonicalColumnKeyValue(table.cols[columns[i]], key[i]);
-            canonicalKeys.emplace(key, 0);
+            canonicalKeys.emplace(key, Candidate{0, currentRid});
         } else if (std::none_of(collatedKeys.begin(), collatedKeys.end(), [&](const auto& entry) {
                        return constraintKeyValuesEqual(table, columns, key, entry.first);
                    })) {
-            collatedKeys.emplace_back(key, 0);
+            collatedKeys.emplace_back(key, Candidate{0, currentRid});
         }
     }
     if (canonicalKeys.empty() && collatedKeys.empty() && typedKeys.empty()) return DBStatus::OK;
@@ -17349,7 +17368,7 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
     for (size_t pass = 1;; ++pass) {
         const auto view = getReadView();
         std::optional<PendingRemoval> pendingRemoval;
-        bool duplicate = false;
+        std::optional<int64_t> duplicate;
         const bool scanned = engine.forEachRow(database, relation,
             [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
                 if (duplicate) return;
@@ -17367,7 +17386,7 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
                         : engine.extractColumnValue(record, table, column, database);
                     key[i] = canonical ? canonicalColumnKeyValue(table.cols[column], value) : std::move(value);
                 }
-                size_t* seenOnPass = nullptr;
+                Candidate* seenOnPass = nullptr;
                 if (comparison.typed()) {
                     const auto match = typedKeys.find(comparison.prepare(key));
                     if (match != typedKeys.end()) seenOnPass = &match->second;
@@ -17394,11 +17413,24 @@ DBStatus validateDeferredUniqueKeys(StorageEngine& engine, const Check* first,
                         return;
                     }
                 }
-                duplicate = *seenOnPass == pass;
-                *seenOnPass = pass;
+                if (seenOnPass->pass == pass) duplicate = seenOnPass->rid;
+                seenOnPass->pass = pass;
             }, &view);
         if (!scanned) return DBStatus::IO_ERROR;
-        if (duplicate) return DBStatus::UNIQUE_VIOLATION;
+        if (duplicate) {
+            if (ScopedUniqueViolationErrors::active() &&
+                engine.readRowByRid(heap, *duplicate, row, table, &nulls)) {
+                const BufferedNullRowBinding binding(table, nulls);
+                for (size_t i = 0; i < columns.size(); ++i)
+                    key[i] = comparison.typed(i)
+                        ? detail::readStoredProjectionText(engine, database, table, columns[i], row)
+                        : engine.extractColumnValue(row, table, columns[i], database);
+                const ScopedUniqueViolationErrors::DeferredWriter writer{
+                    first->payloadValue, shouldEnforceRLS(table, first->payloadValue)};
+                ScopedUniqueViolationErrors::record(database, table, first->constraintName, columns, key, &writer);
+            }
+            return DBStatus::UNIQUE_VIOLATION;
+        }
         if (!pendingRemoval) return DBStatus::OK;
 
         auto& locks = engine.getLockManager();
@@ -36453,7 +36485,17 @@ DBStatus StorageEngine::flushCopyTuples(InsertBatchSchema& batch) {
             for (size_t i = 0; i < count; ++i) {
                 checkForQueryInterrupt();
                 const auto result = primary->insertChecked(keys[offset + i], encodeRid(page, slots[i]));
-                if (result == BPTree::InsertResult::Duplicate) return DBStatus::DUPLICATE_KEY;
+                if (result == BPTree::InsertResult::Duplicate) {
+                    if (ScopedUniqueViolationErrors::active()) {
+                        // Only signed integer keys enter this batch. The table
+                        // key encoding can include a trailing column delimiter.
+                        auto value = keys[offset + i];
+                        if (!value.empty() && value.back() == '\x01') value.pop_back();
+                        ScopedUniqueViolationErrors::record(scope.database, table, primaryKeyConstraintName(table),
+                            {*signedIntegerPrimaryKeyColumn(table)}, {std::move(value)});
+                    }
+                    return DBStatus::DUPLICATE_KEY;
+                }
                 if (result != BPTree::InsertResult::Inserted) return DBStatus::IO_ERROR;
             }
         }
@@ -36675,6 +36717,9 @@ DBStatus StorageEngine::insertInternal(
         check.tablename = tablename;
         check.constraintName = name;
         check.uniqueCol = tbl.cols[column].dataName;
+        // The UNIQUE payload is the writing role, not the key. A later
+        // SET ROLE before commit must not change who can see the detail.
+        check.payloadValue = getRLSUser();
         deferredUniqueChecks.push_back(std::move(check));
         return true;
     };
@@ -37360,16 +37405,7 @@ DBStatus StorageEngine::insertInternal(
             const DBStatus status =
                 validateStandaloneUniqueIndex({columnIndex}, metadata.whereCondition);
             if (status == DBStatus::DUPLICATE_KEY && batchSchema) {
-                // Single-column B-trees use the column as a storage key.
-                // Resolve their SQL name only on failure.
-                std::ifstream names(namedIndexMetaPath(*this, dbname, tablename));
-                std::string line;
-                NamedIndexInfo index;
-                while (std::getline(names, line)) {
-                    if (!parseNamedIndex(line, index)) break;
-                    if (index.accessMethod == "btree" && index.key == metadata.name)
-                        return rejectedKey({columnIndex}, index.name);
-                }
+                return rejectedKey({columnIndex}, duplicateIndexName(*this, dbname, tablename, metadata.name));
             }
             if (status != DBStatus::OK) return status;
         }
@@ -38650,7 +38686,9 @@ DBStatus StorageEngine::insertInternal(
             if (!primary) return failBeforeHeapInsert(DBStatus::IO_ERROR);
             int64_t rid = -1;
             const auto found = primary->searchChecked(copyPrimaryKey, rid);
-            if (found == BPTree::SearchResult::Found) return failBeforeHeapInsert(DBStatus::DUPLICATE_KEY);
+            if (found == BPTree::SearchResult::Found)
+                return failBeforeHeapInsert(rejectedKey({*signedIntegerPrimaryKeyColumn(tbl)},
+                                                       primaryKeyConstraintName(tbl)));
             if (found == BPTree::SearchResult::Error) return failBeforeHeapInsert(DBStatus::IO_ERROR);
         }
         if (!buffer) batchSchema->bufferCopy_ = false;
@@ -46580,6 +46618,12 @@ DBStatus StorageEngine::updateInternal(
             }
         }
 
+        const auto reportDuplicate = [&](const std::vector<size_t>& columns, const std::string& name) {
+            if (!ScopedUniqueViolationErrors::active()) return;
+            std::vector<std::string> values;
+            for (const size_t i : columns) values.push_back(valueFromRowMap(rowValues, tbl.cols[i].dataName));
+            ScopedUniqueViolationErrors::record(dbname, tbl, name, columns, values);
+        };
         std::vector<DeferredCheck> pendingDeferredUniqueChecks;
         const auto validateUniqueUpdateImpl = [&](
                 const std::vector<size_t>& columns,
@@ -46628,6 +46672,7 @@ DBStatus StorageEngine::updateInternal(
                 check.rid = rid;
                 check.constraintName = constraintName;
                 check.uniqueCol = tbl.cols[columns.front()].dataName;
+                check.payloadValue = getRLSUser();
                 pendingDeferredUniqueChecks.push_back(std::move(check));
                 return DBStatus::OK;
             }
@@ -46727,8 +46772,13 @@ DBStatus StorageEngine::updateInternal(
         const auto validateUniqueUpdate = [&](const std::vector<size_t>& columns,
                 const std::string& constraintName, bool primary = false,
                 const std::string& predicate = std::string{}) -> DBStatus {
-            try { return validateUniqueUpdateImpl(columns, constraintName, primary, predicate); }
-            catch (...) {
+            try {
+                const auto status = validateUniqueUpdateImpl(columns, constraintName, primary, predicate);
+                if (status == DBStatus::DUPLICATE_KEY && (primary || !constraintName.empty()) &&
+                    ScopedUniqueViolationErrors::active())
+                    reportDuplicate(columns, primary ? primaryKeyConstraintName(tbl) : constraintName);
+                return status;
+            } catch (...) {
                 if (holdsUpdateTableLock) {
                     lockManager_.unlock(tablename);
                     holdsUpdateTableLock = false;
@@ -46768,6 +46818,8 @@ DBStatus StorageEngine::updateInternal(
             }
             const DBStatus indexStatus =
                 validateUniqueUpdate({columnIndex}, {}, false, metadata.whereCondition);
+            if (indexStatus == DBStatus::DUPLICATE_KEY && ScopedUniqueViolationErrors::active())
+                reportDuplicate({columnIndex}, duplicateIndexName(*this, dbname, tablename, metadata.name));
             if (indexStatus != DBStatus::OK) {
                 lockManager_.unlock(tablename);
                 return indexStatus;
@@ -46795,6 +46847,7 @@ DBStatus StorageEngine::updateInternal(
             }
             const DBStatus indexStatus =
                 validateUniqueUpdate(columns, {}, false, metadata.whereCondition);
+            if (indexStatus == DBStatus::DUPLICATE_KEY) reportDuplicate(columns, metadata.name);
             if (indexStatus != DBStatus::OK) {
                 lockManager_.unlock(tablename);
                 return indexStatus;
@@ -46853,6 +46906,8 @@ DBStatus StorageEngine::updateInternal(
                 if (changed) {
                     status = checkCompoundPrimaryKey(*this, dbname, tablename, tbl,
                         primaryColumns, rowValues, canonical, rid);
+                    if (status == DBStatus::DUPLICATE_KEY && ScopedUniqueViolationErrors::active())
+                        reportDuplicate(primaryColumns, primaryKeyConstraintName(tbl));
                 }
             }
             if (status != DBStatus::OK) {
@@ -46902,6 +46957,8 @@ DBStatus StorageEngine::updateInternal(
             }
             if (!checked || duplicate) {
                 lockManager_.unlock(tablename);
+                if (checked && ScopedUniqueViolationErrors::active())
+                    reportDuplicate(primaryColumns, primaryKeyConstraintName(tbl));
                 return checked ? DBStatus::DUPLICATE_KEY : DBStatus::IO_ERROR;
             }
         }

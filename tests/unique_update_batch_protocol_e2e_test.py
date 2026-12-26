@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 import select
 import socket
+import struct
 
 from session_setting_functions_protocol_e2e_test import Wire
 
@@ -361,10 +362,18 @@ def check_duplicate(w, sql, table, constraint, detail, *, schema="public", args=
         packets = w.exchange(parse + w.bind(prepared, arguments=args) + w.execute() + w.packet(b"S"))
         expected = ([] if prepared else [b"1"]) + [b"2", b"E", b"Z"]
         assert [k for k, _ in packets] == expected, (sql, packets)
+    check_duplicate_response(w, sql, packets, table, constraint, detail, schema=schema, ready=ready)
+
+
+def check_duplicate_response(w, sql, packets, table, constraint, detail, *, schema="public", ready=b"I"):
     w.check(sql, packets, tag=None, state="23505", ready=ready)
+    check_key_fields(w, sql, packets, table, constraint, detail, schema=schema)
+
+
+def check_key_fields(w, sql, packets, table, constraint, detail, *, schema="public"):
     payload, = [p for k, p in packets if k == b"E"]
     fields = {k.decode(): v.decode() for k, v in w.client.diagnostic_fields(payload).items()}
-    expected = {"M": f'duplicate key value violates unique constraint "{constraint}"',
+    expected = {"C": "23505", "M": f'duplicate key value violates unique constraint "{constraint}"',
                 "s": schema, "t": table, "n": constraint,
                 "D": None if detail is None else f"Key {detail} already exists."}
     assert {k: fields.get(k) for k in expected} == expected, (sql, fields, expected)
@@ -480,6 +489,116 @@ def check_duplicate_fields(w):
     w.command("SET ROLE du_writer", "SET")
     check_duplicate(w, sql, "du_diag", "du_pair_key", None, args=(), prepared=prepared)
     w.command("RESET ROLE", "RESET")
+
+
+def check_write_errors(w):
+    def copy_error(table, data, constraint, detail, *, options=""):
+        sql = f"COPY {table} FROM STDIN" + options
+        w.sock.sendall(w.packet(b"Q", sql.encode() + b"\0"))
+        reply = w.client.read_message(w.sock)
+        assert reply[0] == b"G", (sql, reply)
+        mid = len(data) // 2
+        packets = w.exchange(w.packet(b"d", data[:mid]) + w.packet(b"d", data[mid:]) + w.packet(b"c"))
+        check_duplicate_response(w, sql, packets, table, constraint, detail)
+
+    w.command("CREATE TABLE du_write(id int PRIMARY KEY, a int, b text, "
+              "CONSTRAINT du_ba UNIQUE(b,a))", "CREATE TABLE")
+    w.command("INSERT INTO du_write VALUES(1,7,'blue'),(2,8,'red')", "INSERT 0 2")
+    check_duplicate(w, "UPDATE du_write SET id=1 WHERE id=2", "du_write", "du_write_pkey", "(id)=(1)")
+    check_duplicate(w, "UPDATE du_write SET a=$1,b=$2 WHERE id=2", "du_write",
+                    "du_ba", "(b, a)=(blue, 7)", args=(b"7", b"blue"))
+    check_duplicate(w, "INSERT INTO du_write VALUES(2,7,'blue') ON CONFLICT(id) "
+                    "DO UPDATE SET a=7,b='blue'", "du_write", "du_ba", "(b, a)=(blue, 7)")
+    copy_error("du_write", b"3,0,ok\n4,7,blue\n", "du_ba", "(b, a)=(blue, 7)", options=" (FORMAT csv)")
+    w.query("SELECT * FROM du_write ORDER BY id", tag="SELECT 2",
+            rows=[("1", "7", "blue"), ("2", "8", "red")])
+
+    w.command("CREATE TABLE du_import(k bigint PRIMARY KEY)", "CREATE TABLE")
+    w.command("INSERT INTO du_import VALUES(-9)", "INSERT 0 1")
+    # A buffered duplicate can be a previous row in this very batch, or
+    # a committed key. It need not be the last row in the final frame.
+    for value in (-9, 2):
+        copy_error("du_import", f"1\n2\n{value}\n8\n".encode(), "du_import_pkey", f"(k)=({value})")
+        w.query("SELECT k FROM du_import", rows=[("-9",)])
+
+    binary = (b"PGCOPY\n\xff\r\n\0" + bytes(8) +
+              b"".join(struct.pack("!hiq", 1, 8, n) for n in (8, -12, -12, 6)) + b"\xff\xff")
+    copy_error("du_import", binary, "du_import_pkey", "(k)=(-12)", options=" (FORMAT binary)")
+    w.query("SELECT k FROM du_import", rows=[("-9",)])
+
+    w.command("CREATE TABLE du_edit(a int, b int, c int)", "CREATE TABLE")
+    w.command("CREATE UNIQUE INDEX du_column ON du_edit(a)", "CREATE INDEX")
+    w.command("CREATE UNIQUE INDEX du_filtered ON du_edit(c,b) WHERE b>0", "CREATE INDEX")
+    w.command("INSERT INTO du_edit VALUES(1,2,3),(2,0,3)", "INSERT 0 2")
+    check_duplicate(w, "UPDATE du_edit SET a=1 WHERE a=2", "du_edit", "du_column", "(a)=(1)")
+    check_duplicate(w, "UPDATE du_edit SET b=2 WHERE a=2", "du_edit", "du_filtered", "(c, b)=(3, 2)")
+    w.query("SELECT * FROM du_edit ORDER BY a", tag="SELECT 2", rows=[("1", "2", "3"), ("2", "0", "3")])
+
+    w.command("CREATE TABLE du_pending(k int, v int, "
+              "CONSTRAINT du_later UNIQUE(v,k) DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE")
+    w.command("INSERT INTO du_pending VALUES(1,2)", "INSERT 0 1")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO du_pending VALUES(3,4),(1,2),(5,6)", "INSERT 0 3", b"T")
+    w.command("SAVEPOINT before_check", "SAVEPOINT", b"T")
+    check_duplicate(w, "SET CONSTRAINTS du_later IMMEDIATE", "du_pending", "du_later",
+                    "(v, k)=(2, 1)", ready=b"E")
+    w.command("ROLLBACK TO before_check", "ROLLBACK", b"T")
+    check_duplicate(w, "COMMIT", "du_pending", "du_later", "(v, k)=(2, 1)")
+    copy_error("du_pending", b"8\t9\n8\t9\n", "du_later", "(v, k)=(9, 8)")
+    w.query("SELECT * FROM du_pending", rows=[("1", "2")])
+
+    # A deferred violation can occur after the extended Execute has already
+    # returned its row and CommandComplete. Sync must report the same key.
+    sql = "INSERT INTO du_pending VALUES(1,2) RETURNING k"
+    for extended in (False, True):
+        if extended:
+            packets = w.exchange(w.parse(sql) + w.bind() + w.describe_portal() +
+                                 w.execute() + w.packet(b"S"))
+            assert [k for k, _ in packets] == [b"1", b"2", b"T", b"D", b"C", b"E", b"Z"], packets
+        else:
+            packets = w.send_statements(sql)
+            assert [k for k, _ in packets] == [b"T", b"D", b"E", b"Z"], packets
+        assert packets[-1] == (b"Z", b"I") and w.client.data_row_values(packets) == [[b"1"]], packets
+        check_key_fields(w, sql, packets, "du_pending", "du_later", "(v, k)=(2, 1)")
+        w.query("SELECT * FROM du_pending", rows=[("1", "2")])
+
+    w.command("CREATE ROLE du_writeonly", "CREATE ROLE")
+    w.command("GRANT INSERT, UPDATE ON du_write TO du_writeonly", "GRANT")
+    w.command("GRANT INSERT ON du_pending TO du_writeonly", "GRANT")
+    w.command("SET ROLE du_writeonly", "SET")
+    check_duplicate(w, "UPDATE du_write SET a=7,b='blue'", "du_write", "du_ba", None)
+    copy_error("du_write", b"3\t7\tblue\n", "du_ba", None)
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO du_pending VALUES(1,2)", "INSERT 0 1", b"T")
+    check_duplicate(w, "COMMIT", "du_pending", "du_later", None)
+    w.command("RESET ROLE", "RESET")
+
+    # A deferred check must use the role of the original write. Two
+    # successive rows of the same key definition may have different writers.
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO du_pending VALUES(8,9)", "INSERT 0 1", b"T")
+    w.command("SET ROLE du_writeonly", "SET", b"T")
+    w.command("INSERT INTO du_pending VALUES(1,2)", "INSERT 0 1", b"T")
+    w.command("RESET ROLE", "RESET", b"T")
+    check_duplicate(w, "COMMIT", "du_pending", "du_later", None)
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO du_pending VALUES(1,2)", "INSERT 0 1", b"T")
+    w.command("SET ROLE du_writeonly", "SET", b"T")
+    check_duplicate(w, "SET CONSTRAINTS du_later IMMEDIATE", "du_pending", "du_later",
+                    "(v, k)=(2, 1)", ready=b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("RESET ROLE", "RESET")
+    w.query("SELECT * FROM du_pending", rows=[("1", "2")])
+
+    w.command("GRANT SELECT ON du_write TO du_writeonly", "GRANT")
+    w.command("ALTER TABLE du_write ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    w.command("CREATE POLICY du_readwrite ON du_write TO du_writeonly USING (true) WITH CHECK (true)",
+              "CREATE POLICY")
+    w.command("SET ROLE du_writeonly", "SET")
+    check_duplicate(w, "UPDATE du_write SET a=7,b='blue' WHERE id=2", "du_write", "du_ba", None, args=())
+    w.command("RESET ROLE", "RESET")
+    check_duplicate(w, "UPDATE du_write SET a=7,b='blue' WHERE id=2", "du_write",
+                    "du_ba", "(b, a)=(blue, 7)")
 
 
 def check_wide_insert_keys(w, peer):
@@ -640,6 +759,7 @@ def main():
             check_multiple_insert_keys(Wire(client, sock), Wire(client, peer))
             check_wide_insert_keys(Wire(client, sock), Wire(client, peer))
         check_duplicate_fields(Wire(client, sock))
+        check_write_errors(Wire(client, sock))
         print("[UNIQUE UPDATE BATCH PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)
