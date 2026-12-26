@@ -154,6 +154,29 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="fk-default-20261226"></a>
+
+## 删除商品分类时保留商品
+
+如果要保留商品，可以先建一个“未分类”的类别，再把商品的分类编号默认值设成它的编号。下面的 `SET DEFAULT` 适用于删除分类和修改分类编号。
+
+```sql
+CREATE TABLE categories(id integer PRIMARY KEY, title text);
+INSERT INTO categories VALUES (0, 'Uncategorized'), (7, 'Gardening');
+CREATE TABLE products(
+    id integer PRIMARY KEY,
+    category_id integer DEFAULT 0 REFERENCES categories(id)
+        ON DELETE SET DEFAULT ON UPDATE SET DEFAULT
+);
+INSERT INTO products VALUES (101, 7), (102, 7);
+DELETE FROM categories WHERE id = 7;
+SELECT id, category_id FROM products ORDER BY id;
+```
+
+商品 101 和 102 都保留，分类编号变为 0。现在如果执行 `DELETE FROM categories WHERE id = 0;`，默认编号也会失去对应的分类，数据库返回 `23503`，分类和商品保持原样。
+
+可以用 `ALTER TABLE products ALTER COLUMN category_id SET DEFAULT ...` 更换默认值。没有默认值时使用 `NULL`，此时列必须允许空值。[外键限制](compatibility-contract.md#fk-default-20261226) · [重启测试](test-report.md#fk-default-20261226)
+
 <a id="incoming-keys-20261226"></a>
 
 ## 添加订单时，另一个连接能删除客户吗

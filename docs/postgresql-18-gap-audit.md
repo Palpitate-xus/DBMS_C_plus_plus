@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="fk-default-20261226"></a>
+
+## 2026-12-26 · 删除或改键时使用列默认值
+
+[PostgreSQL 18 的外键说明](https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK)规定默认值也要满足外键约束。其 [18.6 实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L1113-L1292)在子表更新后重新检查旧键，避免默认值仍指向已删除的行。[SQLite](https://www.sqlite.org/foreignkeys.html#fk_actions)也给出了缺少默认目标时拒绝删除的例子。[DuckDB](https://duckdb.org/docs/stable/sql/statements/create_table#foreign-key-constraints)对级联删除等动作有不同的支持范围。
+
+本库在父表改动完成后按旧键查找仍然匹配的子行，逐行计算默认值并检查结果。对普通表的单列整数键，在索引无法证明有匹配行时仍核对实际行，同一页的行可复用事务状态读取结果。串行化事务保留原有读取跟踪。
+
+`CONS-02` 仍为部分实现。删除时指定部分引用列、分区外键和更复杂的循环引用仍需补齐。[并发与重启](test-report.md#fk-default-20261226) · [耗时对照](performance-report-2026-10-30.md#fk-default-20261226)
+
 <a id="incoming-keys-20261226"></a>
 
 ## 2026-12-26 · 外键检查与事务结束的先后顺序

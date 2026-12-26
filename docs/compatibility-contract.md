@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="fk-default-20261226"></a>
+
+## 2026-12-26 · 外键的 SET DEFAULT
+
+普通表在 `CREATE TABLE` 和 `ALTER TABLE ... ADD CONSTRAINT` 中支持 `ON DELETE SET DEFAULT` 和 `ON UPDATE SET DEFAULT`。每个匹配行按当前列定义求默认值。复合外键的所有引用列一起赋值。列定义中写明的约束名称会保留，`pg_constraint` 对应动作代码为 `d`。
+
+默认值要满足列和外键约束。即时检查失败会撤销整条语句。可延迟的外键可以在提交前补齐新目标，但动作本身仍在原语句中执行。如果默认值仍指向刚删除的键，受测延迟约束也会立即拒绝删除。
+
+PostgreSQL 可以在 `ON DELETE SET DEFAULT` 后指定只改哪些列。本库目前对此返回 `0A000`，避免改动其余列。分区表、复杂触发器组合和所有默认表达式仍需单独验证。[示例](MANUAL.md#fk-default-20261226) · [测试范围](test-report.md#fk-default-20261226)
+
 <a id="incoming-keys-20261226"></a>
 
 ## 2026-12-26 · 两个连接同时修改有外键关系的表
