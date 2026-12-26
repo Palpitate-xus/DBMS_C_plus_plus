@@ -3919,31 +3919,37 @@ void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Ses
     // Resolve interval input, array element types and field masks in the
     // binder before returning ParseComplete, even when
     // the client only asks for Describe and never sends an input value.
-    const auto intervalDeclaration = [](const Expr* expr) {
-        const auto intervalType = [](const std::string& type) {
+    const auto inputDeclaration = [](const Expr* expr) {
+        const auto requiresBinding = [](const std::string& type, const Expr* input) {
             const auto target = ExprHelper::canonicalResultTypeName(type);
-            return target == "interval" || target == "interval[]";
+            if (target == "interval" || target == "interval[]") return true;
+            // UNKNOWN literals are converted by the integer input function
+            // during analysis. A typed text expression stays a runtime cast.
+            const auto* literal = dynamic_cast<const LiteralExpr*>(input);
+            return literal && literal->typeName.empty() && !literal->parenthesizedQuery() &&
+                !literal->value.empty() && literal->value.front() == '\'' &&
+                isIntegerParameterType(mapBuiltinTypeNameToOid(target));
         };
         if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expr); binary && binary->op == "::") {
             const auto* label = dynamic_cast<const LiteralExpr*>(binary->right.get());
-            return label && intervalType(label->value);
+            return label && requiresBinding(label->value, binary->left.get());
         }
         const auto* cast = dynamic_cast<const CastExpr*>(expr);
         if (!cast || cast->implicit) return false;
-        if (intervalType(cast->typeName)) return true;
+        if (requiresBinding(cast->typeName, cast->operand.get())) return true;
         CatalogManager::QualifiedName type;
         return !cast->typeMods.empty() && CatalogManager::parseQualifiedName(cast->typeName, type, true) &&
             (type.name == "interval" || type.name == "_interval");
     };
-    const bool intervalTarget = !select->fromClause && select->ctes.empty() &&
+    const bool inputTarget = !select->fromClause && select->ctes.empty() &&
         select->setOp == SetOp::None &&
         (std::any_of(select->selectList.begin(), select->selectList.end(),
-                     [&](const auto& item) { return intervalDeclaration(item.expr.get()); }) ||
+                     [&](const auto& item) { return inputDeclaration(item.expr.get()); }) ||
          std::any_of(select->valuesRows.begin(), select->valuesRows.end(), [&](const auto& row) {
              return std::any_of(row.begin(), row.end(),
-                 [&](const auto& value) { return intervalDeclaration(value.get()); });
+                 [&](const auto& value) { return inputDeclaration(value.get()); });
          }));
-    if(literalRows || intervalTarget || hasExpandedValues(*select) || hasProtocolScalarSignatureCall(select,session.currentDB,&sql)) {
+    if(literalRows || inputTarget || hasExpandedValues(*select) || hasProtocolScalarSignatureCall(select,session.currentDB,&sql)) {
         // This runs before ParseComplete and statement publication. Failure
         // cannot leave a named object behind or be hidden by Describe TEXT.
         (void)g_engine.prepareBoundQuery(session.currentDB,sql,protocolMetadataParameters(session,parameterOids));
@@ -5601,6 +5607,18 @@ static bool describeLateralProjection(const ProtocolQuerySyntax& syntax, Session
     return describeBoundProjection(syntax, session, columns, prepared, false);
 }
 
+// The execution parser rejects negative SELECT counts. Keep the original
+// count in the declaration AST so planning errors still precede row demand.
+static ParseResult signedCountProjection(const std::string& sql) {
+    if (SQLParser::classify(sql) != SqlCommand::Select) return {};
+    auto parsed = SQLParser{}.parseForResultDescription(sql);
+    const auto* select = parsed.isValid() ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
+    if (!select || select->fromClause || !select->ctes.empty() || select->setOp != SetOp::None ||
+        select->offsetExpr || select->limitExpr || select->fetchFirst ||
+        (select->signedOffsetCount.value_or(0) >= 0 && select->signedLimitCount.value_or(0) >= 0)) return {};
+    return parsed;
+}
+
 bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& session,
                             std::vector<PgColumnDescription>& columns,
                             const std::vector<uint32_t>& parameterOids = {}) {
@@ -5715,11 +5733,12 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if (describePreparedGroupedResult(syntax, session, columns, parameterOids)) return true;
     if (describePreparedConflictPredicateResult(syntax, session, columns, parameterOids)) return true;
     if(describePreparedRecursiveCteResult(syntax,session,columns,parameterOids))return true;
-    // ORDER BY can consume a different column than the one being returned.
-    // Describe an ordinary derived SELECT from its bound output, without opening it.
+    // Describe an ordinary derived SELECT from its bound output, without
+    // opening it. A projected expression need not reference the source.
     const auto* with = dynamic_cast<const WithStmt*>(statement);
     const auto* sorted = with ? dynamic_cast<const SelectStmt*>(with->statement.get()) : rootSelect;
-    if (sorted && !sorted->orderBy.empty() && sorted->fromClause) {
+    if (sorted && sorted->fromClause &&
+        (!sorted->orderBy.empty() || sorted->fromClause->type == FromItem::Type::Subquery)) {
         const auto& definitions = with ? with->ctes : sorted->ctes;
         const bool derived = sorted->fromClause->type == FromItem::Type::Subquery ||
             (sorted->fromClause->type == FromItem::Type::Table && !definitions.empty());
@@ -5735,7 +5754,14 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
         return true;
     SQLParser parser;
     ParseResult parsed = parser.parse(sql);
-    if (!parsed.isValid()) return false;
+    if (!parsed.isValid()) {
+        auto count = signedCountProjection(sql);
+        if (!count.isValid()) return false;
+        ProtocolSessionScope scope(session);
+        const auto bound = g_engine.bindResultDescription(session.currentDB, sql, std::move(count),
+            protocolMetadataParameters(session, parameterOids));
+        return describeBoundProjection(syntax, session, columns, bound, false);
+    }
     // Some returning expressions still require full view analysis. Use the
     // execution binder for those view writes when the declaration is unavailable.
     const auto* insert = dynamic_cast<const InsertStmt*>(statement);
@@ -6333,7 +6359,10 @@ static ProtocolConstantPlan bindConstantProjection(const SelectStmt& syntax,
     if (syntax.fromClause && syntax.fromClause->type != FromItem::Type::Table &&
         syntax.fromClause->type != FromItem::Type::Subquery) return plan;
     ProtocolSessionScope scope(session);
-    auto query = std::make_shared<PreparedQuery>(g_engine.prepareBoundQuery(session.currentDB, sql, {}, true));
+    auto query = std::make_shared<PreparedQuery>(
+        syntax.signedLimitCount.value_or(0) < 0 || syntax.signedOffsetCount.value_or(0) < 0
+        ? g_engine.bindResultDescription(session.currentDB, sql, signedCountProjection(sql), {})
+        : g_engine.prepareBoundQuery(session.currentDB, sql, {}, true));
     auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
     if (!select || query->output.size() != plan.columns.size() ||
         select->selectList.size() != plan.columns.size()) return plan;
@@ -9838,7 +9867,15 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     if(!available || identity!=fixed->second)
                         throw DbError("0A000","cached plan must not change result type");
                     const auto& parsed = preparedSyntax.parse();
-                    if (const auto* select = parsed.isValid() ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr) {
+                    ParseResult count;
+                    if (!parsed.isValid()) count = signedCountProjection(preparedSql);
+                    const auto* select = dynamic_cast<const SelectStmt*>(parsed.isValid() ? parsed.stmt.get() : count.stmt.get());
+                    if (select) {
+                        if (count.isValid()) {
+                            if (select->signedOffsetCount.value_or(0) < 0)
+                                rowCountError.emplace("2201X", "OFFSET must not be negative");
+                            else rowCountError.emplace("2201W", "LIMIT must not be negative");
+                        }
                         constants = bindConstantProjection(*select, expandedSql, session, std::move(current),
                             preparedParameterTypes.empty() ? nullptr : &projectionCosts[statement]);
                     }

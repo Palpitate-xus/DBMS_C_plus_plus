@@ -6,7 +6,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-
 from compat.numeric_type_review import Review
 from session_setting_functions_protocol_e2e_test import Wire
 
@@ -96,6 +95,32 @@ def check_demand():
             w.check('projection', messages, state=state, **expect)
 
     try:
+        def projection(sql):
+            return w.parse(sql) + w.bind() + w.describe_portal() + w.execute()
+
+        # An unknown string must be valid input for its declared integer type
+        # before the statement exists, even when no row can be returned.
+        for expr, state in (("'abcd'::int", '22P02'), ("CAST('bad' AS smallint)", '22P02'),
+                            ("'2147483648'::integer", '22003'),
+                            ("'2147483648'::integer WHERE false", '22003')):
+            exchange(projection('SELECT ' + expr), b'EZ', state, tag=None)
+        exchange(projection("SELECT '2147483648'::bigint AS v"), b'12TDCZ',
+                 rows=[('2147483648',)], fields=[('v', 20)])
+
+        # Planning an immutable expression precedes row-count checks and
+        # scanning the derived table. A valid projection can be described.
+        for suffix in ('FROM (SELECT 1) t', 'FROM (SELECT 1 WHERE false) t',
+                       'LIMIT -1', 'OFFSET -1', 'LIMIT 0', 'LIMIT -99'):
+            exchange(projection('SELECT 1/0 ' + suffix), b'1EZ', '22012', tag=None)
+        for suffix, state in (('LIMIT -1', '2201W'), ('OFFSET -1', '2201X'),
+                              ('LIMIT -2 OFFSET -1', '2201X'), ('LIMIT -1 OFFSET 0', '2201W'),
+                              ('LIMIT 0 OFFSET -2', '2201X')):
+            exchange(projection('SELECT 1 AS v ' + suffix), b'12TEZ', state,
+                     tag=None, fields=[('v', 23)])
+        for suffix in ('FROM (SELECT 1) AS t', 'LIMIT 1'):
+            exchange(projection('SELECT 1 AS v ' + suffix), b'12TDCZ', rows=[('1',)], fields=[('v', 23)])
+        exchange(projection('SELECT 0 AS v LIMIT 0'), b'12TCZ', tag='SELECT 0', fields=[('v', 23)])
+
         for i, suffix in enumerate((' LIMIT 0', ' WHERE false', ' LIMIT 1', ' OFFSET 1')):
             name = f'division{i}'.encode()
             exchange(w.parse('SELECT 1/$1' + suffix, name, (23,)), b'1Z')

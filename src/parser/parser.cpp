@@ -39,7 +39,7 @@ struct BindingParseContext {
     size_t pendingBase = 0;
     bool fetchGrammarError = false;
     bool invalidOutputAlias = false;
-    bool describeLateral = false;
+    bool describeResult = false;
     std::unordered_map<const std::string*, TokenProvenance> tokens;
 };
 thread_local BindingParseContext* bindingParse = nullptr;
@@ -2202,9 +2202,9 @@ ParseResult SQLParser::parseForResultDescription(const std::string& sql) {
     return parseBindingSyntax(sql, true);
 }
 
-ParseResult SQLParser::parseBindingSyntax(const std::string& sql, bool describeLateral) {
+ParseResult SQLParser::parseBindingSyntax(const std::string& sql, bool describeResult) {
     BindingParseContext context{sql};
-    context.describeLateral = describeLateral;
+    context.describeResult = describeResult;
     auto* saved = bindingParse;
     bindingParse = &context;
     struct Restore { BindingParseContext* saved; ~Restore() { bindingParse = saved; } } restore{saved};
@@ -4207,7 +4207,7 @@ static std::unique_ptr<FromItem> parseFromAtom(const std::vector<std::string>& t
     if (pos >= tokens.size()) return nullptr;
 
     auto item = std::make_unique<FromItem>();
-    if (bindingParse && bindingParse->describeLateral && pos + 1 < tokens.size() &&
+    if (bindingParse && bindingParse->describeResult && pos + 1 < tokens.size() &&
         tokens[pos + 1] == "(" && SQLParser::toLower(tokens[pos]) == "lateral") {
         item->lateral = true;
         ++pos;
@@ -4637,6 +4637,19 @@ static bool parseSelectCountExpression(const std::vector<std::string>& tokens,
         ~RestoreDiagnostic() { declarationSyntaxError = previous; }
     } restore{previous};
     const auto error = parseRootRowCount(tokens,next,parsed,kind);
+    // A SELECT descriptor can be published before Execute checks a signed
+    // count. Keep the negative literal only for this metadata parser.
+    if (bindingParse && bindingParse->describeResult && !statement.fromClause &&
+        !statement.setOpLhs && !statement.setOpRhs && kind != RootRowCount::Fetch &&
+        error.empty() && diagnostic.empty()) {
+        const bool offset = kind == RootRowCount::Offset;
+        const auto count = offset ? parsed.signedOffsetCount : parsed.signedLimitCount;
+        if (count && *count < 0) {
+            (offset ? statement.signedOffsetCount : statement.signedLimitCount) = count;
+            pos = next;
+            return true;
+        }
+    }
     auto& expression = kind == RootRowCount::Offset ? parsed.offsetExpr : parsed.limitExpr;
     if (!error.empty() || !diagnostic.empty() ||
         (!dynamic_cast<const ParameterExpr*>(expression.get()) &&
