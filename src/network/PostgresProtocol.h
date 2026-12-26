@@ -81,7 +81,10 @@ public:
     bool sendErrorResponse(const std::string& severity,
                            const std::string& sqlState,
                            const std::string& message,
-                           const std::string& detail = {});
+                           const std::string& detail = {},
+                           const std::string& schema = {},
+                           const std::string& table = {},
+                           const std::string& constraint = {});
     bool sendErrorResponseUntil(
         const std::string& severity, const std::string& sqlState,
         const std::string& message,

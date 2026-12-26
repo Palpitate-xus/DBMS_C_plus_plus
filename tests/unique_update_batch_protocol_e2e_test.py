@@ -352,6 +352,136 @@ def check_multiple_insert_keys(w, peer):
     w.query("SELECT t FROM mixed_u", rows=[("x",)])
 
 
+def check_duplicate(w, sql, table, constraint, detail, *, schema="public", args=None,
+                    ready=b"I", prepared=b""):
+    if args is None:
+        packets = w.send_statements(sql)
+    else:
+        parse = b"" if prepared else w.parse(sql)
+        packets = w.exchange(parse + w.bind(prepared, arguments=args) + w.execute() + w.packet(b"S"))
+        expected = ([] if prepared else [b"1"]) + [b"2", b"E", b"Z"]
+        assert [k for k, _ in packets] == expected, (sql, packets)
+    w.check(sql, packets, tag=None, state="23505", ready=ready)
+    payload, = [p for k, p in packets if k == b"E"]
+    fields = {k.decode(): v.decode() for k, v in w.client.diagnostic_fields(payload).items()}
+    expected = {"M": f'duplicate key value violates unique constraint "{constraint}"',
+                "s": schema, "t": table, "n": constraint,
+                "D": None if detail is None else f"Key {detail} already exists."}
+    assert {k: fields.get(k) for k in expected} == expected, (sql, fields, expected)
+
+
+def check_duplicate_fields(w):
+    w.command("CREATE TABLE du_diag(id int PRIMARY KEY, a int, b text,"
+              " CONSTRAINT du_pair_key UNIQUE(b,a))", "CREATE TABLE")
+    w.command("INSERT INTO du_diag VALUES(1,7,'blue')", "INSERT 0 1")
+    check_duplicate(w, "INSERT INTO du_diag VALUES(1,7,'blue')", "du_diag", "du_diag_pkey", "(id)=(1)")
+    sql = "INSERT INTO du_diag VALUES(2,7,'blue')"
+    check_duplicate(w, sql + " ON CONFLICT(id) DO NOTHING", "du_diag", "du_pair_key", "(b, a)=(blue, 7)")
+    w.command(sql + " ON CONFLICT(b,a) DO NOTHING", "INSERT 0 0")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SAVEPOINT before_key", "SAVEPOINT", b"T")
+    check_duplicate(w, "INSERT INTO du_diag VALUES(3,9,'safe'),(4,$1,$2)", "du_diag",
+                    "du_pair_key", "(b, a)=(blue, 7)", args=(b"007", b"blue"), ready=b"E")
+    packets = w.send_statements("SELECT 1")
+    w.check("failed transaction", packets, state="25P02", tag=None, ready=b"E")
+    payload, = [p for k, p in packets if k == b"E"]
+    assert {b"s", b"t", b"n", b"D"}.isdisjoint(w.client.diagnostic_fields(payload)), packets
+    w.command("ROLLBACK TO before_key", "ROLLBACK", b"T")
+    w.command("COMMIT", "COMMIT")
+    w.query("SELECT id FROM du_diag", rows=[("1",)])
+
+    w.command('CREATE SCHEMA "diag__S"', "CREATE SCHEMA")
+    w.command('CREATE TABLE "diag__S"."diag__T" ("Code" int DEFAULT 11, '
+              'CONSTRAINT "Mixed Key" UNIQUE("Code"))', "CREATE TABLE")
+    w.command('SET search_path TO "diag__S",public', "SET")
+    w.command('INSERT INTO "diag__T" DEFAULT VALUES', "INSERT 0 1")
+    check_duplicate(w, 'INSERT INTO "diag__T" DEFAULT VALUES', "diag__T", "Mixed Key",
+                    '("Code")=(11)', schema="diag__S")
+    w.command("RESET search_path", "RESET")
+
+    w.command("CREATE TABLE du_idx(x int, y int, z int)", "CREATE TABLE")
+    w.command("CREATE UNIQUE INDEX du_single ON du_idx(x)", "CREATE INDEX")
+    w.command("CREATE UNIQUE INDEX du_partial ON du_idx(z,y) WHERE y>0", "CREATE INDEX")
+    w.command("INSERT INTO du_idx VALUES(1,2,3)", "INSERT 0 1")
+    check_duplicate(w, "INSERT INTO du_idx VALUES(1,0,0)", "du_idx", "du_single", "(x)=(1)")
+    check_duplicate(w, "INSERT INTO du_idx VALUES(2,2,3)", "du_idx", "du_partial", "(z, y)=(3, 2)")
+
+    w.command("CREATE TABLE du_combo(a int,b boolean, CONSTRAINT du_combo_pk PRIMARY KEY(b,a))",
+              "CREATE TABLE")
+    w.command("INSERT INTO du_combo VALUES(1,true)", "INSERT 0 1")
+    for stmt in ("INSERT INTO du_combo SELECT 1,true",
+                 "WITH ins AS (INSERT INTO du_combo VALUES(1,true) RETURNING *) SELECT * FROM ins",
+                 "MERGE INTO du_combo USING (VALUES(1)) AS src(i) ON false "
+                 "WHEN NOT MATCHED THEN INSERT VALUES(src.i,true)"):
+        check_duplicate(w, stmt, "du_combo", "du_combo_pk", "(b, a)=(t, 1)")
+    w.command("CREATE TABLE du_gen(a int, b int GENERATED ALWAYS AS (a+1) STORED UNIQUE)",
+              "CREATE TABLE")
+    check_duplicate(w, "INSERT INTO du_gen(a) VALUES(1),(1)", "du_gen", "du_gen_b_key", "(b)=(2)")
+    w.query("SELECT * FROM du_gen", tag="SELECT 0")
+
+    def constraint_identity(name):
+        sql = "SELECT oid FROM pg_constraint WHERE conrelid='du_gen'::regclass AND conname='" + name + "'"
+        packets = w.send_statements(sql)
+        (value,), = w.client.data_row_values(packets)
+        w.check(sql, packets, rows=[(value.decode(),)])
+        return value
+
+    identity = constraint_identity("du_gen_b_key")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("ALTER TABLE du_gen RENAME CONSTRAINT du_gen_b_key TO du_rollback_key", "ALTER TABLE", b"T")
+    w.command("ROLLBACK", "ROLLBACK")
+    assert constraint_identity("du_gen_b_key") == identity
+    w.command("ALTER TABLE du_gen RENAME CONSTRAINT du_gen_b_key TO du_renamed_key", "ALTER TABLE")
+    assert constraint_identity("du_renamed_key") == identity
+    w.command("INSERT INTO du_gen(a) VALUES(2)", "INSERT 0 1")
+    check_duplicate(w, "INSERT INTO du_gen(a) VALUES(2)", "du_gen", "du_renamed_key", "(b)=(3)")
+
+    w.command("CREATE FUNCTION du_adjust() RETURNS trigger LANGUAGE plpgsql AS $$ "
+              "BEGIN NEW.a := NEW.a + 5; RETURN NEW; END $$", "CREATE FUNCTION")
+    w.command("CREATE TRIGGER du_adjust BEFORE INSERT ON du_gen FOR EACH ROW "
+              "EXECUTE FUNCTION du_adjust()", "CREATE TRIGGER")
+    check_duplicate(w, "INSERT INTO du_gen(a) VALUES(-3)", "du_gen", "du_renamed_key", "(b)=(3)")
+    w.command("ALTER TABLE du_gen DROP CONSTRAINT du_renamed_key", "ALTER TABLE")
+    w.command("INSERT INTO du_gen(a) VALUES(-3)", "INSERT 0 1")
+
+    w.command("CREATE TEMP TABLE du_temp(id int PRIMARY KEY, k int UNIQUE)", "CREATE TABLE")
+    w.command("INSERT INTO du_temp VALUES(1,2)", "INSERT 0 1")
+    schema_sql = "SELECT nspname FROM pg_namespace WHERE oid=pg_my_temp_schema()"
+    packets = w.send_statements(schema_sql)
+    (temp_name,), = w.client.data_row_values(packets)
+    w.check(schema_sql, packets, rows=[(temp_name.decode(),)])
+    assert temp_name.startswith(b"pg_temp_")
+    check_duplicate(w, "INSERT INTO du_temp VALUES(1,3)", "du_temp", "du_temp_pkey",
+                    "(id)=(1)", schema=temp_name.decode())
+    check_duplicate(w, "INSERT INTO du_temp VALUES(2,2)", "du_temp", "du_temp_k_key",
+                    "(k)=(2)", schema=temp_name.decode(), args=())
+
+    # All key columns must be readable. A row security policy still hides
+    # the detail when both column grants are present.
+    w.command("CREATE ROLE du_writer", "CREATE ROLE")
+    w.command("GRANT INSERT ON du_diag TO du_writer", "GRANT")
+    prepared = b"insert_as_owner"
+    packets = w.exchange(w.parse(sql, prepared) + w.packet(b"S"))
+    assert packets == [(b"1", b""), (b"Z", b"I")], packets
+    for grant, detail in ((None, None), ("a", None), ("b", "(b, a)=(blue, 7)")):
+        if grant:
+            w.command(f"GRANT SELECT ({grant}) ON du_diag TO du_writer", "GRANT")
+        w.command("SET ROLE du_writer", "SET")
+        check_duplicate(w, sql, "du_diag", "du_pair_key", detail)
+        check_duplicate(w, sql, "du_diag", "du_pair_key", detail, args=(), prepared=prepared)
+        w.command("RESET ROLE", "RESET")
+    w.command("REVOKE SELECT (b) ON du_diag FROM du_writer", "REVOKE")
+    w.command("SET ROLE du_writer", "SET")
+    check_duplicate(w, sql, "du_diag", "du_pair_key", None, args=(), prepared=prepared)
+    w.command("RESET ROLE", "RESET")
+    w.command("GRANT SELECT ON du_diag TO du_writer", "GRANT")
+    w.command("ALTER TABLE du_diag ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    w.command("CREATE POLICY du_write ON du_diag FOR INSERT TO du_writer WITH CHECK (true)", "CREATE POLICY")
+    w.command("SET ROLE du_writer", "SET")
+    check_duplicate(w, sql, "du_diag", "du_pair_key", None, args=(), prepared=prepared)
+    w.command("RESET ROLE", "RESET")
+
+
 def check_wide_insert_keys(w, peer):
     from incoming_foreign_key_lock_protocol_e2e_test import wait_then
 
@@ -365,7 +495,8 @@ def check_wide_insert_keys(w, peer):
 
     w.command(insert(1), "INSERT 0 1")
     for pos in (1, 8, 9, 40, 41, 42):
-        w.query(insert(2, {pos: 1}), tag=None, state="23505")
+        for args in (None, ()):
+            check_duplicate(w, insert(2, {pos: 1}), "wide_u", f"key_{pos}", f"(k{pos})=(1)", args=args)
     w.command(insert(2, {1: "NULL", 9: "NULL"}), "INSERT 0 1")
     w.query(insert(3, {1: "NULL", 9: "NULL", 42: 2}), tag=None, state="23505")
 
@@ -508,6 +639,7 @@ def main():
             check_concurrent_immediate_unique_keys(client, runner, sock, peer)
             check_multiple_insert_keys(Wire(client, sock), Wire(client, peer))
             check_wide_insert_keys(Wire(client, sock), Wire(client, peer))
+        check_duplicate_fields(Wire(client, sock))
         print("[UNIQUE UPDATE BATCH PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)

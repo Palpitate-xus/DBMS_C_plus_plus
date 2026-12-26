@@ -1,6 +1,7 @@
 #include "commands/DomainCheck.h"
 #include "commands/CopyInputOrder.h"
 #include "catalog/SystemCatalogRows.h"
+#include "catalog/InlineUniqueNames.h"
 #include "catalog/PgDefaultCatalog.h"
 #include "catalog/RelationSearchPath.h"
 #include "expression/LocalExpressionSyntax.h"
@@ -17124,6 +17125,7 @@ std::optional<StoredUniqueIntegerKey> storedUniqueIntegerKey(const TableSchema& 
 }
 
 struct InsertIntegerUniqueKey {
+    std::string constraint;
     std::vector<size_t> columns;
     std::vector<std::string> values;
     std::vector<StoredUniqueIntegerKey> fields;
@@ -31570,6 +31572,18 @@ DBStatus StorageEngine::alterTableRenameConstraint(const std::string& dbname,
     TableSchema tbl = getTableSchema(dbname, tablename);
     const std::string primaryKeyName = primaryKeyConstraintName(tbl);
 
+    std::map<std::string, std::string> inlineNames;
+    if (std::any_of(tbl.cols.begin(), tbl.cols.end(), [](const Column& c) { return c.isUnique; })) {
+        try {
+            const auto logical = CatalogService::logicalName(tablename);
+            inlineNames = inlineUniqueNames(catalogService().get(dbname),
+                logical.schema.empty() ? "public" : logical.schema, logical.name);
+        } catch (...) {
+            lockManager_.unlock(tablename);
+            throw;
+        }
+    }
+
     // Reject if the new name already names a constraint.
     auto nameInUse = [&](const std::string& n) {
         if (!primaryKeyName.empty() && primaryKeyName == n) return true;
@@ -31577,6 +31591,8 @@ DBStatus StorageEngine::alterTableRenameConstraint(const std::string& dbname,
             if (tbl.cols[i].checkConstraintName == n) return true;
         for (const auto& check : tbl.additionalCheckConstraints)
             if (check.name == n) return true;
+        for (const auto& entry : inlineNames)
+            if (entry.second == n) return true;
         for (const auto& un : tbl.uniqueConstraintNames)
             if (un == n) return true;
         for (size_t i = 0; i < tbl.fkLen(); ++i)
@@ -31613,6 +31629,19 @@ DBStatus StorageEngine::alterTableRenameConstraint(const std::string& dbname,
             found = true;
             renamedUnique = true;
         }
+    }
+    // Preserve the chosen name in the table file using the existing
+    // single-column constraint representation. Keep only one enforcement path.
+    for (size_t i = 0; !found && i < tbl.len(); ++i) {
+        auto& column = tbl.cols[i];
+        if (!column.isUnique) continue;
+        const auto existing = inlineNames.find(column.dataName);
+        if (existing == inlineNames.end() || existing->second != oldName) continue;
+        tbl.uniqueConstraintNames.resize(tbl.uniqueConstraints.size());
+        tbl.uniqueConstraints.push_back({i});
+        tbl.uniqueConstraintNames.push_back(newName);
+        column.isUnique = false;
+        found = renamedUnique = true;
     }
     bool renamedForeignKey = false;
     for (size_t i = 0; i < tbl.fkLen() && !found; ++i) {
@@ -36071,7 +36100,10 @@ DBStatus StorageEngine::insertRow(const std::string& dbname,
                                 const SqlNewRowCheck* checkNewRow,
                                 InsertBatchSchema* batchSchema,
                                 InsertConflictTarget* conflictArbiter) {
-    if (batchSchema) batchSchema->rowSuppressed_ = false;
+    if (batchSchema) {
+        batchSchema->rowSuppressed_ = false;
+        batchSchema->keyConflict_.reset();
+    }
     if (conflictingRow) conflictingRow->clear();
     if (conflictArbiter) {
         conflictArbiter->skipped = false;
@@ -37043,6 +37075,24 @@ DBStatus StorageEngine::insertInternal(
                    !c.checkExpr.empty() || !c.domainName.empty();
         });
     std::string copyPrimaryKey;
+    // Record only a confirmed violation, never a speculative match or an
+    // ON CONFLICT arbiter hit. Use final values after defaults and triggers.
+    const auto rejectedKey = [&](const std::vector<size_t>& columns, const std::string& name) {
+        if (batchSchema && !name.empty()) {
+            InsertKeyConflict conflict;
+            conflict.constraint = name;
+            for (const auto index : columns) {
+                const auto& column = tbl.cols[index].dataName;
+                const auto value = actualValues.find(column);
+                if (value == actualValues.end() || actualNullColumns.count(column))
+                    return DBStatus::DUPLICATE_KEY;
+                conflict.columns.push_back(column);
+                conflict.values.push_back(value->second);
+            }
+            batchSchema->keyConflict_ = std::move(conflict);
+        }
+        return DBStatus::DUPLICATE_KEY;
+    };
     const auto validateFinalUniqueKeys = [&]() -> DBStatus {
         if (tbl.hasPrimaryKey() && !primaryArbiter) {
             std::vector<size_t> primaryColumns;
@@ -37068,6 +37118,8 @@ DBStatus StorageEngine::insertInternal(
                 const bool canonical = !constraintNeedsCollationComparison(tbl, primaryColumns);
                 const auto checked = checkCompoundPrimaryKey(*this, dbname, tablename, tbl,
                     primaryColumns, actualValues, canonical);
+                if (checked == DBStatus::DUPLICATE_KEY)
+                    return rejectedKey(primaryColumns, primaryKeyConstraintName(tbl));
                 if (checked != DBStatus::OK) return checked;
             } else if (!pkVal.empty()) {
                 bool duplicate = false;
@@ -37121,9 +37173,16 @@ DBStatus StorageEngine::insertInternal(
                         return DBStatus::IO_ERROR;
                     }
                 }
-                if (duplicate) return DBStatus::DUPLICATE_KEY;
+                if (duplicate) return rejectedKey(primaryColumns, primaryKeyConstraintName(tbl));
             }
         }
+
+        const auto checkDeclaredKey = [&](const std::vector<size_t>& columns,
+                                          const std::vector<std::string>& values,
+                                          const std::string& name) {
+            const auto status = checkUniqueKey(columns, values);
+            return status == DBStatus::DUPLICATE_KEY ? rejectedKey(columns, name) : status;
+        };
 
         // Lock immediate integer keys in declaration order before taking one
         // fresh visibility snapshot. Never wait for a later key before proving
@@ -37161,7 +37220,7 @@ DBStatus StorageEngine::insertInternal(
             for (size_t i = locked; i > clear; --i)
                 if (!lockManager_.restoreRowLock(pending[i - 1].checkpoint)) return DBStatus::LOCK_CONFLICT;
             for (size_t i = clear; i < pending.size(); ++i) {
-                const auto status = checkUniqueKey(pending[i].columns, pending[i].values);
+                const auto status = checkDeclaredKey(pending[i].columns, pending[i].values, pending[i].constraint);
                 if (status != DBStatus::OK) return status;
             }
             pending.clear();
@@ -37178,15 +37237,15 @@ DBStatus StorageEngine::insertInternal(
         // use it to limit the visibility scan or carry a page across a wait.
         size_t groupLimit = 8;
         const auto validateUnique = [&](const std::vector<size_t>& columns,
-                                        std::vector<std::string> values) -> DBStatus {
-            if (!combineKeys) return checkUniqueKey(columns, values);
+                                        std::vector<std::string> values, std::string name) -> DBStatus {
+            if (!combineKeys) return checkDeclaredKey(columns, values, name);
             std::vector<StoredUniqueIntegerKey> fields;
             fields.reserve(columns.size());
             for (size_t i = 0; i < columns.size(); ++i) {
                 const auto field = storedUniqueIntegerField(tbl, columns[i], values[i]);
                 if (!field) {
                     const auto status = flushUniqueKeys();
-                    return status == DBStatus::OK ? checkUniqueKey(columns, values) : status;
+                    return status == DBStatus::OK ? checkDeclaredKey(columns, values, name) : status;
                 }
                 fields.push_back(*field);
             }
@@ -37200,7 +37259,7 @@ DBStatus StorageEngine::insertInternal(
                 }
                 groupLimit *= 4;
             }
-            pending.push_back({columns, std::move(values), std::move(fields), {}});
+            pending.push_back({std::move(name), columns, std::move(values), std::move(fields), {}});
             return DBStatus::OK;
         };
 
@@ -37214,10 +37273,10 @@ DBStatus StorageEngine::insertInternal(
                 actualNullColumns.count(col.dataName) != 0) {
                 continue;
             }
-            const std::string constraintName = tablename + "_" + col.dataName + "_key";
+            std::string constraintName = tablename + "_" + col.dataName + "_key";
             if (scheduleUnique(constraintName, i)) continue;
             if (isConflictKey({i})) continue;
-            const auto status = validateUnique({i}, {value->second});
+            const auto status = validateUnique({i}, {value->second}, std::move(constraintName));
             if (status != DBStatus::OK) return status;
         }
 
@@ -37251,7 +37310,7 @@ DBStatus StorageEngine::insertInternal(
             if (containsNull || scheduleUnique(constraintName, columns.front())) continue;
             if (isConflictKey(columns)) continue;
 
-            const auto status = validateUnique(columns, std::move(compositeKey));
+            const auto status = validateUnique(columns, std::move(compositeKey), std::move(constraintName));
             if (status != DBStatus::OK) return status;
         }
         if (const auto status = flushUniqueKeys(); status != DBStatus::OK) return status;
@@ -37300,6 +37359,18 @@ DBStatus StorageEngine::insertInternal(
             if (columnIndex >= tbl.len()) return DBStatus::CORRUPTED_DATA;
             const DBStatus status =
                 validateStandaloneUniqueIndex({columnIndex}, metadata.whereCondition);
+            if (status == DBStatus::DUPLICATE_KEY && batchSchema) {
+                // Single-column B-trees use the column as a storage key.
+                // Resolve their SQL name only on failure.
+                std::ifstream names(namedIndexMetaPath(*this, dbname, tablename));
+                std::string line;
+                NamedIndexInfo index;
+                while (std::getline(names, line)) {
+                    if (!parseNamedIndex(line, index)) break;
+                    if (index.accessMethod == "btree" && index.key == metadata.name)
+                        return rejectedKey({columnIndex}, index.name);
+                }
+            }
             if (status != DBStatus::OK) return status;
         }
         for (const auto& metadata : compositeIndexMetadata) {
@@ -37323,6 +37394,7 @@ DBStatus StorageEngine::insertInternal(
             }
             const DBStatus status =
                 validateStandaloneUniqueIndex(columns, metadata.whereCondition);
+            if (status == DBStatus::DUPLICATE_KEY) return rejectedKey(columns, metadata.name);
             if (status != DBStatus::OK) return status;
         }
         return DBStatus::OK;

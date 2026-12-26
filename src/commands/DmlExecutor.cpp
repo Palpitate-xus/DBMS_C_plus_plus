@@ -11,6 +11,8 @@
 #include "access/HashIndex.h"
 #include "access/PrimaryKeyIndex.h"
 #include "catalog/catalog.h"
+#include "catalog/InlineUniqueNames.h"
+#include "catalog/KeyName.h"
 #include "catalog/CatalogService.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
@@ -22,6 +24,7 @@
 #include "commands/ViewWriteShape.h"
 #include "common/BooleanCodec.h"
 #include "common/DbError.h"
+#include "common/UniqueViolation.h"
 #include "common/Config.h"
 #include "common/IntegerTextCodec.h"
 #include "common/SqlSyntax.h"
@@ -3840,6 +3843,73 @@ bool loadConflictTargetRow(const std::string& currentDB,
     return found;
 }
 
+// Build the diagnostic while the statement's effective role and relation
+// are still in scope. Never disclose individual fields of a hidden key.
+void raiseInsertConflict(Session& session, const std::string& spelling,
+                         const std::string& physical, const TableSchema& table,
+                         const StorageEngine::InsertBatchSchema& batch) {
+    if (!ScopedUniqueViolationErrors::active()) return;
+    const auto* key = batch.keyConflict();
+    CatalogManager::QualifiedName name;
+    if (!key || !CatalogManager::parseQualifiedName(spelling, name, true)) return;
+    const bool temporary = ownedTemporaryWriteName(session, spelling) == physical;
+    std::string schema = "public";
+    if (temporary) {
+        schema = sessionTempSchemaName(session);
+    } else if (physical != name.name) {
+        const auto suffix = "__" + name.name;
+        if (physical.size() <= suffix.size() ||
+            physical.compare(physical.size() - suffix.size(), suffix.size(), suffix) != 0) return;
+        schema = physical.substr(0, physical.size() - suffix.size());
+    }
+
+    std::string constraint = key->constraint;
+    if (schema.find('\0') != std::string::npos || name.name.find('\0') != std::string::npos ||
+        constraint.find('\0') != std::string::npos) return;
+    const auto& db = session.currentDB;
+    const bool visible = (!table.rowLevelSecurity || !g_engine.rlsAppliesTo(db, physical)) &&
+        (temporary || sessionIsAdmin(session) ||
+         g_engine.hasColumnPermission(db, physical, effectiveSessionRole(session),
+                                      StorageEngine::TablePrivilege::Select, key->columns));
+    std::string columns, values;
+    for (size_t i = 0; i < key->columns.size(); ++i) {
+        const auto& column = key->columns[i];
+        const auto field = std::find_if(table.cols.begin(), table.cols.end(),
+            [&](const Column& c) { return c.dataName == column; });
+        if (field == table.cols.end()) return;
+        if (key->columns.size() == 1 && field->isUnique &&
+            constraint == physical + "_" + column + "_key") {
+            constraint = generatedKeyName(name.name, {column}, "_key");
+            if (!temporary) {
+                const auto names = inlineUniqueNames(g_engine.catalogService().get(db), schema, name.name);
+                const auto stored = names.find(column);
+                if (stored != names.end()) constraint = stored->second;
+            }
+        }
+        if (!visible) continue;
+        auto value = key->values[i];
+        if (!field->isArray) {
+            const auto type = ExprHelper::canonicalResultTypeName(field->dataType);
+            if (type == "smallint" || type == "integer" || type == "bigint") {
+                const auto parsed = parsePostgresIntegerText(value, 64);
+                if (parsed.error == IntegerTextError::None) value = std::to_string(parsed.value);
+            } else if (type == "boolean") {
+                if (const auto parsed = parsePostgresBoolean(value)) value = *parsed ? "t" : "f";
+            }
+        }
+        if (i) {
+            columns += ", ";
+            values += ", ";
+        }
+        columns += SQLParser::quoteIdentifier(column);
+        values += value;
+    }
+    std::string detail;
+    if (visible && columns.find('\0') == std::string::npos && values.find('\0') == std::string::npos)
+        detail = "Key (" + columns + ")=(" + values + ") already exists.";
+    throw UniqueViolation(std::move(schema), std::move(name.name), std::move(constraint), std::move(detail));
+}
+
 bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                    const std::string& resolvedTable, bool viewTarget,
                    const std::string& originalSql, size_t returningLimit) {
@@ -4465,6 +4535,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 }
                 // A target-specific DO NOTHING must not hide a duplicate
                 // raised by a different unique constraint.
+                raiseInsertConflict(s, stmt.tableName, resolvedTable, table, batchSchema);
                 std::cout << "ERROR: Duplicate key (SQLSTATE 23505)" << std::endl;
                 return true;
             }
@@ -4565,6 +4636,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 ++inserted;
                 continue;
             }
+            raiseInsertConflict(s, stmt.tableName, resolvedTable, table, batchSchema);
             std::cout << "ERROR: Duplicate key (SQLSTATE 23505)" << std::endl;
             return true;
         }
@@ -7988,6 +8060,8 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
                 s.currentDB, targetTable, pending.values, &insertedRows,
                 pending.identityOverride, insertVirtualRows.output(), true,
                 nullptr, nullptr, nullptr, nullptr, &batchSchema);
+            if (status == DBStatus::DUPLICATE_KEY)
+                raiseInsertConflict(s, stmt.targetTable, targetTable, targetSchema, batchSchema);
             if (status != DBStatus::OK) return mutationFailure("INSERT", status);
             if (batchSchema.rowSuppressed()) continue;
             const auto& row = insertedRows.back();
@@ -10132,6 +10206,8 @@ private:
                 const auto status=g_engine.insertRow(session_.currentDB,physical_,row,returning_->empty()?nullptr:&images,
                     override,virtualRows.output(),true,nullptr,nullptr,nullptr,
                     viewRowCheck_ ? &viewRowCheck_ : nullptr, &batchSchema);
+                if (status == DBStatus::DUPLICATE_KEY && !viewSource_)
+                    raiseInsertConflict(session_, insert->tableName, physical_, table_, batchSchema);
                 if(status!=DBStatus::OK)throw DbError(sqlstateForDBStatus(status),"WITH INSERT failed");
                 if (!batchSchema.rowSuppressed()) ++count;
             };

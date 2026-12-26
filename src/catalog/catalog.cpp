@@ -3728,7 +3728,11 @@ void CatalogManager::reconcileUniqueKeyIdentities(Oid relation,
         if (name.empty() || name.find('\0') != std::string::npos || attribute < 0)
             throw DbError("XX001", "invalid unique constraint definition");
         const auto old = uniqueKeys_.find({relation, rename && rename->second == name ? rename->first : name});
-        const auto oid = old != uniqueKeys_.end() && old->second.inlineAttribute == attribute
+        // A renamed inline key is persisted as an explicitly named table
+        // constraint. Its attribute marker changes but the key is the same.
+        const bool promoted = rename && rename->second == name && !attribute &&
+            old != uniqueKeys_.end() && old->second.inlineAttribute > 0;
+        const auto oid = old != uniqueKeys_.end() && (old->second.inlineAttribute == attribute || promoted)
             ? old->second.oid : oidGen_->allocate();
         replacement.emplace(std::make_pair(relation, name), UniqueKeyIdentity{oid, attribute});
     }

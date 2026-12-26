@@ -897,7 +897,10 @@ bool PostgresProtocol::sendReadyForQuery(char transactionStatus) {
 bool PostgresProtocol::sendErrorResponse(const std::string& severity,
                                          const std::string& sqlState,
                                          const std::string& message,
-                                         const std::string& detail) {
+                                         const std::string& detail,
+                                         const std::string& schema,
+                                         const std::string& table,
+                                         const std::string& constraint) {
     std::vector<uint8_t> body;
     body.push_back('S'); appendCString(body, severity);
     body.push_back('V'); appendCString(body, severity);
@@ -906,6 +909,9 @@ bool PostgresProtocol::sendErrorResponse(const std::string& severity,
     if (!detail.empty()) {
         body.push_back('D'); appendCString(body, detail);
     }
+    if (!schema.empty()) { body.push_back('s'); appendCString(body, schema); }
+    if (!table.empty()) { body.push_back('t'); appendCString(body, table); }
+    if (!constraint.empty()) { body.push_back('n'); appendCString(body, constraint); }
     body.push_back(0);
     return sendMessage('E', body);
 }

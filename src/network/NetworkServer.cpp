@@ -15,6 +15,7 @@
 #include "CopyQuery.h"
 #include "common/version.h"
 #include "common/DbError.h"
+#include "common/UniqueViolation.h"
 #include "types/numeric.h"
 #include "common/CharacterColumn.h"
 #include "common/SqlTrivia.h"
@@ -428,6 +429,7 @@ struct QueryNotice {
 
 struct QueryResult {
     bool error = false;
+    std::shared_ptr<const UniqueViolation> uniqueViolation;
     std::string errorMessage;
     std::string sqlState = "XX000";
     bool resultSet = false;
@@ -7494,6 +7496,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
                                  bool retainOrdinarySourceDeclaration = true,
                                  bool captureTyped = false, ProtocolConstantPlan* constants = nullptr) {
     QueryResult result;
+    ScopedUniqueViolationErrors structuredKeys;
     ScopedDiagnosticCapture diagnostics([&result](StatementDiagnostic diagnostic) {
         result.notices.push_back(QueryNotice{std::move(diagnostic.severity),
             std::move(diagnostic.sqlState), std::move(diagnostic.message)});
@@ -7626,6 +7629,8 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
             result.sqlState = e.sqlState();
             result.errorMessage = e.message();
         } catch (const dbms::DbError& e) {
+            if (const auto* violation = dynamic_cast<const UniqueViolation*>(&e))
+                result.uniqueViolation = std::make_shared<UniqueViolation>(*violation);
             executionError = true;
             structuredError = true;
             result.sqlState = e.sqlState();
@@ -8293,6 +8298,16 @@ bool appendResultRow(PostgresProtocol::DataRowBatch& batch, const QueryResult& r
     return batch.append(result.rows[rowIndex], nulls, typed);
 }
 
+void sendQueryError(PostgresProtocol& protocol, const QueryResult& result, const std::string& message) {
+    const auto& violation = result.uniqueViolation;
+    if (violation && result.sqlState == violation->sqlState() && result.errorMessage == violation->message()) {
+        protocol.sendErrorResponse("ERROR", result.sqlState, result.errorMessage, violation->detail,
+                                   violation->schema, violation->table, violation->constraint);
+    } else {
+        protocol.sendErrorResponse("ERROR", result.sqlState, message);
+    }
+}
+
 void sendQueryResult(PostgresProtocol& protocol, const QueryResult& result,
                      char transactionStatus, bool sendReady = true) {
     size_t sent = 0;
@@ -8325,7 +8340,7 @@ void sendQueryResult(PostgresProtocol& protocol, const QueryResult& result,
         batch.flush();
     }
     if (result.error) {
-        protocol.sendErrorResponse("ERROR", result.sqlState, trimText(result.errorMessage));
+        sendQueryError(protocol, result, trimText(result.errorMessage));
         if (sendReady) protocol.sendReadyForQuery(transactionStatus);
         return;
     }
@@ -10448,7 +10463,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                         continue;
                     portalState.rowOffset = result.rows.size();
                 }
-                protocol.sendErrorResponse("ERROR", result.sqlState, result.errorMessage);
+                sendQueryError(protocol, result, result.errorMessage);
                 extendedQueryError = true;
             }
             else if (result.resultSet) {

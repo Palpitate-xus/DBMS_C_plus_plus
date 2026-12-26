@@ -8634,7 +8634,7 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
     if (tbl.hasPrimaryKey()) {
         const auto nameSpace = tableCatalog->getNamespaceByName(targetSchema);
         std::string primaryKeyName = !temporary && nameSpace
-            ? availablePrimaryKeyName(*tableCatalog, nameSpace->oid, targetName.name) : tname + "_pkey";
+            ? availablePrimaryKeyName(*tableCatalog, nameSpace->oid, targetName.name) : targetName.name + "_pkey";
         for (const auto& tc : stmt->constraints) {
             if (toLower(tc.type) == "primary key" && !tc.name.empty()) {
                 primaryKeyName = tc.name;

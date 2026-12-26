@@ -897,6 +897,14 @@ public:
         bool deferVirtualInputs = false);
     struct CopyInputOrder;
     struct InsertTriggerStatement;
+    // The rejected candidate in constraint order, never data from the
+    // conflicting heap tuple. The SQL layer checks access before display.
+    struct InsertKeyConflict {
+        std::string constraint;
+        std::vector<std::string> columns;
+        std::vector<std::string> values;
+    };
+
     // A statement can keep the target definition for successive rows while
     // it owns the database's shared metadata fence.
     class InsertBatchSchema {
@@ -913,6 +921,7 @@ public:
         bool materializedPopulation_ = false;
         bool statementHandlesFailure_ = false;
         bool rowSuppressed_ = false;
+        std::optional<InsertKeyConflict> keyConflict_;
         friend class CopyRowWriter;
         bool bufferCopy_ = false;
         size_t copyBytes_ = 0;
@@ -923,6 +932,9 @@ public:
         explicit InsertBatchSchema(bool statementHandlesFailure = false)
             : statementHandlesFailure_(statementHandlesFailure) {}
         bool rowSuppressed() const { return rowSuppressed_; }
+        const InsertKeyConflict* keyConflict() const {
+            return keyConflict_ ? &*keyConflict_ : nullptr;
+        }
     };
     // The logical INSERT calls these around its source and physical writes.
     // Embedded, replacement, and conflict-update writers retain their own path.
