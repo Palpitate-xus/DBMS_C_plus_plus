@@ -1,4 +1,6 @@
-# R310：TEMP view 修饰/生命周期未接通（用户暂缓）
+# R310：TEMP view 修饰与生命周期
+
+> 2026-12-26 已[恢复此项工作](deferred-scope.md)。[本轮验证](test-report.md#query-fixes-20261226)涉及临时视图的连接隔离、回滚和重启。以下是当时的调查记录。
 
 状态：按用户最新 “skip it” 要求暂缓整个 TEMP VIEW 模块；未修复，不记作完成。
 

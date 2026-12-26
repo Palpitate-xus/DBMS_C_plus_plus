@@ -1,4 +1,6 @@
-# R244：Bind常量规划与错误阶段（用户暂缓，尚未修复）
+# R244：Bind常量规划与错误阶段
+
+> 2026-12-26 已[恢复此项工作](deferred-scope.md)。[本轮验证](test-report.md#query-fixes-20261226)涉及部分常量表达式的错误时机。以下是当时的调查记录。
 
 本项来自[R242后续问题](issue-review-r242-interval-extract.md)。2026-10-24用户再次
 明确要求“skip it”，当前R244实现据此暂缓；普通continue不恢复本模块。

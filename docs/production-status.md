@@ -6,7 +6,13 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[最近一次全量测试](test-report.md#routine-loop-20261226)（数据库 `5be08b45`，测试 `bcfaf881`）通过 2127/2151 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+[本轮测试](test-report.md#query-fixes-20261226)使用版本 `ca068a8a`。2,160 个程序全部通过，512 条 SQL 与 PostgreSQL 18.6 对照通过。TLS 超时测试在启用 OpenSSL 的服务器上单独核对。此前暂停的工作已全部恢复，273 项要求中有 22 项完成、173 项部分实现、78 项待验证。
+
+## 2026-12-26 · 查询、临时视图和客户端连接
+
+修复了上轮 24 个程序涉及的问题，包括常量报错时机、分页、枚举数组、时间间隔和临时视图重名。还修复了客户端只送来部分加密数据时，导入超时后连接仍可能被继续使用的问题。查看[临时视图和条件分支示例](MANUAL.md#query-fixes-20261226)、[支持范围](compatibility-contract.md#query-fixes-20261226)和[函数及参数化查询耗时](performance-report-2026-10-30.md#query-fixes-20261226)。
+
+[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
 
 ## 2026-12-26 · 在循环中跳过或结束一组任务
 

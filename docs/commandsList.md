@@ -298,7 +298,7 @@ ALTER TABLE table_name ALTER COLUMN column_name DROP EXPRESSION [IF EXISTS];
 
 **语法**
 ```sql
-CREATE [OR REPLACE] VIEW view_name [(column_name [, ...])] AS SELECT select_clause
+CREATE [OR REPLACE] [TEMP | TEMPORARY] VIEW view_name [(column_name [, ...])] AS SELECT select_clause
     [WITH [LOCAL | CASCADED] CHECK OPTION];
 ```
 
@@ -321,6 +321,8 @@ SELECT id, name, email FROM users WHERE status = 1;
 对受支持的视图，`CHECK OPTION` 要求 `INSERT` 和 `UPDATE` 产生的新行满足视图条件，违反条件返回 `44000`。 [使用手册](MANUAL.md#9-视图与物化视图)
 
 ---
+
+同名临时视图可以在不同连接中独立存在。`pg_temp.v` 指当前连接的视图，`public.v` 指公共模式的视图。同一个临时模式里的视图和序列不能重名。见[完整示例](MANUAL.md#query-fixes-20261226)。
 
 ### CREATE MATERIALIZED VIEW
 
@@ -1124,7 +1126,7 @@ LANGUAGE SQL AS $$ SELECT x * 2 $$;
 SELECT double_value(21) AS result;  -- 42
 ```
 
-PL/pgSQL 函数可以使用变量和循环，参见[按组处理任务](MANUAL.md#routine-loop-20261226)。
+PL/pgSQL 函数可以使用变量和循环，参见[按组处理任务](MANUAL.md#routine-loop-20261226)。[条件分支](MANUAL.md#query-fixes-20261226)支持 `CASE 值 WHEN 候选值 THEN … END CASE;` 和 `CASE WHEN 条件 THEN … END CASE;` 两种写法。
 
 ---
 
@@ -1924,7 +1926,8 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) VALUES (1), (2), (3) LIMIT 1 OFFSET 1;
 | `FLOOR(n)` | `NUMERIC` | `NUMERIC` | 向下取整 | `FLOOR(3.8)` → `3` |
 | `NOW()` | 无 | `TIMESTAMP` | 当前时间戳 | `NOW()` |
 | `CURRENT_TIMESTAMP` | 无 | `TIMESTAMP` | 同 `NOW()` | `CURRENT_TIMESTAMP` |
-| `EXTRACT(part FROM t)` | `ENUM, TIMESTAMP` | `INT` | 提取日期部分 | `EXTRACT(YEAR FROM NOW())` |
+| `EXTRACT(part FROM t)` | 字段名，日期、时间、时间戳或时间间隔 | `NUMERIC` | 提取指定字段 | `EXTRACT(SECOND FROM INTERVAL '1 second')` → `1.000000` |
+| `date_part(part, t)` | 字段名文本，日期、时间、时间戳或时间间隔 | `DOUBLE PRECISION` | 提取指定字段 | `date_part('second', INTERVAL '1 second')` → `1` |
 | `CAST(expr AS type)` | `ANY, STRING` | `type` | 类型转换 | `CAST('123' AS INT)` |
 | `CONVERT(expr, type)` | `ANY, STRING` | `type` | 同 `CAST` | `CONVERT('123', INT)` |
 | `TO_NUMBER(s)` | `STRING` | `NUMERIC` | 字符串转数字 | `TO_NUMBER('42')` → `42` |

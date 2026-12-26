@@ -1,5 +1,7 @@
 # R214：NAME / NAME[] 列声明与实际读写
 
+> 2026-12-26 已[恢复此项工作](deferred-scope.md)。[本轮验证](test-report.md#query-fixes-20261226)涉及name 和 name[] 列的创建、写入及读取。以下是当时的调查记录。
+
 状态：按用户本轮 `skip it` 暂缓。停止本项修复与验证，不计为已解决。
 
 ## 问题及修改方法
@@ -21,13 +23,13 @@ NAME 不接受类型修饰符，必须在通用数值修饰符转换前以 42601
 
 ## 新验证及参考期望纠正
 
-`tests/name_column_ddl_test.cpp.draft` 为 165 项原生检查。
+`tests/name_column_ddl_test.cpp` 为 165 项原生检查。
 覆盖七种合法拼写、真实持久化布局/OID19/OID1003、默认插入、NAME/数组实际行、
 字面量 `NULL` 与 SQL NULL 位、CHECK/NOT NULL 拒绝且不留残行、修饰符及无效身份，
 以及同名用户 domain、显式内建和内建优先时的列选择。
 原生拒绝接口检验 Boolean/DbError 和数据库状态，不将 stdout 冒充结构化 SQLSTATE。
 
-`tests/name_column_ddl_protocol_draft.py` 为 279 项完整协议检查。
+`tests/name_column_ddl_protocol_e2e_test.py` 为 279 项完整协议检查。
 检查七种拼写的真实 CREATE/INSERT/UPDATE/DEFAULT/约束/查询/删除，
 标量及数组的值、空串、SQL NULL、OID、宽度、typmod、来源、格式、tag 和成功消息顺序；
 84 条非法修饰符及无效类型身份严格核对 SQLSTATE，无数据或成功 tag。

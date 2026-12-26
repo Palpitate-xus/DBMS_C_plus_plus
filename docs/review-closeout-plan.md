@@ -2,7 +2,11 @@
 
 近期修复与历次验证集中见[审查索引](review-index.md#近期修复与验证记录)，当前实现和性能范围见[状态说明](production-status.md#当前状态与验证范围)。
 
-## 原273项的下一阶段验收计划
+## 当前验收范围
+
+2026-12-26 已[恢复此前暂停的全部工作](deferred-scope.md)。[功能清单](postgresql-18-gap-audit.md)列出 273 项要求和已验证的范围。[最新测试](test-report.md#query-fixes-20261226)记录本轮执行结果。下文及 10 月的 [review-requirement-clauses.json](review-requirement-clauses.json) 中的 `scopeRule` 和暂停标记仅记录当时安排。
+
+## 2026-10-13 的验收计划和结果
 
 1. 完整矩阵（本阶段当前输入已验收）：accepted-only与Root各原72入口实际全0，
    原顺序、断言、默认15秒与持久化保留，详见[完整记录](issue-review-current-full72-revalidation.md)。

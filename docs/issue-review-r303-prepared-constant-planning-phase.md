@@ -1,4 +1,6 @@
-# R303：prepared 常量规划与 custom/generic 失败阶段（DEFERRED）
+# R303：prepared 常量规划与 custom/generic 失败阶段
+
+> 2026-12-26 已[恢复此项工作](deferred-scope.md)。[本轮验证](test-report.md#query-fixes-20261226)涉及预备查询的常量计算和错误时机。以下是当时的调查记录。
 
 状态：按用户最新“skip it”暂缓；未修复。R302 声明修复后，完整 704 在两侧仍各有
 12 个此类阶段差异；R271 的 24 个大数场景另列，不混计。本项没有生产候选。

@@ -154,6 +154,40 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="query-fixes-20261226"></a>
+
+## 在当前连接中筛选任务
+
+临时视图只在创建它的连接中可用。在另一个连接里，可以用同一个名字创建不同的视图。删除临时视图或断开连接不会删除原表。
+
+```sql
+CREATE TABLE tasks (id integer PRIMARY KEY, priority name);
+INSERT INTO tasks VALUES (1, 'high'), (2, 'low');
+CREATE TEMP VIEW urgent AS SELECT id FROM tasks WHERE priority = 'high';
+SELECT id FROM urgent;
+
+DO LANGUAGE 'plpgsql' $job$
+BEGIN
+    FOR i IN 1..3 LOOP
+        CASE i
+            WHEN 1, 2 THEN CONTINUE;
+            WHEN 3 THEN INSERT INTO tasks VALUES (i, 'high');
+        END CASE;
+    END LOOP;
+END
+$job$;
+
+SELECT id FROM urgent ORDER BY id;
+DROP VIEW urgent;
+DROP TABLE tasks;
+```
+
+第一次查询只返回编号 1。匿名块跳过前两次循环，在第三次插入一条任务。第二次查询返回编号 1 和 3。
+
+也可以把判断条件写进各个 `WHEN`，例如 `CASE WHEN i < 3 THEN CONTINUE; ELSE NULL; END CASE;`。如果没有分支匹配，又没写 `ELSE`，PL/pgSQL 会报错 `20000`。如果希望此时什么都不做，可以写 `ELSE NULL;`。
+
+[测试范围](test-report.md#query-fixes-20261226) · [已知限制](compatibility-contract.md#query-fixes-20261226)
+
 <a id="routine-loop-20261226"></a>
 
 ## 在嵌套循环里跳到下一组

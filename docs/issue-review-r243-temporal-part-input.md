@@ -1,4 +1,6 @@
-# R243：EXTRACT/date_part 输入签名与语法角色（用户暂缓）
+# R243：EXTRACT/date_part 输入签名与语法角色
+
+> 2026-12-26 已[恢复此项工作](deferred-scope.md)。[本轮验证](test-report.md#query-fixes-20261226)涉及EXTRACT 和 date_part 的语法与输入类型。以下是当时的调查记录。
 
 本项记录R242保留的输入资格问题：21个不支持类型与10个EXTRACT NULL字段语法控制。
 真实PG18.6已捕获948条额外不可变结果，覆盖494关键字、六个重载、NULL、引号/限定名、
@@ -8,7 +10,11 @@
 使用真正输入类型选择重载，不能让NULL/空输入绕过资格，也不能将类型规则套给opaque
 native替换。完整协议包含NULL实际表行、WHERE false、LIMIT0及纯Describe。
 
-## 状态与实测
+## 当前测试入口
+
+[日期输入](../tests/temporal_part_input_test.cpp)、[自定义函数](../tests/temporal_part_callback_identity_test.cpp)和[协议检查](../tests/temporal_part_input_protocol_e2e_test.py)均已加入正式清单。日期输入中的标量子查询由原生查询执行器运行。
+
+## 当时的状态与实测
 
 按用户最新“skip it”停止本模块；没有实施生产源码修复，也没有注册或接受新增测试。
 现有四份未跟踪夹具与日志保留，不能将这些失败计为已修复。

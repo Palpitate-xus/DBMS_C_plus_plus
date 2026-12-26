@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="query-fixes-20261226"></a>
+
+## 2026-12-26 · 预备查询、类型和存储函数
+
+- 查阅 [PostgreSQL 的预备语句规则](https://www.postgresql.org/docs/18/sql-prepare.html)和[协议交互说明](https://www.postgresql.org/docs/18/protocol-flow.html)。通过逐条发送解析、绑定、描述和执行请求，核对错误发生阶段、列信息和取号次数。单独检查每次执行最多返回一行的场景。
+- [PostgreSQL 的 PL/pgSQL 分支](https://www.postgresql.org/docs/18/plpgsql-control-structures.html)区分没有匹配分支和空的 `ELSE`。[SQLite 的 CASE 表达式](https://sqlite.org/lang_expr.html#the_case_expression)与 [DuckDB 的分支求值实现](https://github.com/duckdb/duckdb/blob/main/src/execution/expression_executor/execute_case.cpp)同样会跳过已匹配值的后续分支。本库用序列计数检查哪些表达式实际执行。
+- 参考 [PostgreSQL 的数值类型](https://www.postgresql.org/docs/18/datatype-numeric.html)和本地 18.6 源码的 `numeric_fac`，分开处理显式列精度和阶乘的返回范围。用独立的大整数计算核对输出。还按[临时视图规则](https://www.postgresql.org/docs/18/sql-createview.html)验证不同连接使用同名视图时的可见性。
+
+本批没有新增完成项。[运行示例](MANUAL.md#query-fixes-20261226) · [测试结果](test-report.md#query-fixes-20261226) · [耗时对照](performance-report-2026-10-30.md#query-fixes-20261226)
+
 <a id="routine-loop-20261226"></a>
 
 ## 2026-12-26 · 循环变量、带标签的跳转和查询排序
