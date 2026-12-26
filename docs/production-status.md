@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#integer-ranges-20261226)使用版本 `5666f172`。2,170 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#database-locks-20261226)使用版本 `a60d9928`。2,172 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 取消导入、数据库改名和事务号文件
+
+修复了取消导入后连接可能一直等待的问题。数据库目录使用不同路径时仍共用锁，备份标记失效时保留目录。事务号文件异常时拒绝读写，已检查恢复原文件后的重启结果。[使用限制](compatibility-contract.md#database-locks-20261226) · [读写耗时](performance-report-2026-10-30.md#database-locks-20261226)
 
 ## 2026-12-26 · 整数范围和列表查询
 

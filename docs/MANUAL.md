@@ -154,6 +154,26 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="database-locks-20261226"></a>
+
+## 导入中断后继续查询
+
+使用 `COPY ... FROM STDIN` 时，如果服务端已返回错误，当前导入的修改会回滚。普通查询客户端可以等到 `ReadyForQuery` 后继续发送 SQL，无需再发送导入结束消息。使用扩展查询的客户端仍需发送 `Sync`。如果正在显式事务中，先执行 `ROLLBACK`，或回到导入前建立的保存点。
+
+## 给数据库改名
+
+使用管理员账号连接到另一个数据库。先让其他客户端断开与目标库的连接。下面的示例创建一个空库，改名后再删除。请先确认两个名称都未使用，任何一步失败就停止。
+
+```sql
+CREATE DATABASE db_demo;
+ALTER DATABASE db_demo RENAME TO db_demo_new;
+DROP DATABASE db_demo_new;
+```
+
+返回 `55006` 时，检查是否还有连接或事务在使用这个库。`3D000` 表示找不到可操作的源库。`42P04` 表示目标名称已被占用，即使同名目录没有出现在数据库列表中也会报错。遇到这种情况，请先检查数据目录及备份记录，保留原文件。
+
+[目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
+
 <a id="integer-ranges-20261226"></a>
 
 ## 按一组编号或一段范围查记录

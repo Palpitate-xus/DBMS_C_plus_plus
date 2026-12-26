@@ -8,6 +8,18 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="database-locks-20261226"></a>
+
+## 2026-12-26 · 导入错误、数据库名称锁和事务号读取
+
+[PostgreSQL 的 COPY 协议](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-COPY)规定，服务端发现导入错误后退出导入模式，客户端可能已经发出更多数据。[18.6 的消息处理代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/postgres.c)会忽略这些迟到的消息。本库已验证普通查询和扩展查询的不同结束条件。`PROTO-06` 仍为部分实现，双向复制流和慢客户端下的全部行为仍待验证。
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/dbcommands.c#L2821-L2894)先找到数据库编号，加锁后再确认名称仍然匹配。[SQLite](https://www.sqlite.org/fileformat.html#schema_cookie)用模式版本判断预备语句是否需要重新编译。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/main/prepared_statement_data.cpp)检查目录标识和版本。这里要解决的是路径别名和目录增删，所以本库在每次取锁时确认当前路径，不跨请求缓存目录是否存在。
+
+[PostgreSQL 的事务号](https://www.postgresql.org/docs/18/transaction-id.html)可以延迟到写入时分配。本库仍在文件锁内读取最新计数，减少重复的路径检查，保留跨进程分配与恢复检查。
+
+`CAT-08`、`TXN-01` 和 `TXN-07` 仍为部分实现。建库选项、逐语句快照和完整的锁冲突与排队规则仍需继续验证。[测试](test-report.md#database-locks-20261226) · [耗时](performance-report-2026-10-30.md#database-locks-20261226)
+
 <a id="integer-ranges-20261226"></a>
 
 ## 2026-12-26 · 从整数条件提取索引范围
