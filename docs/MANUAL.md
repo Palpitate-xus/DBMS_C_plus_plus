@@ -154,6 +154,24 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="catalog-sort-20261226"></a>
+
+## 查看排序是否用了磁盘
+
+下面的查询会实际执行一次，请把 `shops` 换成已有表名，或先运行[下一节的建表语句](#unique-catalog-20261226)。
+
+```sql
+EXPLAIN (FORMAT JSON, ANALYZE TRUE, TIMING FALSE)
+SELECT conname, conkey, condeferrable
+FROM pg_constraint
+WHERE conrelid='shops'::regclass::oid AND contype='u'
+ORDER BY conname;
+```
+
+在 JSON 中找到 `TypedSort`。如果 `sortMethod` 是 `memory`，这个步骤在内存里完成。如果是 `external merge`，排序时使用了临时文件。输入已经有序时，可能只显示 `presortedInput` 和 `spilled`。单个排序步骤的结果不能代表整个查询的内存用量。
+
+[不同内存设置的测试](test-report.md#catalog-sort-20261226) · [耗时对照](performance-report-2026-10-30.md#catalog-sort-20261226)
+
 <a id="unique-catalog-20261226"></a>
 
 ## 查询唯一约束

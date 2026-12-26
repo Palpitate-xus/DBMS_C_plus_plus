@@ -8,6 +8,18 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="catalog-sort-20261226"></a>
+
+## 2026-12-26 · 查询约束和查看排序方式
+
+[PostgreSQL 18.6 的 namecmp](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/name.c#L135-L145)在 C 排序规则下直接比较名称字节。[SQLite](https://www.sqlite.org/optoverview.html#using_co_routines_to_defer_work_until_after_the_sorting)介绍了如何将部分表达式推迟到排序之后求值。[DuckDB](https://duckdb.org/2025/09/24/sorting-again)区分排序键和随行数据。
+
+`781fa879` 在默认排序规则下直接比较 `name`。对于已取得且不需要重新绑定参数的行，排序后的输出可以直接读取当前记录。延迟求值的表达式仍在原有阶段执行。普通排序完成后，执行计划可以显示是否使用临时文件。
+
+`CAT-03`、`OPT-10` 和 `OPT-16` 保持部分实现。系统目录仍有缺项，排序步骤的报告也不能证明所有算子均满足内存限制，或所有执行计划都与 PostgreSQL 相同。
+
+[查询示例](MANUAL.md#catalog-sort-20261226) · [测试结果](test-report.md#catalog-sort-20261226) · [读写耗时](performance-report-2026-10-30.md#catalog-sort-20261226)
+
 <a id="unique-catalog-20261226"></a>
 
 ## 2026-12-26 · 从系统目录读取唯一约束

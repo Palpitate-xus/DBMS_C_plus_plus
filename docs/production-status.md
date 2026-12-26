@@ -6,7 +6,13 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#unique-catalog-20261226)使用版本 `b040663a`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#catalog-sort-20261226)使用版本 `781fa879`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 约束查询和排序方式
+
+执行计划现在可以显示普通 `TypedSort` 排序是否写入了临时文件。读取系统目录时，部分查询能在过滤、排序和输出之间复用已经检查过的记录。已验证内存排序和磁盘排序的查询结果。
+
+[用法](MANUAL.md#catalog-sort-20261226) · [测试](test-report.md#catalog-sort-20261226) · [读写耗时](performance-report-2026-10-30.md#catalog-sort-20261226)
 
 ## 2026-12-26 · 查询唯一约束
 
