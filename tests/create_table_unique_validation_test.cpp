@@ -1,4 +1,5 @@
 #include "catalog/type_registry.h"
+#include "common/DbError.h"
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
 #include "test_utils.h"
@@ -40,15 +41,23 @@ int main() {
     session.currentDB = database;
     dbms::DdlExecutor ddl;
 
-    assert(ddl.executeSql(
+    const auto expectCreateError = [&](const std::string& sql, const char* state) {
+        try {
+            ddl.executeSql(sql, session);
+            assert(false && "expected CREATE TABLE to throw a SQL error");
+        } catch (const dbms::DbError& error) {
+            assert(error.sqlState() == state);
+        }
+    };
+    expectCreateError(
         "CREATE TABLE missing_unique (id INT, code INT, "
         "UNIQUE (code, missing))",
-        session));
+        "42703");
     assert(!g_engine.tableExists(database, "missing_unique"));
 
-    assert(ddl.executeSql(
+    expectCreateError(
         "CREATE TABLE duplicate_unique (id INT, UNIQUE (id, id))",
-        session));
+        "42701");
     assert(!g_engine.tableExists(database, "duplicate_unique"));
 
     assert(ddl.executeSql(

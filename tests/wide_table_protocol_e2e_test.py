@@ -137,11 +137,23 @@ def steps(prefix):
     add('unique-add', f'ALTER TABLE {many} ADD CONSTRAINT {prefix}_uk32 UNIQUE (c0032)',
         kind='ALTER TABLE')
     add('unique-added', f'INSERT INTO {many}(c0032) VALUES(32)', state='23505')
+    # Failed CREATE must leave the same table name available. Failed ALTER
+    # must preserve the old row and leave no partial key in pg_constraint.
+    for label, kind in [('pk', 'PRIMARY KEY'), ('uk', 'UNIQUE')]:
+        for case, last, error in [('repeat', 'a', '42701'), ('missing', 'absent', '42703')]:
+            add(f'create-{label}-{case}', f'CREATE TABLE {alt}(a int,b int,{kind}(a,b,{last}))',
+                state=error)
+    add('invalid-keys-not-published', f'SELECT * FROM {alt}', state='42P01')
     add('alter-key-create', f'CREATE TABLE {alt}({declaration(33)})', setup=True)
     add('alter-key-seed', f'INSERT INTO {alt} VALUES({values},33)', setup=True)
     for label, kind in [('pk','PRIMARY KEY'), ('uk','UNIQUE')]:
+        for case, last, error in [('repeat', 'c0001', '42701'), ('missing', 'absent', '42703')]:
+            add(f'alter-{label}-{case}', f'ALTER TABLE {alt} ADD CONSTRAINT {prefix}_{label} '
+                f'{kind}(c0001,c0032,{last})', state=error)
         add('alter-too-wide-' + label, f'ALTER TABLE {alt} ADD CONSTRAINT {prefix}_{label} '
             f'{kind}({keys},c0033)', state='54011')
+    add('no-partial-key', "SELECT conname FROM pg_constraint "
+        f"WHERE conrelid='{alt}'::regclass::oid AND contype IN ('p','u')", [], [19])
     add('alter-key-add', f'ALTER TABLE {alt} ADD CONSTRAINT {prefix}_pk PRIMARY KEY({keys})',
         kind='ALTER TABLE')
     add('alter-key-duplicate', f'INSERT INTO {alt} VALUES({values},34)', state='23505')
@@ -182,7 +194,7 @@ def steps(prefix):
 
 def main():
     run(steps, entry_file=__file__, cohort='wide_table',
-        expected_checks=84)
+        expected_checks=94)
 
 
 if __name__ == '__main__':

@@ -127,14 +127,14 @@ int main() {
         "54011");
     assert(!g_engine.tableExists(database, "like_overflow"));
 
-    assert(ddl.executeSql(
+    expectCreateError(
         "CREATE TABLE missing_pk (id INT, PRIMARY KEY (missing))",
-        session));
+        "42703");
     assert(!g_engine.tableExists(database, "missing_pk"));
 
-    assert(ddl.executeSql(
+    expectCreateError(
         "CREATE TABLE duplicate_pk_column (id INT, PRIMARY KEY (id, id))",
-        session));
+        "42701");
     assert(!g_engine.tableExists(database, "duplicate_pk_column"));
 
     assert(ddl.executeSql(

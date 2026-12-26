@@ -3268,6 +3268,23 @@ static void rejectVirtualKey(const TableSchema& table,const std::vector<std::str
         throw DbError("0A000",std::string(role)+" on virtual generated columns are not supported");
 }
 
+// Resolve table-level index keys in declaration order before CREATE or ALTER
+// publishes anything. The storage API's INVALID_VALUE loses the SQLSTATE.
+static std::vector<size_t> resolveIndexKeyColumns(const TableSchema& table,
+        const std::vector<std::string>& names, const std::string& kind) {
+    std::vector<size_t> indices;
+    for (const auto& name : names) {
+        size_t index = 0;
+        while (index < table.len() && table.cols[index].dataName != name) ++index;
+        if (index == table.len())
+            throw DbError("42703", "column \"" + name + "\" named in key does not exist");
+        if (std::find(indices.begin(), indices.end(), index) != indices.end())
+            throw DbError("42701", "column \"" + name + "\" appears twice in " + kind + " constraint");
+        indices.push_back(index);
+    }
+    return indices;
+}
+
 struct PendingIdentitySequence {
     std::string column;
     uint32_t oid = 0;
@@ -4665,6 +4682,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 const std::string type = toLower(tc.type);
                 if(type=="primary key" || type=="unique" || type=="foreign key") {
                     const auto actual=g_engine.getTableSchema(s.currentDB,tableName);
+                    if (type != "foreign key") resolveIndexKeyColumns(actual, tc.columns, type);
                     rejectVirtualKey(actual,tc.columns,type=="foreign key"?"foreign keys":"indexes");
                     if(type=="foreign key") {
                         const auto referenced=resolveTableName(s,tc.refTable);
@@ -8400,28 +8418,7 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
                           << std::endl;
                 return true;
             }
-            std::vector<size_t> primaryColumns;
-            std::set<size_t> distinctColumns;
-            for (const auto& cname : tc.columns) {
-                size_t columnIndex = tbl.len();
-                for (size_t i = 0; i < tbl.len(); ++i) {
-                    if (tbl.cols[i].dataName == cname) {
-                        columnIndex = i;
-                        break;
-                    }
-                }
-                if (columnIndex >= tbl.len()) {
-                    std::cout << "ERROR: PRIMARY KEY column \"" << cname
-                              << "\" does not exist" << std::endl;
-                    return true;
-                }
-                if (!distinctColumns.insert(columnIndex).second) {
-                    std::cout << "ERROR: PRIMARY KEY column \"" << cname
-                              << "\" appears more than once" << std::endl;
-                    return true;
-                }
-                primaryColumns.push_back(columnIndex);
-            }
+            auto primaryColumns = resolveIndexKeyColumns(tbl, tc.columns, t);
             rejectVirtualKey(tbl,tc.columns,"indexes");
             tbl.pkColIndices = std::move(primaryColumns);
             for (const size_t columnIndex : tbl.pkColIndices) {
@@ -8435,28 +8432,7 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
                           << std::endl;
                 return true;
             }
-            std::vector<size_t> idxs;
-            std::set<size_t> distinctColumns;
-            for (const auto& cname : tc.columns) {
-                size_t columnIndex = tbl.len();
-                for (size_t i = 0; i < tbl.len(); ++i) {
-                    if (tbl.cols[i].dataName == cname) {
-                        columnIndex = i;
-                        break;
-                    }
-                }
-                if (columnIndex >= tbl.len()) {
-                    std::cout << "ERROR: UNIQUE column \"" << cname
-                              << "\" does not exist" << std::endl;
-                    return true;
-                }
-                if (!distinctColumns.insert(columnIndex).second) {
-                    std::cout << "ERROR: UNIQUE column \"" << cname
-                              << "\" appears more than once" << std::endl;
-                    return true;
-                }
-                idxs.push_back(columnIndex);
-            }
+            auto idxs = resolveIndexKeyColumns(tbl, tc.columns, t);
             rejectVirtualKey(tbl,tc.columns,"indexes");
             tbl.uniqueConstraints.push_back(std::move(idxs));
             auto name = tc.name;
