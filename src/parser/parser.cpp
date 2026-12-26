@@ -2326,6 +2326,7 @@ static ExprPtr parseAtTimeZoneExpr(const std::vector<std::string>& tokens, size_
 static ExprPtr parseUnaryExpr(const std::vector<std::string>& tokens, size_t& pos);
 static ExprPtr parseCastExpr(const std::vector<std::string>& tokens, size_t& pos);
 static ExprPtr parsePostfixExpr(const std::vector<std::string>& tokens, size_t& pos);
+static int timeZoneValueKeywordKind(const std::string& token);
 static ExprPtr parsePrimaryExpr(const std::vector<std::string>& tokens, size_t& pos);
 
 // Entry point
@@ -3612,6 +3613,52 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
             return func;
         }
 
+        // SQL EXTRACT accepts a field label and a single expression. Lower
+        // the label here so qualified and quoted extract() keep ordinary
+        // value arguments, and nested FROM tokens belong to the nested AST.
+        if (!hasSecond && !hasThird && firstLower == "extract") {
+            const auto syntax = [] {
+                const DbError error("42601", "invalid EXTRACT syntax");
+                retainDeclarationSyntaxError(error);
+                throw error;
+            };
+            if (pos + 1 >= tokens.size() || SQLParser::toLower(tokens[pos + 1]) != "from") syntax();
+            const auto& token = tokens[pos];
+            auto field = std::make_unique<LiteralExpr>();
+            if (isStringLiteralToken(token)) {
+                field->value = token;
+            } else {
+                const bool quoted = token.size() > 2 && token.front() == '"' && token.back() == '"';
+                const auto label = parseRoutineIdentifier(token);
+                if (!quoted) {
+                    const unsigned char start = token.empty() ? 0 : token.front();
+                    if (!(std::isalpha(start) || start == '_' || start >= 0x80)) syntax();
+                    if (timeZoneValueKeywordKind(token) && label != "year" && label != "month" &&
+                        label != "day" && label != "hour" && label != "minute" && label != "second") syntax();
+                }
+                field->value = "'";
+                for (const char ch : label) {
+                    field->value.push_back(ch);
+                    if (ch == '\'') field->value.push_back(ch);
+                }
+                field->value += "'";
+            }
+            func->schema = "pg_catalog";
+            func->funcName = "extract";
+            func->args.push_back(std::move(field));
+            pos += 2;
+            if (pos >= tokens.size() || tokens[pos] == ")") syntax();
+            auto source = parseExpr(tokens, pos);
+            if (!source || pos >= tokens.size() || tokens[pos] != ")") syntax();
+            ++pos;
+            if (pos < tokens.size()) {
+                const auto next = SQLParser::toLower(tokens[pos]);
+                if (next == "filter" || next == "over" || next == "within") syntax();
+            }
+            func->args.push_back(std::move(source));
+            return func;
+        }
+
         // TRIM is SQL grammar, not a direction encoded as an argument value.
         // Lower only the unquoted, unqualified keyword to the actual system
         // callee. Leave quoted/qualified function calls and nested tokens alone.
@@ -3661,7 +3708,7 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
 
         // Legacy keyword-arg normalization for ordinary function spellings.
         std::string fnLow = SQLParser::toLower(func->funcName);
-        if (fnLow == "overlay" || fnLow == "trim" || fnLow == "extract") {
+        if (fnLow == "overlay" || fnLow == "trim") {
             std::vector<std::string>& tok2 = const_cast<std::vector<std::string>&>(tokens);
             // tok2 aliases the caller-owned token buffer; keyword rewrite below.
             int depth = 1; size_t e2 = pos;
@@ -3677,8 +3724,6 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
                 } else if (fnLow == "trim") {
                     if (lk2 == "both" || lk2 == "leading" || lk2 == "trailing") tok2[k2] = "'" + lk2 + "'";
                     else if (lk2 == "from") tok2[k2] = ",";
-                } else if (fnLow == "extract") {
-                    if (lk2 == "from") tok2[k2] = ",";
                 }
                 ++k2;
             }
@@ -3807,6 +3852,12 @@ static ExprPtr parsePrimaryExprImpl(const std::vector<std::string>& tokens, size
             }
             auto arg = parseExpr(tokens, pos);
             parseArg(std::move(arg));
+            if (pos < tokens.size() && SQLParser::toLower(tokens[pos]) == "from" &&
+                (fnLow == "extract" || func->funcName == "\"extract\"")) {
+                const DbError error("42601", "expected comma between function arguments");
+                retainDeclarationSyntaxError(error);
+                throw error;
+            }
             // PostgreSQL POSITION(needle IN haystack): the IN keyword acts
             // as the argument separator inside position()/strpos().
             if (pos + 1 < tokens.size() && tokens[pos] == "," ) {

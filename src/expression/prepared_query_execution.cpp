@@ -260,6 +260,14 @@ bool runtimeCastInput(const std::string& spelling) {
         declaration.find("\".\"") != std::string::npos);
 }
 
+// Like timestamp input, interval_in is STABLE. A typed string requires
+// its conversion at execution. UNKNOWN input belongs to literal analysis.
+bool temporalCastUsesSessionSettings(std::string_view source, std::string_view target) {
+    if (target == "interval" && (source == "text" || source == "character varying" ||
+        source == "character" || source == "name")) return true;
+    return timestampCastUsesSessionSettings(source, target);
+}
+
 std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
     const ExprEvaluator& evaluator, const ConstantPlanningRoles* roles = nullptr) {
     if (!expression || expression->preparedSubquery) return std::nullopt;
@@ -342,7 +350,7 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         // record_in is STABLE, not IMMUTABLE. UNKNOWN input was checked by
         // binding; typed string I/O must wait for a reached runtime value.
         if (dynamic_cast<const NamedRecordInputCast*>(cast) || runtimeCastInput(cast->typeName)) return std::nullopt;
-        if (constant && timestampCastUsesSessionSettings(ExprHelper::canonicalResultTypeName(
+        if (constant && temporalCastUsesSessionSettings(ExprHelper::canonicalResultTypeName(
                 ExprHelper::inferParsedInputType(cast->operand.get())),
                 ExprHelper::canonicalResultTypeName(cast->typeName))) return std::nullopt;
     }
@@ -429,7 +437,7 @@ std::optional<ExprValue> simplifyCaseConstants(ExprPtr& expression,
         const auto left = simplifyCaseConstants(binary->left,evaluator,roles);
         if (binary->op == "::") {
             const auto* target = dynamic_cast<const LiteralExpr*>(binary->right.get());
-            if (target && (runtimeCastInput(target->value) || (left && timestampCastUsesSessionSettings(
+            if (target && (runtimeCastInput(target->value) || (left && temporalCastUsesSessionSettings(
                     ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(binary->left.get())),
                     ExprHelper::canonicalResultTypeName(target->value))))) return std::nullopt;
         }

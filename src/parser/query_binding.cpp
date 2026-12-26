@@ -126,7 +126,9 @@ void validateInternalCharInputCast(const std::string& input,const std::string& t
 void validateIntervalInputCast(const std::string& input,const std::string& target) {
     const auto destination=common_type_detail::canonical(target);
     if(destination!="interval" && destination!="interval[]")return;
-    const auto source=common_type_detail::canonical(input);
+    // Wire OID 19 is deliberately schema-qualified to prevent shadowing.
+    const auto source = input == "pg_catalog.name" ? "name" :
+        input == "pg_catalog.name[]" ? "name[]" : common_type_detail::canonical(input);
     static const std::set<std::string> inputs={"unknown","text","varchar","bpchar","name","time","interval"};
     if(destination=="interval[]") {
         const bool array=common_type_detail::array(source);

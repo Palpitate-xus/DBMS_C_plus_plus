@@ -202,8 +202,13 @@ static void test_extract_date_part() {
     assert(callFn(eval, "extract",
                   {F("second"), IV("00:00:00.1234575")}).value ==
            "0.123458");
+    // PostgreSQL keeps six decimal places for EXTRACT even if rounding
+    // carries into the next whole second. DATE_PART returns float8.
     assert(callFn(eval, "extract",
-                  {F("second"), IV("00:00:00.9999999")}).value == "1");
+                  {F("second"), IV("00:00:00.9999999")}).value == "1.000000");
+    assert(callFn(eval, "extract", {F("second"), IV("0 seconds")}).value == "0.000000");
+    assert(callFn(eval, "extract", {F("second"), IV("-2 seconds")}).value == "-2.000000");
+    assert(callFn(eval, "date_part", {F("second"), IV("00:00:00.9999999")}).value == "1");
     assert(callFn(eval, "extract",
                   {F("second"), IV("0.1234567 seconds")}).value ==
            "0.123457");

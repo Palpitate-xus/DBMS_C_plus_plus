@@ -254,7 +254,8 @@ static bool isDeclaredStringTransform(const std::string& name) {
 }
 
 static bool isCoreOverloadedScalarName(const std::string& name) {
-    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="sqrt" || name=="abs" || isDeclaredStringTransform(name) || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc";
+    return name=="text" || name=="exp" || name=="ln" || name=="log" || name=="log10" || name=="sqrt" || name=="abs" || isDeclaredStringTransform(name) || isNumericScaleScalarName(name) || name=="gcd" || name=="lcm" || name=="factorial" || name=="date_bin" || name=="date_trunc" ||
+           name=="extract" || name=="date_part";
 }
 
 static bool isIntegralRoundingScalarName(const std::string& name) {
@@ -8565,6 +8566,19 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="width_bucket"){ static const auto* const value = new const std::vector<ScalarSignature>{
         {{"numeric","numeric","numeric","integer"},"integer"},
         {{"double precision","double precision","double precision","integer"},"integer"}}; return *value; }
+    if (name == "extract" || name == "date_part") {
+        // These are true overloads. Reject unsupported types even for NULL,
+        // but leave opaque replacements and stored overloads to the resolver.
+        const auto signatures = [](const char* result) {
+            return new const std::vector<ScalarSignature>{
+                {{"text","date"}, result, 'i'}, {{"text","time"}, result, 'i'},
+                {{"text","timetz"}, result, 'i'}, {{"text","timestamp"}, result, 'i'},
+                {{"text","timestamptz"}, result, 's'}, {{"text","interval"}, result, 'i'}};
+        };
+        static const auto* const extract = signatures("numeric");
+        static const auto* const datePart = signatures("double precision");
+        return name == "extract" ? *extract : *datePart;
+    }
     if(name=="date_bin"){ static const auto* const value = new const std::vector<ScalarSignature>{
         {{"interval","timestamp","timestamp"},"timestamp"},
         {{"interval","timestamptz","timestamptz"},"timestamptz"}}; return *value; }
@@ -8586,6 +8600,21 @@ std::string scalarSignatureInputType(const std::string& type) {
     // BYTEA's overload identity, not its encoded textual datum format.
     if(canonical=="binary" || canonical=="varbinary")return "bytea";
     return canonical;
+}
+
+// Older direct C++ callers supply both field and date as raw TEXT cells.
+// SQL values use quoted UNKNOWNs, casts, column references or parameters.
+// Do not apply this compatibility path to any of those SQL expressions.
+bool legacyNativeExtractText(const FunctionCallExpr& call) {
+    if (call.sourceBegin != std::string::npos || !call.schema.empty() ||
+        call.args.size() != 2 || !call.namedArgs.empty() || call.hasOver ||
+        call.filter || call.distinct || !call.orderBy.empty() || !call.aggregateOrderKeys.empty()) return false;
+    for (const auto& argument : call.args) {
+        const auto* literal = dynamic_cast<const LiteralExpr*>(argument.get());
+        if (!literal || literal->sourceBegin != std::string::npos ||
+            literal->typeName != "text" || isQuotedString(literal->value)) return false;
+    }
+    return true;
 }
 
 bool legacyNativeTextArray(const FunctionCallExpr* call) {
@@ -9267,6 +9296,7 @@ ResolvedScalarFunction resolveScalarFunction(
     engine = engine ? engine : &g_engine;
     auto path = schema.empty() ? configuredFunctionNamespaces() : std::vector<std::string>{schema};
     const bool declared = !scalarSignatures(result.name).empty() &&
+        !(syntax == "extract" && legacyNativeExtractText(*call)) &&
         ownsScalarSignatures(result.name, signatureCallback == registry.end() ? nullptr : &signatureCallback->second);
     if (declared) {
         // Legacy row-context consumers do not yet own column declarations.
@@ -10293,6 +10323,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
     const auto updated=functions_.find(name);
     const auto invocationCallback=updated==functions_.end()?callback:&*updated;
     if(invocationCallback!=functionRegistry().end() && !invocationCallback->second.target<BoundScalarRoutine>() &&
+       !(name == "extract" && legacyNativeExtractText(*e)) &&
        !scalarSignatures(name).empty() && ownsScalarSignatures(name,&invocationCallback->second)) {
         auto* owner=sqlValueEngine_?sqlValueEngine_:&g_engine;
         std::vector<std::string> inputs;
@@ -16787,7 +16818,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
     for(const auto* name:{"current_user","session_user","current_database","current_schema"})
         volatility_[name]='s';
     // timestamp 'YYYY-MM-DD[ HH:MM:SS]'.
-    auto extractImpl = [float8Text](const std::vector<ExprValue>& a, bool intervalNumeric) -> ExprValue {
+    auto extractImpl = [](const std::vector<ExprValue>& a, bool intervalNumeric) -> ExprValue {
         const bool declaredInterval = a.size() >= 2 &&
             toLower(a[1].typeName).find("interval") != std::string::npos;
         const char* intervalResultType = intervalNumeric || !declaredInterval ? "numeric" : "double precision";
@@ -16799,7 +16830,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
             const auto nullResult = [&] { return ExprValue(intervalResultType, "", true); };
             const auto integralResult = [&](long long value) {
                 return ExprValue(intervalResultType,
-                    intervalNumeric ? std::to_string(value) : float8Text(static_cast<double>(value)), false);
+                    intervalNumeric ? std::to_string(value) : formatFloatingCastValue(static_cast<double>(value)), false);
             };
             // EXTRACT uses the interval-unit namespace first, then date/time
             // keywords. PG compares the first ten unit bytes, without trimming
@@ -16871,7 +16902,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
                 value += static_cast<double>(interval.months / 12) * 31557600.0;
                 value += static_cast<double>(interval.months % 12) * 2592000.0;
                 value += static_cast<double>(interval.days) * 86400.0;
-                return ExprValue("double precision", float8Text(value), false);
+                return ExprValue("double precision", formatFloatingCastValue(value), false);
             }
             if (field == "year") return integralResult(interval.months / 12);
             if (field == "month") return integralResult(interval.months % 12);
@@ -16898,14 +16929,10 @@ void ExprEvaluator::registerStatelessBuiltins() {
                 const double value = field == "second"
                     ? static_cast<double>(seconds) + static_cast<double>(fraction) / 1000000.0
                     : static_cast<double>(seconds) * 1000.0 + static_cast<double>(fraction) / 1000.0;
-                return ExprValue("double precision", float8Text(value), false);
+                return ExprValue("double precision", formatFloatingCastValue(value), false);
             }
-            if (field == "second") {
-                // Retain the existing integer-SECOND display boundary; the
-                // separately deferred presentation/carrier work is not resumed.
-                if (secondMicros % 1000000LL == 0) return integralResult(secondMicros / 1000000LL);
+            if (field == "second")
                 return ExprValue("numeric", formatMicrosNumeric(secondMicros), false);
-            }
             const bool negative = secondMicros < 0;
             const auto magnitude = static_cast<unsigned long long>(negative ? -secondMicros : secondMicros);
             std::string fraction = std::to_string(magnitude % 1000);
@@ -16921,21 +16948,23 @@ void ExprEvaluator::registerStatelessBuiltins() {
             "timezone_minute"
         };
         if (!temporalUnits.count(field)) {
-            throw std::runtime_error(
+            throw DbError("22023",
                 "unit \"" + field +
-                "\" not recognized for temporal type (SQLSTATE 22023)");
+                "\" not recognized for temporal type");
         }
         const std::string sourceType = toLower(a[1].typeName);
-        if (sourceType == "date") {
+        // The date overload of DATE_PART uses timestamp at midnight.
+        // EXTRACT on a date instead rejects time-of-day units.
+        if (sourceType == "date" && intervalNumeric) {
             static const std::set<std::string> unsupportedDateUnits = {
                 "hour", "minute", "second", "milliseconds",
                 "microseconds", "timezone", "timezone_hour",
                 "timezone_minute"
             };
             if (unsupportedDateUnits.count(field)) {
-                throw std::runtime_error(
+                throw DbError("0A000",
                     "unit \"" + field +
-                    "\" not supported for type date (SQLSTATE 0A000)");
+                    "\" not supported for type date");
             }
         }
         const bool timeInput = sourceType == "time" ||
@@ -16954,11 +16983,10 @@ void ExprEvaluator::registerStatelessBuiltins() {
                 (!zonedTime && (field == "timezone" ||
                                 field == "timezone_hour" ||
                                 field == "timezone_minute"))) {
-                throw std::runtime_error(
+                throw DbError("0A000",
                     "unit \"" + field + "\" not supported for type " +
                     (zonedTime ? "time with time zone" :
-                                 "time without time zone") +
-                    " (SQLSTATE 0A000)");
+                                 "time without time zone"));
             }
             const auto parsedTime = parseTimeForExtract(a[1].value);
             if (!parsedTime)
@@ -17029,10 +17057,9 @@ void ExprEvaluator::registerStatelessBuiltins() {
             const bool withTimeZone = sourceType == "timestamptz" ||
                 sourceType == "timestamp with time zone";
             if (!withTimeZone) {
-                throw std::runtime_error(
+                throw DbError("0A000",
                     "unit \"" + field +
-                    "\" not supported for timestamp without time zone "
-                    "(SQLSTATE 0A000)");
+                    "\" not supported for timestamp without time zone");
             }
             // This evaluator's session/time-zone model is UTC-only.
             return ExprValue("numeric", "0", false);
@@ -17171,6 +17198,8 @@ void ExprEvaluator::registerStatelessBuiltins() {
                 static_cast<__int128>(parsedTimestamp->micros) -
                 static_cast<__int128>(parseTimestampToSeconds(
                     "1970-01-01 00:00:00")) * 1000000;
+            if (sourceType == "date")
+                return ExprValue("numeric", std::to_string(static_cast<int64_t>(epochMicros / 1000000)), false);
             return ExprValue(
                 "numeric", formatMicrosNumeric(epochMicros), false);
         } else {
@@ -17179,7 +17208,12 @@ void ExprEvaluator::registerStatelessBuiltins() {
         return ExprValue("numeric", std::to_string(r), false);
     };
     functions_["extract"] = [extractImpl](const std::vector<ExprValue>& a) { return extractImpl(a, true); };
-    functions_["date_part"] = [extractImpl](const std::vector<ExprValue>& a) { return extractImpl(a, false); };
+    functions_["date_part"] = [extractImpl](const std::vector<ExprValue>& a) {
+        const auto result = extractImpl(a, false);
+        if (result.isNull) return ExprValue("double precision", "", true);
+        if (result.typeName == "double precision") return result;
+        return ExprValue("double precision", formatFloatingCastValue(parseDoubleCastValue(result)), false);
+    };
 
     // make_date(y, m, d) -> 'YYYY-MM-DD'
     functions_["make_date"] = [](const std::vector<ExprValue>& a) {

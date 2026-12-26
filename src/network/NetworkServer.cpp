@@ -3654,7 +3654,7 @@ bool hasProtocolScalarSignatureCall(const Stmt* statement,const std::string& dat
             const auto folded = SQLParser::toLower(name.name);
             const bool plannedMathCall = parsedName &&
                 (isLogarithmScalarName(folded) || isDegreeTrigScalarName(folded) ||
-                 folded=="date_bin" || folded=="date_trunc");
+                 folded=="date_bin" || folded=="date_trunc" || folded=="extract" || folded=="date_part");
             const bool trimCall=parsedName && isTrimScalarName(folded);
             const bool scaleCall=parsedName && (folded=="starts_with" || folded=="ascii" || folded=="chr" || isNumericScaleScalarName(folded) || folded=="gcd" || folded=="lcm" || folded=="factorial");
             // These finite declared calls need whole-query transformation: FILTER's
@@ -3905,14 +3905,16 @@ void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Ses
                 return literal && !literal->preparedSubquery && !literal->parenthesizedQuery();
             });
         });
-    // A qualified interval type takes a field mask. Resolve the actual
-    // declaration in the binder before returning ParseComplete, even when
+    // Resolve interval input, array element types and field masks in the
+    // binder before returning ParseComplete, even when
     // the client only asks for Describe and never sends an input value.
     const auto intervalDeclaration = [](const Expr* expr) {
         const auto* cast = dynamic_cast<const CastExpr*>(expr);
-        if (!cast || cast->implicit || cast->typeMods.empty()) return false;
+        if (!cast || cast->implicit) return false;
+        const auto target = ExprHelper::canonicalResultTypeName(cast->typeName);
+        if (target == "interval" || target == "interval[]") return true;
         CatalogManager::QualifiedName type;
-        return CatalogManager::parseQualifiedName(cast->typeName, type, true) &&
+        return !cast->typeMods.empty() && CatalogManager::parseQualifiedName(cast->typeName, type, true) &&
             (type.name == "interval" || type.name == "_interval");
     };
     const bool intervalTarget = !select->fromClause && select->ctes.empty() &&
@@ -4160,7 +4162,8 @@ void inferProtocolWholeScalarParameters(const ProtocolQuerySyntax& querySyntax,S
     const bool namedSort = parsedName && functionName.name == "array_sort";
     const bool plannedMath = parsedName &&
         (isLogarithmScalarName(functionName.name) || isDegreeTrigScalarName(functionName.name) ||
-         functionName.name=="date_bin" || functionName.name=="date_trunc");
+         functionName.name=="date_bin" || functionName.name=="date_trunc" ||
+         functionName.name=="extract" || functionName.name=="date_part");
     if ((!namedSort && !call->namedArgs.empty()) || (call->args.empty() && call->namedArgs.empty())) return;
     const auto belowCasts = [](const Expr* value) -> const Expr* {
         for (;;) {

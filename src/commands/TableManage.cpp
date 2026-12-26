@@ -53145,7 +53145,8 @@ static std::string applyScalarFunc(const StorageEngine::SelectExpr& expr,
             ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
         const auto* call = select && select->selectList.size() == 1
             ? dynamic_cast<const FunctionCallExpr*>(select->selectList.front().expr.get()) : nullptr;
-        if (!call || !call->schema.empty() || SQLParser::toLower(call->funcName) != expr.funcName)
+        if (!call || (!call->schema.empty() && call->schema != "pg_catalog") ||
+            SQLParser::toLower(call->funcName) != expr.funcName)
             throw DbError("42601", "invalid EXTRACT expression");
         std::map<std::string, std::string> values, types;
         std::set<std::string> nulls;

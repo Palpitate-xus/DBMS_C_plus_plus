@@ -21304,8 +21304,32 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
         any_of(candidate->selectList.begin(), candidate->selectList.end(), [&](const auto& item) {
             return sequenceTarget(sequenceTarget, item.expr.get());
         });
+    // String-to-interval conversion depends on the interval input settings.
+    // Its error belongs to actual execution, after the result declaration.
+    // Untyped literal input is still validated before execution.
+    const auto intervalInput = [](const dbms::Expr* expression) {
+        const auto cast = [](const dbms::Expr* value, string& type) -> const dbms::Expr* {
+            if (const auto* node = dynamic_cast<const dbms::CastExpr*>(value)) {
+                type = dbms::ExprHelper::canonicalResultTypeName(node->typeName);
+                return node->operand.get();
+            }
+            if (const auto* node = dynamic_cast<const dbms::BinaryOpExpr*>(value); node && node->op == "::") {
+                if (const auto* label = dynamic_cast<const dbms::LiteralExpr*>(node->right.get())) {
+                    type = dbms::ExprHelper::canonicalResultTypeName(label->value);
+                    return node->left.get();
+                }
+            }
+            return nullptr;
+        };
+        string target, source;
+        const auto* input = cast(expression, target);
+        return input && target == "interval" && cast(input, source) &&
+            (source == "text" || source == "character varying" || source == "character" || source == "name");
+    };
     const bool fromlessDemand = !candidate->fromClause &&
-        (projectsSequence || candidate->whereClause || candidate->limit || candidate->offset ||
+        (projectsSequence || any_of(candidate->selectList.begin(), candidate->selectList.end(),
+            [&](const auto& item) { return intervalInput(item.expr.get()); }) ||
+         candidate->whereClause || candidate->limit || candidate->offset ||
          !candidate->orderBy.empty() || needsDomainCast);
     const bool physicalColumnCandidate = candidate->fromClause &&
         candidate->fromClause->type == dbms::FromItem::Type::Table;
@@ -36605,7 +36629,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     ? dynamic_cast<const dbms::SelectStmt*>(parsedExtract.stmt.get()) : nullptr;
                 const auto* extractCall = extractSelect && extractSelect->selectList.size() == 1
                     ? dynamic_cast<const dbms::FunctionCallExpr*>(extractSelect->selectList.front().expr.get()) : nullptr;
-                if (extractCall && extractCall->schema.empty() &&
+                if (extractCall && (extractCall->schema.empty() || extractCall->schema == "pg_catalog") &&
                     dbms::SQLParser::toLower(extractCall->funcName) == "extract") {
                     dbms::StorageEngine::SelectExpr expression;
                     expression.displayName = itemAlias.empty() ? "extract" : itemAlias;
