@@ -4229,28 +4229,42 @@ static std::string integerIndexCastType(const std::string& spelling) {
     return {};
 }
 
-static bool integerIndexLiteralTree(const Expr* expression) {
-    if (!expression || expression->preparedSubquery) return false;
-    if (const auto* literal = dynamic_cast<const LiteralExpr*>(expression)) {
-        if (literal->arraySubquery || literal->parenthesizedQuery()) return false;
-        const auto type = SQLParser::toLower(literal->typeName);
-        return type.empty() || type == "unknown" || type == "text" ||
-            type == "smallint" || type == "integer" || type == "bigint";
-    }
+// CAST and postfix :: must pass the same builtin-only check. In particular,
+// an unqualified type alias such as int4 can resolve to a user domain.
+static std::string integerIndexCastTarget(const Expr* expression) {
+    if (!expression || expression->preparedSubquery) return {};
     if (const auto* cast = dynamic_cast<const CastExpr*>(expression))
-        return cast->typeMods.empty() && !integerIndexCastType(cast->typeName).empty() &&
-            integerIndexLiteralTree(cast->operand.get());
-    if (const auto* cast = dynamic_cast<const BinaryOpExpr*>(expression)) {
-        // The postfix spelling keeps the target declaration in its right
-        // child. Never treat a user type as a builtin cast solely by name.
-        const auto* target = dynamic_cast<const LiteralExpr*>(cast->right.get());
-        return cast->op == "::" && target && !target->preparedSubquery &&
-            !target->arraySubquery && !target->parenthesizedQuery() &&
-            !integerIndexCastType(target->value).empty() && integerIndexLiteralTree(cast->left.get());
+        return cast->typeMods.empty() ? integerIndexCastType(cast->typeName) : std::string{};
+    const auto* cast = dynamic_cast<const BinaryOpExpr*>(expression);
+    if (!cast || cast->op != "::") return {};
+    const auto* target = dynamic_cast<const LiteralExpr*>(cast->right.get());
+    if (!target || target->preparedSubquery || target->arraySubquery || target->parenthesizedQuery()) return {};
+    return integerIndexCastType(target->value);
+}
+
+static const LiteralExpr* integerIndexLiteral(const Expr* expression) {
+    while (expression && !expression->preparedSubquery) {
+        if (const auto* literal = dynamic_cast<const LiteralExpr*>(expression)) {
+            if (literal->arraySubquery || literal->parenthesizedQuery()) return nullptr;
+            const auto type = SQLParser::toLower(literal->typeName);
+            if (type.empty() || type == "unknown" || type == "text" ||
+                type == "smallint" || type == "integer" || type == "bigint") return literal;
+            return nullptr;
+        }
+        if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression)) {
+            if (unary->op != "+" && unary->op != "-") return nullptr;
+            expression = unary->operand.get();
+            continue;
+        }
+        if (integerIndexCastTarget(expression).empty()) return nullptr;
+        if (const auto* cast = dynamic_cast<const CastExpr*>(expression))
+            expression = cast->operand.get();
+        else if (const auto* postfix = dynamic_cast<const BinaryOpExpr*>(expression))
+            expression = postfix->left.get();
+        else
+            return nullptr;
     }
-    if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression))
-        return (unary->op == "+" || unary->op == "-") && integerIndexLiteralTree(unary->operand.get());
-    return false;
+    return nullptr;
 }
 
 // Wire Bind inputs can use postfix :: or CAST(literal AS
@@ -4261,7 +4275,7 @@ static std::optional<ExprValue> constantIntegerIndexInput(const Expr* expression
                                                          const std::string& type) {
     const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
     if ((!dynamic_cast<const CastExpr*>(expression) && !dynamic_cast<const BinaryOpExpr*>(expression) &&
-         !(literal && literal->analyzedPrimitiveConstant)) || !integerIndexLiteralTree(expression))
+         !(literal && literal->analyzedPrimitiveConstant)) || !integerIndexLiteral(expression))
         return std::nullopt;
     try {
         ExprEvaluator evaluator;
@@ -5232,23 +5246,23 @@ static const Expr* compositeTextEnvelope(const Expr* node) {
 // only these text casts, integer constants and ordinary literal leaves.
 static std::optional<std::string> compositeLiteralValue(const Expr* input,
                                                         const std::string& type) {
-    if (const auto* cast = dynamic_cast<const CastExpr*>(input)) {
-        if (type == "text") {
-            CatalogManager::QualifiedName target;
-            if (cast->implicit || !cast->typeMods.empty() || cast->preparedSubquery ||
-                !CatalogManager::parseQualifiedName(cast->typeName, target) ||
-                target.schema != "pg_catalog" ||
-                (target.name != "text" && target.name != "varchar")) return {};
-            // Cast a decoded string only. Numeric/boolean-to-text casts use
-            // their SQL output spelling, which may differ from the input.
-            if (!dynamic_cast<const LiteralExpr*>(cast->operand.get())) return {};
-            input = cast->operand.get();
-        } else {
-            const auto target = integerIndexCastType(cast->typeName);
-            if (target.empty()) return {};
+    if (type != "text") {
+        const auto target = integerIndexCastTarget(input);
+        if (!target.empty()) {
             const auto value = constantIntegerIndexInput(input, target);
             return value ? compositeEqualityValue(type, value->value) : std::nullopt;
         }
+        if (dynamic_cast<const CastExpr*>(input)) return {};
+    } else if (const auto* cast = dynamic_cast<const CastExpr*>(input)) {
+        CatalogManager::QualifiedName target;
+        if (cast->implicit || !cast->typeMods.empty() || cast->preparedSubquery ||
+            !CatalogManager::parseQualifiedName(cast->typeName, target) ||
+            target.schema != "pg_catalog" ||
+            (target.name != "text" && target.name != "varchar")) return {};
+        // Cast a decoded string only. Numeric/boolean-to-text casts use
+        // their SQL output spelling, which may differ from the input.
+        if (!dynamic_cast<const LiteralExpr*>(cast->operand.get())) return {};
+        input = cast->operand.get();
     }
     std::string inputType;
     const auto literal = brinLiteralInput(input, &inputType);
@@ -6734,11 +6748,8 @@ static std::optional<IntegerPageEndpoint> integerPageEndpoint(const Expr* expres
 
     // The wire frontend expands each Bind into a constant with its declared
     // cast. The equality lookup already proves and decodes these pure inputs.
-    std::string type;
-    if (const auto* cast = dynamic_cast<const CastExpr*>(expression))
-        type = integerIndexCastType(cast->typeName);
-    else if (literal && literal->analyzedPrimitiveConstant)
-        type = integerIndexCastType(literal->typeName);
+    auto type = literal && literal->analyzedPrimitiveConstant
+        ? integerIndexCastType(literal->typeName) : integerIndexCastTarget(expression);
     if (type.empty()) return {};
     const auto input = constantIntegerIndexInput(expression, type);
     return input ? parseIntegerPageEndpoint(input->value, std::move(type)) : std::nullopt;
@@ -6807,11 +6818,16 @@ static std::optional<StorageEngine::IntegerPartitionFilter> integerKeyPredicate(
         if (remaining) *remaining -= list->elements.size();
         Filter points;
         for (const auto& element : list->elements) {
-            const auto* literal = dynamic_cast<const LiteralExpr*>(element.get());
-            if (literal && !literal->preparedSubquery && literal->typeName.empty() &&
-                SQLParser::toLower(literal->value) == "null") continue;
             const auto endpoint = integerPageEndpoint(element.get(), inputs);
-            if (!endpoint) return {};
+            if (!endpoint) {
+                // In a positive IN filter a NULL cannot add a matching key.
+                // Only strip strict builtin wrappers around a literal NULL.
+                // The original predicate still owns SQL three-valued results.
+                const auto* literal = integerIndexLiteral(element.get());
+                if (literal && literal->typeName.empty() && SQLParser::toLower(literal->value) == "null")
+                    continue;
+                return {};
+            }
             points.intervals.emplace_back(endpoint->value, endpoint->value);
         }
         Filter normalized;
@@ -19302,8 +19318,7 @@ bool isIntegerPrimaryCastEquality(const TableSchema& table, const Expr* predicat
     const auto equality = integerKeyEquality(table, predicate);
     if (!equality) return false;
     const auto* cast = dynamic_cast<const BinaryOpExpr*>(equality->input);
-    const auto* target = cast && cast->op == "::" ? dynamic_cast<const LiteralExpr*>(cast->right.get()) : nullptr;
-    return target && integerIndexCastType(target->value) == equality->type && integerIndexLiteralTree(cast);
+    return cast && integerIndexCastTarget(cast) == equality->type && integerIndexLiteral(cast);
 }
 
 OpPtr QueryPlanner::buildSelectPlan(StorageEngine* engine, const PlanContext& inputContext) {

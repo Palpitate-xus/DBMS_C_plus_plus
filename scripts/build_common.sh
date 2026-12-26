@@ -607,6 +607,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/portal_bound_range_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/prepared_result_revalidation_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/integer_parameter_cast_index_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/integer_cast_range_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/cast_projection_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/temporary_view_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/numeric_binary_zero_scale_known_gap.py)

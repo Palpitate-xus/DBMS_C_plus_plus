@@ -26,7 +26,11 @@ def main():
         query("INSERT INTO explain_boolean VALUES (1,8,'x and or y'),(2,7,'x'),"
               "(3,7,'it''s or quoted'),(4,NULL,NULL),(5,9,'x');")
         query("CREATE INDEX explain_boolean_v ON explain_boolean(v);")
-        cases = (("id=1 OR id=2", 2),
+        # Integer ranges can be intersected without expanding 2**12
+        # branches. EXPLAIN must run the same bound plan as SELECT.
+        repeated_keys = " AND ".join("(id=1 OR id=2)" for _ in range(12))
+        cases = ((repeated_keys, 2),
+                 ("id=1 OR id=2", 2),
                  ("id=1 OR id=2 AND v=8", 1),
                  ("(id=1 OR id=2) AND v=7", 1),
                  ("(id=1 OR id=2) AND (v=7 OR v=8)", 2),
@@ -45,7 +49,8 @@ def main():
                 assert document["actualRows"] == expected, (sql, document)
             text = "\n".join(row[0] for row in query("EXPLAIN ANALYZE " + sql))
             assert "Actual rows: " + str(expected) in text, (sql, text)
-        huge = " AND ".join("(id=1 OR id=2)" for _ in range(12))
+        # A mixed-column disjunction still needs the bounded expansion.
+        huge = " AND ".join("(id=1 OR v=7)" for _ in range(12))
         for predicate, expected_state in ((huge, "54000"),
                                           ("NOT (id=1 OR id=2)", "0A000"),
                                           ("false", "0A000")):

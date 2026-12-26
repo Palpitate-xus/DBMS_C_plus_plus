@@ -5940,6 +5940,23 @@ static bool usesBoundCalendarComparison(const dbms::SelectStmt& select, const st
         select.fromClause->type == dbms::FromItem::Type::Table && needsTypedComparison(select.whereClause.get(), true));
 }
 
+// Keep EXPLAIN and execution on the same bound path for candidate key
+// unions. The planner must still prove source identity, types and bounds.
+static bool hasIntegerRangeAlternatives(const dbms::Expr* expression) {
+    if (!expression || expression->preparedSubquery) return false;
+    if (const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(expression)) {
+        if (binary->op == "OR") return true;
+        if (binary->op == "IN") {
+            const auto* list = dynamic_cast<const dbms::RowExpr*>(binary->right.get());
+            return list && !list->constructor && !list->preparedSubquery;
+        }
+        return binary->op == "AND" && (hasIntegerRangeAlternatives(binary->left.get()) ||
+                                       hasIntegerRangeAlternatives(binary->right.get()));
+    }
+    const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(expression);
+    return call && call->schema.empty() && call->funcName == "NOT BETWEEN";
+}
+
 static bool explainNeedsTypedPlan(const dbms::SelectStmt& select) {
     if (containsPreparedMultirowExpression(select) || !select.fromClause || !select.fromClause->alias.empty() || select.offset ||
         (select.limit && !*select.limit) || select.orderBy.size() > 1) return true;
@@ -6218,7 +6235,10 @@ static bool handleExplain(const string& sql, Session& s) {
             const auto physical = resolveTableName(s, select->fromClause->tableName, true);
             const auto schema = g_engine.getTableSchema(s.currentDB, physical);
             return dbms::QueryPlanner::usesDeclaredFilterCollations(*select, schema) ||
-                dbms::mayUseIntegerSecondaryKeys(g_engine, s.currentDB, *prepared, *select, schema);
+                dbms::mayUseIntegerSecondaryKeys(g_engine, s.currentDB, *prepared, *select, schema) ||
+                (schema.hasPrimaryKey() && hasIntegerRangeAlternatives(select->whereClause.get()) &&
+                 dbms::QueryPlanner::mayUseIntegerPrimaryRangeAlternatives(
+                     g_engine, s.currentDB, *prepared, *select, schema));
         };
         // Binding can replace an explicit OID cast with its numeric value.
         // The original cast still requires the typed EXPLAIN planner.
@@ -21450,18 +21470,8 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
                     [&](const auto& item) { return storedCast(storedCast, item.expr.get()); });
             typedSortDemand = ordinaryTypedSortDemand(*candidate, schema);
             declaredPredicateCollations = dbms::QueryPlanner::usesDeclaredFilterCollations(*candidate, schema);
-            const auto hasRangeAlternatives = [](const auto& visit, const dbms::Expr* expression) -> bool {
-                if (!expression || expression->preparedSubquery) return false;
-                if (const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(expression)) {
-                    if (binary->op == "OR") return true;
-                    return binary->op == "AND" &&
-                        (visit(visit, binary->left.get()) || visit(visit, binary->right.get()));
-                }
-                const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(expression);
-                return call && call->schema.empty() && call->funcName == "NOT BETWEEN";
-            };
             possibleRangeAlternatives = schema.hasPrimaryKey() &&
-                hasRangeAlternatives(hasRangeAlternatives, candidate->whereClause.get());
+                hasIntegerRangeAlternatives(candidate->whereClause.get());
             if (dbms::secondaryKeyQueryCandidate(*candidate)) {
                 const auto indexes = g_engine.getIndexMetadata(session.currentDB, physical);
                 possibleSecondaryKeys = any_of(indexes.begin(), indexes.end(), [](const auto& index) {
