@@ -1997,8 +1997,29 @@ std::string ExprHelper::declaredTypeInput(const std::string& spelling,
     const auto* session=currentSession();
     const auto database=currentDB.empty() && session?session->currentDB:currentDB;
     if(database.empty())return resolveDeclaredTypeName(spelling,nullptr,session).inputType;
+    // Protocol casts use the quoted physical name. Only an explicitly
+    // qualified builtin has a fixed identity independent of search_path.
+    // Reuse the ordinary declaration resolver for modifiers and arrays.
+    // Nonbuiltin rows in pg_catalog still require the database catalog.
+    if (spelling.find('.') != std::string::npos) {
+        const auto declaration = SQLParser::parseTypeSpecification(spelling);
+        CatalogManager::QualifiedName name;
+        if (CatalogManager::parseQualifiedName(declaration.typeName, name, true) &&
+            name.schema == "pg_catalog") {
+            const auto& builtins = CatalogManager::builtinTypeRows();
+            const auto matches = [&](const auto& type) {
+                return type.typnamespace == 11 && type.typname == name.name &&
+                    (!declaration.isArray || type.typarray);
+            };
+            if (std::any_of(builtins.begin(), builtins.end(), matches))
+                return resolveDeclaredTypeName(spelling, nullptr, session).inputType;
+        }
+    }
     auto* engine=owner?owner:&g_engine;
-    const auto catalog=engine->catalogService().metadataSnapshot(database);
+    // The resolver only reads type and namespace rows. Retain the owning
+    // snapshot so those rows stay alive throughout name resolution.
+    const auto snapshot = engine->catalogService().declarationSnapshot(database);
+    const auto& catalog = *snapshot;
     // Standalone consumers may carry only a nominal database label. A cold,
     // absent catalog cannot supply user types, but the actual registered
     // builtin input codecs remain available without bootstrapping or writes.

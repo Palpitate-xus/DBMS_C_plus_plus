@@ -210,6 +210,33 @@ int main() {
             return query.output.size()==1?query.output[0].typeOid:Oid(0);
         });
     }
+    // The qualified builtin shortcut and the normal lookup must agree
+    // on invalid declarations as well as on the selected input codec.
+    const auto outcome=[](const auto& resolve) {
+        try {return "type " + resolve();}
+        catch(const DbError& error) {return "error " + error.sqlState();}
+    };
+    const auto checkInput=[&](const std::string& spelling) {
+        const auto actual=outcome([&]{return ExprHelper::declaredTypeInput(spelling,database,&g_engine);});
+        const auto reference=outcome([&]{return resolveDeclaredTypeName(spelling,&metadata,nullptr).inputType;});
+        require(actual==reference,"input codec "+spelling+" got "+actual+" expected "+reference);
+    };
+    size_t variants=0;
+    for(const auto& type:CatalogManager::builtinTypeRows()) {
+        if(type.typnamespace!=11)continue;
+        for(const auto& name:{"pg_catalog."+type.typname,"PG_CATALOG."+type.typname,
+                              R"("pg_catalog".)"+quotedTypeIdentifier(type.typname)}) {
+            for(const auto* suffix:{"","[]","(5)","(4,2)","(2)[]","[][]"}) {
+                checkInput(name+suffix);
+                ++variants;
+            }
+        }
+    }
+    for(const auto* spelling:{"pg_catalog.integer",R"(pg_catalog."integer")",R"(pg_catalog."int4"[])",
+        "pg_catalog.DOUBLE PRECISION","pg_catalog.boolean","pg_catalog.foo","pg_catalog.int4(1)",
+        R"("PG_CATALOG".int4)",R"(pg_catalog."array")","private.int4","pg_catalog.numeric(2,1)[]",
+        "pg_catalog.bit(3)[]","pg_catalog.varbit(6)",R"(pg_catalog."char")",R"("pg_catalog.int4")"})
+        checkInput(spelling);
     bool shared=true;
     for(const auto& expected:CatalogManager::builtinTypeRows()) {
         const auto found=std::find_if(metadata.types.begin(),metadata.types.end(),
@@ -221,5 +248,5 @@ int main() {
     }
     require(shared,"pure physical definitions equal actual initialized rows");
     std::cout<<"PHYSICAL_CATALOG_CHECKED="<<checked<<" FAILED="<<failed<<'\n';
-    return checked==635 && !failed?0:1;
+    return variants>0 && checked==635+variants+15 && !failed?0:1;
 }
