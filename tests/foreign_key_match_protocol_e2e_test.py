@@ -317,6 +317,53 @@ def named_modes(w):
     w.command("DROP TABLE mode_parent", "DROP TABLE")
 
 
+def constraint_snapshot(w):
+    w.command("CREATE TABLE snapshot_p(k integer PRIMARY KEY)", "CREATE TABLE")
+    w.command("CREATE TABLE snapshot_c(k integer CONSTRAINT before_fk REFERENCES snapshot_p "
+              "DEFERRABLE)", "CREATE TABLE")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS before_fk DEFERRED", "SET CONSTRAINTS", b"T")
+    w.command("SET CONSTRAINTS before_fk IMMEDIATE", "SET CONSTRAINTS", b"T")
+    w.command("SAVEPOINT old_name", "SAVEPOINT", b"T")
+    w.command("ALTER TABLE snapshot_c RENAME CONSTRAINT before_fk TO after_fk", "ALTER TABLE", b"T")
+    w.command("SET CONSTRAINTS after_fk DEFERRED", "SET CONSTRAINTS", b"T")
+    reject(w, "SET CONSTRAINTS before_fk IMMEDIATE", "42704", b"E")
+    w.command("ROLLBACK TO old_name", "ROLLBACK", b"T")
+    w.command("SET CONSTRAINTS before_fk DEFERRED", "SET CONSTRAINTS", b"T")
+    w.command("INSERT INTO snapshot_c VALUES(7)", "INSERT 0 1", b"T")
+    w.command("SAVEPOINT pending_fk", "SAVEPOINT", b"T")
+    reject(w, "SET CONSTRAINTS before_fk IMMEDIATE", "23503", b"E")
+    w.command("ROLLBACK TO pending_fk", "ROLLBACK", b"T")
+    w.command("INSERT INTO snapshot_p VALUES(7)", "INSERT 0 1", b"T")
+    w.command("SET CONSTRAINTS before_fk IMMEDIATE", "SET CONSTRAINTS", b"T")
+    w.command("COMMIT", "COMMIT")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS before_fk IMMEDIATE", "SET CONSTRAINTS", b"T")
+    w.command("ALTER TABLE snapshot_c ALTER CONSTRAINT before_fk NOT DEFERRABLE", "ALTER TABLE", b"T")
+    reject(w, "SET CONSTRAINTS before_fk DEFERRED", "42809", b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("DROP TABLE snapshot_c", "DROP TABLE")
+    w.command("DROP TABLE snapshot_p", "DROP TABLE")
+
+
+def primary_key_encodings(w):
+    # Inline and table-level single-column keys use different separators.
+    # Verify both the empty key and distinct strings with a long common prefix.
+    for definition in ("k text PRIMARY KEY", "k text, PRIMARY KEY(k)"):
+        w.command(f"CREATE TABLE enc_p({definition})", "CREATE TABLE")
+        w.command("CREATE TABLE enc_c(k text REFERENCES enc_p(k))", "CREATE TABLE")
+        prefix = "p" * 300
+        w.command(f"INSERT INTO enc_p VALUES(''),('{prefix}a'),('{prefix}b')", "INSERT 0 3")
+        w.command(f"INSERT INTO enc_c VALUES(''),('{prefix}b')", "INSERT 0 2")
+        reject(w, f"INSERT INTO enc_c VALUES('{prefix}z')")
+        reject(w, "DELETE FROM enc_p WHERE k=''")
+        w.command("DELETE FROM enc_c WHERE k=''", "DELETE 1")
+        w.command("DELETE FROM enc_p WHERE k=''", "DELETE 1")
+        reject(w, "INSERT INTO enc_c VALUES('')")
+        w.command("DROP TABLE enc_c", "DROP TABLE")
+        w.command("DROP TABLE enc_p", "DROP TABLE")
+
+
 def named_unique(w):
     w.command("CREATE SCHEMA key_names", "CREATE SCHEMA")
     w.command("CREATE TABLE key_names.products(sku int CONSTRAINT sku_code UNIQUE, "
@@ -360,6 +407,8 @@ def main():
     try:
         w = Wire(review.client, review.sock)
         named_modes(w)
+        constraint_snapshot(w)
+        primary_key_encodings(w)
         definitions(w)
         constraint_properties(w)
         immediate(w)

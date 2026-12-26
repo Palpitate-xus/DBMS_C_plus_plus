@@ -3841,14 +3841,12 @@ bool loadConflictTargetRow(const std::string& currentDB,
 }
 
 bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
+                   const std::string& resolvedTable, bool viewTarget,
                    const std::string& originalSql, size_t returningLimit) {
     fallback = false;
     if (!checkDatabase(s)) return true;
 
     const std::string requestedTable = identifier(stmt.tableName);
-    bool viewTarget = false;
-    const std::string resolvedTable =
-        resolveTable(s, stmt.tableName, true, &viewTarget, nullptr, true);
 
     // Views and materialized views have separate rewrite/trigger semantics in
     // main.cpp.  Do not bypass those semantics while this bridge is partial.
@@ -5302,13 +5300,11 @@ boundIntegerHeapEquality(const Expr* where, const TableSchema& table, size_t tar
 }
 
 bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
+                           const std::string& resolvedTable, bool viewTarget,
                            const std::string& originalSql, size_t returningLimit) {
     fallback = false;
     if (!checkDatabase(s)) return true;
     const std::string requestedTable = identifier(stmt.tableName);
-    bool viewTarget = false;
-    const std::string resolvedTable =
-        resolveTable(s, stmt.tableName, true, &viewTarget, nullptr, true);
     if (viewTarget) {
         fallback = true;
         return false;
@@ -10993,6 +10989,9 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
         if(update && rejectDuplicateUpdateAssignments(*update,s,
                 rawSql.empty()?sql:rawSql,handled))return true;
     }
+    // Resolve the write target once for this dispatch. The direct writers
+    // consume that same physical name and view classification. Keep all
+    // existence, privilege and column checks at their original boundaries.
     const std::string* targetSpelling=nullptr;
     if(const auto* insert=dynamic_cast<const InsertStmt*>(parsed.stmt.get()))targetSpelling=&insert->tableName;
     else if(const auto* update=dynamic_cast<const UpdateStmt*>(parsed.stmt.get()))targetSpelling=&update->tableName;
@@ -11027,7 +11026,8 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
     if (parsedCmd == SqlCommand::Insert) {
         const auto* stmt = dynamic_cast<const InsertStmt*>(parsed.stmt.get());
         if (!stmt) return false;
-        error = executeInsert(*stmt, s, fallback, rawSql.empty() ? sql : rawSql, returningLimit);
+        error = executeInsert(*stmt, s, fallback, targetName, viewTarget,
+            rawSql.empty() ? sql : rawSql, returningLimit);
         if (fallback && stmt->conflictTargetPredicate)
             throw DbError("0A000", "unsupported INSERT with an ON CONFLICT target predicate");
     } else if (parsedCmd == SqlCommand::Update) {
@@ -11083,17 +11083,17 @@ bool tryDmlBridge(const std::string& sql, dbms::SqlCommand parsedCmd,
         // legacy value-name context folds distinct quoted columns together
         // and may run a volatile SET before a false WHERE excludes the row.
         else if (!stmt->fromClause && stmt->whereCurrentOf.empty())
-            error = executePreparedUpdate(*stmt, s, fallback, rawSql.empty() ? sql : rawSql, returningLimit);
+            error = executePreparedUpdate(*stmt, s, fallback, targetName, viewTarget,
+                rawSql.empty() ? sql : rawSql, returningLimit);
         else error = executeUpdate(*stmt, s, fallback);
     } else if (parsedCmd == SqlCommand::Delete) {
         const auto* stmt = dynamic_cast<const DeleteStmt*>(parsed.stmt.get());
         // BoundDmlExecution mutates the named physical target, so ONLY has
         // the same typed predicate/RETURNING owner as a direct table DELETE.
         if (!stmt) return false;
-        bool viewTarget = false;
-        if (stmt->whereCurrentOf.empty()) {
-            if (!checkDatabase(s)) { handled = true; return true; }
-            (void)resolveTable(s, stmt->tableName, true, &viewTarget);
+        if (stmt->whereCurrentOf.empty() && !checkDatabase(s)) {
+            handled = true;
+            return true;
         }
         if (stmt->whereCurrentOf.empty() && !viewTarget) {
             // Direct native bridge callers consume the retained whole carrier:

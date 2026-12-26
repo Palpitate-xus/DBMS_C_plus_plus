@@ -6412,13 +6412,23 @@ static bool foreignKeyHasCanonicalEquality(const Column& column) {
            column.dataType == "datetime"));
 }
 
+// The caller has resolved the sole primary column. Table-level keys
+// terminate each component, whereas inline keys escape a real empty value.
+std::string singlePrimaryKeyValue(const TableSchema& table, const Column& column,
+                                  const std::string& value) {
+    auto key = canonicalColumnKeyValue(column, value);
+    if (!table.pkColIndices.empty()) key.push_back('\x01');
+    else if (key.empty()) key.push_back('\0');
+    return key;
+}
+
 DBStatus checkSinglePrimaryKeyReference(StorageEngine& engine, const std::string& dbname,
         const std::string& relation, const TableSchema& table, size_t columnIndex,
         const std::string& value, const StorageEngine::ReadView* view) {
     auto* index = engine.getPKIndex(dbname, relation);
     if (!index || !index->isOpen()) return DBStatus::IO_ERROR;
     const auto& column = table.cols[columnIndex];
-    const auto key = table.buildPKValue({{column.dataName, value}});
+    const auto key = singlePrimaryKeyValue(table, column, value);
     const auto matches = [&](const std::string& row) {
         bool isNull = false;
         const auto stored = engine.extractColumnValue(row, table, columnIndex, dbname, true, &isNull);
@@ -6432,21 +6442,25 @@ DBStatus checkSinglePrimaryKeyReference(StorageEngine& engine, const std::string
             }, view)) return DBStatus::IO_ERROR;
         return found ? DBStatus::OK : DBStatus::FOREIGN_KEY_VIOLATION;
     }
-    std::vector<int64_t> positions;
-    if (primary_key_index::sharesPrefix(table, key)) {
-        if (!index->searchMultiChecked(key, positions)) return DBStatus::IO_ERROR;
-    } else {
-        int64_t rid = -1;
-        const auto lookup = index->searchChecked(key, rid);
-        if (lookup == BPTree::SearchResult::Error) return DBStatus::IO_ERROR;
-        if (lookup == BPTree::SearchResult::Found) positions.push_back(rid);
-    }
-    for (const auto rid : positions) {
+    const auto checkRow = [&](int64_t rid) {
         std::string row;
         bool readFailed = false;
         if (engine.readIndexedRowByRid(dbname, relation, rid, row, table, view, &readFailed) &&
             matches(row)) return DBStatus::OK;
-        if (readFailed) return DBStatus::IO_ERROR;
+        return readFailed ? DBStatus::IO_ERROR : DBStatus::FOREIGN_KEY_VIOLATION;
+    };
+    if (!primary_key_index::sharesPrefix(table, key)) {
+        int64_t rid = -1;
+        const auto lookup = index->searchChecked(key, rid);
+        if (lookup == BPTree::SearchResult::Error) return DBStatus::IO_ERROR;
+        if (lookup == BPTree::SearchResult::Found) return checkRow(rid);
+        return DBStatus::FOREIGN_KEY_VIOLATION;
+    }
+    std::vector<int64_t> positions;
+    if (!index->searchMultiChecked(key, positions)) return DBStatus::IO_ERROR;
+    for (const auto rid : positions) {
+        const auto status = checkRow(rid);
+        if (status != DBStatus::FOREIGN_KEY_VIOLATION) return status;
     }
     return DBStatus::FOREIGN_KEY_VIOLATION;
 }
@@ -16760,8 +16774,36 @@ std::string constraintModeKey(const std::string& table, const std::string& name)
     return table + '\0' + name;
 }
 
+// A disengaged result means absent, false means present but not deferrable.
+std::optional<bool> tableConstraintDeferrability(const TableSchema& table,
+        const std::string& owner, const std::string& name) {
+    const auto matches = [&](const auto& key) { return key.name == name; };
+    bool present = primaryKeyConstraintName(table) == name ||
+        std::find(table.uniqueConstraintNames.begin(), table.uniqueConstraintNames.end(),
+                  name) != table.uniqueConstraintNames.end() ||
+        std::any_of(table.fks.begin(), table.fks.end(), matches);
+    bool deferrable = declaredConstraintTiming(table, name).has_value();
+    for (const auto& column : table.cols) {
+        if (column.checkConstraintName == name && !column.checkExpr.empty()) {
+            present = true;
+            deferrable = column.deferrable;
+        }
+        if (column.isUnique && CatalogService::logicalName(owner).name + "_" +
+                column.dataName + "_key" == name) present = true;
+    }
+    for (const auto& key : table.additionalCheckConstraints) {
+        if (!matches(key)) continue;
+        present = true;
+        deferrable = key.deferrable;
+    }
+    if (!present) return std::nullopt;
+    return deferrable;
+}
+
+template<class Transaction>
 std::set<std::string> resolveConstraintModes(const StorageEngine& engine,
-        const std::string& database, const std::vector<std::string>& names, bool deferred) {
+        const std::string& database, const std::vector<std::string>& names, bool deferred,
+        const Transaction& txn, std::mutex& snapshotMutex) {
     const auto* session = currentSession();
     std::vector<std::string> path;
     std::string canonical;
@@ -16783,6 +16825,10 @@ std::set<std::string> resolveConstraintModes(const StorageEngine& engine,
         tables[logical.schema.empty() ? "public" : logical.schema].push_back(table);
     }
 
+    const bool fenced = txn.inTransaction && txn.txnDB == database &&
+        ((txn.databaseSharedLock && txn.databaseSharedLock->owns_lock()) ||
+         (txn.databaseExclusiveLock && txn.databaseExclusiveLock->owns_lock()));
+    std::optional<std::vector<StorageEngine::ExclusionConstraint>> exclusions;
     // Resolve the entire list before touching queued events or per-key modes.
     std::set<std::string> selected;
     for (const auto& spelling : names) {
@@ -16799,32 +16845,32 @@ std::set<std::string> resolveConstraintModes(const StorageEngine& engine,
             bool found = false;
             for (const auto& owner : group->second) {
                 checkForQueryInterrupt();
-                const auto table = engine.getTableSchema(database, owner);
                 const auto& name = target.name;
-                const auto matches = [&](const auto& key) { return key.name == name; };
-                bool present = primaryKeyConstraintName(table) == name ||
-                    std::find(table.uniqueConstraintNames.begin(), table.uniqueConstraintNames.end(),
-                              name) != table.uniqueConstraintNames.end() ||
-                    std::any_of(table.fks.begin(), table.fks.end(), matches);
-                bool deferrable = declaredConstraintTiming(table, name).has_value();
-                for (const auto& column : table.cols) {
-                    if (column.checkConstraintName == name && !column.checkExpr.empty()) {
-                        present = true;
-                        deferrable = column.deferrable;
+                const auto inspect = [&]() -> std::optional<bool> {
+                    // Only the declaration matters here. While the database
+                    // lock protects the transaction snapshot, neither domain
+                    // defaults nor composite field layouts can change the
+                    // name or timing. Never retain a reference across DDL.
+                    if (fenced) {
+                        std::lock_guard<std::mutex> guard(snapshotMutex);
+                        if (txn.catalogSnapshot) {
+                            const auto& schemas = txn.catalogSnapshot->schemas;
+                            const auto it = schemas.find({database, owner});
+                            if (it != schemas.end())
+                                return tableConstraintDeferrability(it->second, owner, name);
+                        }
                     }
-                    if (column.isUnique && CatalogService::logicalName(owner).name + "_" +
-                            column.dataName + "_key" == name) present = true;
+                    // Populate a missing snapshot through normal validation.
+                    return tableConstraintDeferrability(engine.getTableSchema(database, owner), owner, name);
+                };
+                const auto match = inspect();
+                if (!match) {
+                    if (!exclusions) exclusions = engine.getExclusionConstraints(database, "");
+                    if (std::none_of(exclusions->begin(), exclusions->end(), [&](const auto& key) {
+                            return key.tableName == owner && key.name == name;
+                        })) continue;
                 }
-                for (const auto& key : table.additionalCheckConstraints) {
-                    if (!matches(key)) continue;
-                    present = true;
-                    deferrable = key.deferrable;
-                }
-                if (!present) {
-                    const auto exclusions = engine.getExclusionConstraints(database, owner);
-                    present = std::any_of(exclusions.begin(), exclusions.end(), matches);
-                }
-                if (!present) continue;
+                const bool deferrable = match.value_or(false);
                 if (deferred && !deferrable)
                     throw DbError("42809", "constraint \"" + name + "\" is not deferrable");
                 found = true;
@@ -17336,7 +17382,7 @@ DBStatus StorageEngine::setConstraintMode(
 
     const bool all = std::find(names.begin(), names.end(), "all") != names.end();
     const auto selected = all ? std::set<std::string>{} :
-        resolveConstraintModes(*this, context.txnDB, names, deferred);
+        resolveConstraintModes(*this, context.txnDB, names, deferred, context, catalogSnapshotMutex_);
     const auto matches = [&](const DeferredCheck& check) {
         return all || selected.count(constraintModeKey(check.tablename, check.constraintName));
     };
@@ -38105,8 +38151,7 @@ DBStatus StorageEngine::insertInternal(
         std::optional<ReadView> referenceView;
         // Immediate references also need to survive until commit. Otherwise
         // another transaction can remove the parent before this child is visible.
-        if (canDeferForeignKey(tbl, fk) ||
-            (transactionContext().inTransaction && fk.refTable != tablename)) {
+        if ((context.inTransaction && fk.refTable != tablename) || canDeferForeignKey(tbl, fk)) {
             const auto status = lockConstraintKey(lockManager_, refTbl, referencedColumns,
                 referenceValue, false);
             if (status != DBStatus::OK) {
@@ -38142,17 +38187,8 @@ DBStatus StorageEngine::insertInternal(
         }
         if (referencesPendingRow) continue;
 
-        std::vector<size_t> primaryColumns = refTbl.pkColIndices;
-        if (primaryColumns.empty()) {
-            for (size_t candidate = 0; candidate < refTbl.len(); ++candidate) {
-                if (refTbl.cols[candidate].isPrimaryKey) {
-                    primaryColumns.push_back(candidate);
-                }
-            }
-        }
-        const bool referencesSinglePrimaryKey =
-            referencedColumns.size() == 1 && primaryColumns.size() == 1 &&
-            referencedColumns.front() == primaryColumns.front();
+        const bool referencesSinglePrimaryKey = referencedColumns.size() == 1 &&
+            primary_key_index::singleKeyColumn(refTbl) == referencedColumns.front();
         if (referencesSinglePrimaryKey) {
             const auto& context = transactionContext();
             const ReadView* view = context.inTransaction && context.txnDB == dbname
