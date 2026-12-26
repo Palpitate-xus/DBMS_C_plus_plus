@@ -1,3 +1,4 @@
+// test_link_flags: -Wl,--wrap=_ZNK4dbms14CatalogManager15getAuthIdByNameERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
 // Cluster-catalog bootstrap keeps its historical directory-only contract.
 #include "commands/TableManage.h"
 #include "catalog/CatalogService.h"
@@ -10,6 +11,23 @@
 #include <iostream>
 
 extern dbms::StorageEngine g_engine;
+
+// Evict exactly between selecting the role catalog and copying the row.
+// A weak observer checks ownership without keeping the generation alive.
+static std::weak_ptr<dbms::CatalogManager> observed;
+static bool evictBeforeRead;
+extern "C" std::optional<dbms::PgAuthIdRow> __real__ZNK4dbms14CatalogManager15getAuthIdByNameERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(
+    const dbms::CatalogManager*, const std::string&);
+extern "C" std::optional<dbms::PgAuthIdRow> __wrap__ZNK4dbms14CatalogManager15getAuthIdByNameERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(
+    const dbms::CatalogManager* catalog, const std::string& name) {
+    if (evictBeforeRead) {
+        evictBeforeRead = false;
+        assert(observed.lock().get() == catalog);
+        g_engine.catalogService().evict("info");
+        assert(!observed.expired());
+    }
+    return __real__ZNK4dbms14CatalogManager15getAuthIdByNameERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(catalog, name);
+}
 
 int main() {
     using namespace dbms;
@@ -50,6 +68,25 @@ int main() {
            restored->rolsuper == role.rolsuper);
     assert(!fs::exists("info/tlist.lst"));
     assert(!fs::exists("info/.schema_public"));
+
+    PgAuthIdRow supervisor;
+    supervisor.rolname = "restore_supervisor";
+    supervisor.rolsuper = true;
+    authCatalog().createAuthId(supervisor);
+    persistAuthCatalog();
+    Session session;
+    session.authenticatedUser = session.username = supervisor.rolname;
+    session.permission = 1;
+    observed = g_engine.catalogService().acquire("info");
+    evictBeforeRead = true;
+    assert(sessionIsAdmin(session));
+    assert(!evictBeforeRead && observed.expired());
+    session.currentRole = role.rolname;
+    assert(!sessionIsAdmin(session));
+    session.currentRole.clear();
+    assert(authCatalog().dropAuthId(authCatalog().getAuthIdByName(supervisor.rolname)->oid));
+    persistAuthCatalog();
+    assert(!sessionIsAdmin(session));
 
     // An existing partial cluster directory and its role bytes are retained;
     // an occupied catalog target is a typed I/O failure, not silent repair.

@@ -35,18 +35,39 @@ void persistAuthCatalog() {
 
 namespace {
 
-std::optional<dbms::PgAuthIdRow> authByName(const std::string& name) {
-    return authCatalog().getAuthIdByName(name);
+// Physical restore can evict info after a lookup selects a generation.
+// Keep one lease until the complete role check (including membership) ends.
+// acquire() alone does not bootstrap the reserved directory or cache a cold model.
+std::shared_ptr<const dbms::CatalogManager> readAuthCatalog() {
+    auto& service = g_engine.catalogService();
+    if (!service.has("info")) (void)authCatalog();
+    return service.acquire("info");
 }
 
-bool roleMemberRecursive(dbms::Oid memberOid, dbms::Oid roleOid,
+std::optional<dbms::PgAuthIdRow> authByName(const std::string& name) {
+    return readAuthCatalog()->getAuthIdByName(name);
+}
+
+bool roleMemberRecursive(const dbms::CatalogManager& catalog, dbms::Oid memberOid, dbms::Oid roleOid,
                          std::unordered_set<dbms::Oid>& visited) {
     if (!visited.insert(memberOid).second) return false;
-    for (const auto& membership : authCatalog().findAuthMemberships(memberOid)) {
+    for (const auto& membership : catalog.findAuthMemberships(memberOid)) {
         if (membership.roleid == roleOid) return true;
-        if (roleMemberRecursive(membership.roleid, roleOid, visited)) return true;
+        if (roleMemberRecursive(catalog, membership.roleid, roleOid, visited)) return true;
     }
     return false;
+}
+
+bool memberOf(const dbms::CatalogManager& catalog, dbms::Oid member, dbms::Oid role) {
+    std::unordered_set<dbms::Oid> visited;
+    return roleMemberRecursive(catalog, member, role, visited);
+}
+
+bool adminViaRole(const dbms::CatalogManager& catalog, const dbms::PgAuthIdRow& member) {
+    if (member.rolsuper) return true;
+    if (!member.rolinherit) return false;
+    const auto admin = catalog.getAuthIdByName("admin");
+    return admin && memberOf(catalog, member.oid, admin->oid);
 }
 
 bool parseValidUntil(const std::string& value,
@@ -162,10 +183,11 @@ bool revokeRoleAdminOption(const std::string& roleName, const std::string& usern
 }
 
 bool hasRoleAdminOption(const std::string& roleName, const std::string& grantorName) {
-    const auto role = authByName(roleName);
-    const auto grantor = authByName(grantorName);
+    const auto catalog = readAuthCatalog();
+    const auto role = catalog->getAuthIdByName(roleName);
+    const auto grantor = catalog->getAuthIdByName(grantorName);
     if (!role || !grantor) return false;
-    for (const auto& relation : authCatalog().findAuthMembers(role->oid)) {
+    for (const auto& relation : catalog->findAuthMembers(role->oid)) {
         if (relation.member == grantor->oid && relation.admin_option) return true;
     }
     return false;
@@ -173,44 +195,46 @@ bool hasRoleAdminOption(const std::string& roleName, const std::string& grantorN
 
 std::vector<std::string> getUserRoles(const std::string& username) {
     std::vector<std::string> roles;
-    const auto member = authByName(username);
+    const auto catalog = readAuthCatalog();
+    const auto member = catalog->getAuthIdByName(username);
     if (!member) return roles;
-    for (const auto& relation : authCatalog().findAuthMemberships(member->oid)) {
-        const auto role = authCatalog().getAuthId(relation.roleid);
+    for (const auto& relation : catalog->findAuthMemberships(member->oid)) {
+        const auto role = catalog->getAuthId(relation.roleid);
         if (role) roles.push_back(role->rolname);
     }
     return roles;
 }
 
 bool userIsMemberOfRole(const std::string& username, const std::string& roleName) {
-    const auto role = authByName(roleName);
-    const auto member = authByName(username);
-    if (!role || !member) return false;
-    std::unordered_set<dbms::Oid> visited;
-    return roleMemberRecursive(member->oid, role->oid, visited);
+    const auto catalog = readAuthCatalog();
+    const auto member = catalog->getAuthIdByName(username);
+    const auto role = catalog->getAuthIdByName(roleName);
+    return member && role && memberOf(*catalog, member->oid, role->oid);
 }
 
 bool userHasRole(const std::string& username, const std::string& roleName) {
-    const auto member = authByName(username);
+    const auto catalog = readAuthCatalog();
+    const auto member = catalog->getAuthIdByName(username);
     if (!member || !member->rolinherit) return false;
-    return userIsMemberOfRole(username, roleName);
+    const auto role = catalog->getAuthIdByName(roleName);
+    return role && memberOf(*catalog, member->oid, role->oid);
 }
 
 bool userIsAdminViaRole(const std::string& username) {
-    const auto member = authByName(username);
-    if (member && member->rolsuper) return true;
-    if (member && !member->rolinherit) return false;
-    return userHasRole(username, "admin");
+    const auto catalog = readAuthCatalog();
+    const auto member = catalog->getAuthIdByName(username);
+    return member && adminViaRole(*catalog, *member);
 }
 
 bool canSetRole(const std::string& sessionUser, const std::string& targetRole) {
-    const auto session = authByName(sessionUser);
-    const auto target = authByName(targetRole);
+    const auto catalog = readAuthCatalog();
+    const auto session = catalog->getAuthIdByName(sessionUser);
+    const auto target = catalog->getAuthIdByName(targetRole);
     if (!session || !target) return false;
     if (session->rolsuper || session->oid == target->oid) return true;
     // Explicit SET ROLE follows membership itself; rolinherit only controls
     // automatic privilege inheritance and must not grant implicit SET ROLE.
-    return userIsMemberOfRole(sessionUser, targetRole);
+    return memberOf(*catalog, session->oid, target->oid);
 }
 
 bool canAlterTableOwner(const std::string& sessionUser,
@@ -287,10 +311,10 @@ int login(const std::string& username, const std::string& password) {
 }
 
 int permissionQuery(const std::string& username) {
-    const auto account = authByName(username);
+    const auto catalog = readAuthCatalog();
+    const auto account = catalog->getAuthIdByName(username);
     if (!account) return -1;
-    return (account->rolsuper || account->rolname == "admin" ||
-            userIsAdminViaRole(username)) ? 1 : 0;
+    return (account->rolname == "admin" || adminViaRole(*catalog, *account)) ? 1 : 0;
 }
 
 int createUser(const user& newUser) {
