@@ -696,6 +696,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/database_options_read_failure_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/database_directory_guard_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/txnid_recovery_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/index_wal_recovery_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/alter_table_set_schema_guard_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/rename_schema_guard_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/index_corruption_protocol_e2e_test.py)

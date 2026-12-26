@@ -10570,7 +10570,6 @@ bool StorageEngine::flushSelectedCaches(
     bool heapPages) {
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     const std::string tablePrefix = dbname + "/";
-    const std::string hashPrefix = dbname + "/";
     const std::string toastPrefix = dbname + ":";
     const auto slashKeySelected = [&](const std::string& key) {
         if (!tablenames) return key.rfind(tablePrefix, 0) == 0;
@@ -10586,12 +10585,17 @@ bool StorageEngine::flushSelectedCaches(
         }
         return false;
     };
-    const auto hashKeySelected = [&](const std::string& key) {
-        if (!tablenames) return key.rfind(hashPrefix, 0) == 0;
-        for (const auto& table : *tablenames) {
-            if (key.rfind(hashPrefix + table + "/", 0) == 0) return true;
-        }
-        return false;
+    // Index cache keys are database/table[/index] or database:table for
+    // TOAST. Unlike heap partition keys, '#' is part of the table name.
+    // A filename prefix is ambiguous: a_b.idx can be the primary index of
+    // a_b even when the unrelated table a is unlogged.
+    const auto indexOwner = [&](const std::string& key, const std::string& prefix) {
+        if (key.rfind(prefix, 0) != 0) return std::string{};
+        const size_t start = prefix.size();
+        const size_t end = key.find('/', start);
+        auto name = key.substr(start, end - start);
+        if (tablenames && !tablenames->count(name)) return std::string{};
+        return name;
     };
     const auto toastKeySelected = [&](const std::string& key) {
         if (!tablenames) return key.rfind(toastPrefix, 0) == 0;
@@ -10602,35 +10606,29 @@ bool StorageEngine::flushSelectedCaches(
     };
 
     bool ok = true;
-    std::vector<std::pair<std::filesystem::path, std::string>>
-        unloggedRelations;
+    std::map<std::string, std::filesystem::path> unloggedRelations;
     try {
-        for (const auto& tableName : getTableNames(dbname)) {
-            const TableSchema table = getTableSchema(dbname, tableName);
-            if (table.isUnlogged) {
-                unloggedRelations.emplace_back(
-                    relationDir(dbname, tableName), tableName);
-            }
+        const auto checkRelation = [&](const std::string& name) {
+            const TableSchema table = getTableSchema(dbname, name);
+            if (table.isUnlogged)
+                unloggedRelations.emplace(name, relationDir(dbname, table));
+        };
+        // A targeted commit/rollback only needs the owners of the selected
+        // indexes. Keep full catalog traversal for database-wide flushes.
+        if (tablenames) {
+            for (const auto& name : *tablenames) checkRelation(name);
+        } else {
+            for (const auto& name : getTableNames(dbname)) checkRelation(name);
         }
     } catch (...) {
         return false;
     }
-    const auto belongsToUnloggedRelation =
-        [&](const std::filesystem::path& path) {
-            for (const auto& [root, tableName] : unloggedRelations) {
-                if (path.parent_path() == root &&
-                    isRelationPhysicalFileName(
-                        path.filename().string(), tableName)) {
-                    return true;
-                }
-            }
-            return false;
-        };
-    auto flushWalLoggedIndex = [&](const std::filesystem::path& path,
-                                   bool dirty,
+    auto flushWalLoggedIndex = [&](const std::string& owner,
+                                   const std::filesystem::path& path,
                                    const std::function<bool()>& flush) {
-        if (!dirty) return true;
-        if (belongsToUnloggedRelation(path)) return flush();
+        const auto unlogged = unloggedRelations.find(owner);
+        if (unlogged != unloggedRelations.end() && path.parent_path() == unlogged->second)
+            return flush();
         // Write the whole-file WAL image pair at most once per checkpoint
         // epoch per file.  The physical flush below already puts committed
         // entries on disk at commit time (index consistency after kill -9
@@ -10689,30 +10687,30 @@ bool StorageEngine::flushSelectedCaches(
         }
     }
     for (const auto& [key, index] : pkIndexCache_) {
-        if (slashKeySelected(key) && index &&
-            !flushWalLoggedIndex(index->filePath(), index->hasDirtyPages(),
-                                 [&] { return index->flush(); })) {
+        const auto owner = indexOwner(key, tablePrefix);
+        if (!owner.empty() && index && index->hasDirtyPages() &&
+            !flushWalLoggedIndex(owner, index->filePath(), [&] { return index->flush(); })) {
             ok = false;
         }
     }
     for (const auto& [key, index] : secondaryIndexCache_) {
-        if (slashKeySelected(key) && index &&
-            !flushWalLoggedIndex(index->filePath(), index->hasDirtyPages(),
-                                 [&] { return index->flush(); })) {
+        const auto owner = indexOwner(key, tablePrefix);
+        if (!owner.empty() && index && index->hasDirtyPages() &&
+            !flushWalLoggedIndex(owner, index->filePath(), [&] { return index->flush(); })) {
             ok = false;
         }
     }
     for (const auto& [key, index] : hashIndexCache_) {
-        if (hashKeySelected(key) && index &&
-            !flushWalLoggedIndex(index->filePath(), index->hasDirtyData(),
-                                 [&] { return index->flush(); })) {
+        const auto owner = indexOwner(key, tablePrefix);
+        if (!owner.empty() && index && index->hasDirtyData() &&
+            !flushWalLoggedIndex(owner, index->filePath(), [&] { return index->flush(); })) {
             ok = false;
         }
     }
     for (const auto& [key, index] : bloomIndexCache_) {
-        if (hashKeySelected(key) && index &&
-            !flushWalLoggedIndex(index->filePath(), index->hasDirtyData(),
-                                 [&] { return index->flush(); })) {
+        const auto owner = indexOwner(key, tablePrefix);
+        if (!owner.empty() && index && index->hasDirtyData() &&
+            !flushWalLoggedIndex(owner, index->filePath(), [&] { return index->flush(); })) {
             ok = false;
         }
     }
@@ -10728,9 +10726,9 @@ bool StorageEngine::flushSelectedCaches(
         }
     }
     for (const auto& [key, index] : toastIndexes_) {
-        if (toastKeySelected(key) && index &&
-            !flushWalLoggedIndex(index->filePath(), index->hasDirtyPages(),
-                                 [&] { return index->flush(); })) {
+        const auto owner = indexOwner(key, toastPrefix);
+        if (!owner.empty() && index && index->hasDirtyPages() &&
+            !flushWalLoggedIndex(owner, index->filePath(), [&] { return index->flush(); })) {
             ok = false;
         }
     }
