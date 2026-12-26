@@ -93,6 +93,71 @@ def restrict(w, local):
     w.query("SELECT k FROM owner_fk ORDER BY k", rows=[("1",), ("3",), ("4",)], tag="SELECT 3")
 
 
+def composite(w, local):
+    w.command("CREATE TABLE p_pair(a smallint, b bigint, PRIMARY KEY(a,b))", "CREATE TABLE")
+    w.command("INSERT INTO p_pair VALUES(-1,9223372036854775807), (0,0), (1,0), (2,0)", "INSERT 0 4")
+    w.command("CREATE TABLE c_pair(id int PRIMARY KEY, x bigint, y smallint, "
+              "FOREIGN KEY(x,y) REFERENCES p_pair(b,a))", "CREATE TABLE")
+    w.command("INSERT INTO c_pair VALUES (1,NULL,0), (2,0,NULL), (3,0,1), (4,0,1)", "INSERT 0 4")
+    w.command("CREATE INDEX some_pairs ON c_pair(y,x) WHERE id=1", "CREATE INDEX")
+    w.query("DELETE FROM p_pair WHERE a=1", state="23503", tag=None)
+    w.command("DELETE FROM p_pair WHERE a=0", "DELETE 1")
+    w.command("CREATE INDEX all_pairs ON c_pair(y,x)", "CREATE INDEX")
+    w.command("INSERT INTO c_pair SELECT i,0,1 FROM generate_series(5,1024) g(i)", "INSERT 0 1020")
+    w.command("INSERT INTO c_pair VALUES(1025,9223372036854775807,-1)", "INSERT 0 1")
+    for table, condition, state in (("c_pair", "a=-1", "23503"), ("c_pair", "a=1", "23503"),
+                                    ("pk_pair", "a=2", "23001")):
+        if table == "pk_pair":
+            w.command("CREATE TABLE pk_pair(x bigint, y smallint, PRIMARY KEY(y,x), "
+                      "FOREIGN KEY(x,y) REFERENCES p_pair(b,a) ON DELETE RESTRICT ON UPDATE RESTRICT)",
+                      "CREATE TABLE")
+            w.command("INSERT INTO pk_pair VALUES(0,2)", "INSERT 0 1")
+        for stmt in ("DELETE FROM p_pair", "UPDATE p_pair SET b=15"):
+            before = scan_counts(w, table) if local else None
+            sql = f"{stmt} WHERE {condition}"
+            w.query(sql, state=state, tag=None)
+            if local:
+                delta = tuple(a - b for a, b in zip(scan_counts(w, table), before))
+                assert delta == (0, 0, 1, 1), (sql, table, delta)
+    w.command("DELETE FROM c_pair WHERE id=3", "DELETE 1")
+    w.query("DELETE FROM p_pair WHERE a=1", state="23503", tag=None)
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("DELETE FROM c_pair WHERE id=1025", "DELETE 1", b"T")
+    w.command("DELETE FROM p_pair WHERE a=-1", "DELETE 1", b"T")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("REINDEX INDEX all_pairs", "REINDEX")
+    check_pairs(w)
+
+
+def check_pairs(w):
+    w.query("DELETE FROM p_pair WHERE a=-1", state="23503", tag=None)
+    w.query("UPDATE p_pair SET a=5 WHERE a=2", state="23001", tag=None)
+    w.query("SELECT a FROM p_pair ORDER BY a", rows=[("-1",), ("1",), ("2",)], tag="SELECT 3")
+
+
+def deferred_pair(w):
+    w.command("CREATE TABLE p_late(a int,b int,PRIMARY KEY(a,b))", "CREATE TABLE")
+    w.command("CREATE TABLE c_late(x int,y int, CONSTRAINT fk_late FOREIGN KEY(x,y) "
+              "REFERENCES p_late(b,a) DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE")
+    w.command("CREATE INDEX late_pair ON c_late(y,x)", "CREATE INDEX")
+    w.command("INSERT INTO p_late VALUES(1,2),(2,1)", "INSERT 0 2")
+    w.command("INSERT INTO c_late VALUES(2,1)", "INSERT 0 1")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("DELETE FROM p_late WHERE a=1", "DELETE 1", b"T")
+    w.command("INSERT INTO p_late VALUES(1,2)", "INSERT 0 1", b"T")
+    w.command("COMMIT", "COMMIT")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("UPDATE p_late SET b=5 WHERE a=1", "UPDATE 1", b"T")
+    w.query("SET CONSTRAINTS fk_late IMMEDIATE", tag=None, state="23503", ready=b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("DELETE FROM p_late WHERE a=1", "DELETE 1", b"T")
+    w.command("DELETE FROM c_late WHERE x=2", "DELETE 1", b"T")
+    w.command("SET CONSTRAINTS fk_late IMMEDIATE", "SET CONSTRAINTS", b"T")
+    w.command("COMMIT", "COMMIT")
+    w.query("SELECT a,b FROM p_late", rows=[("2", "1")])
+
+
 def main():
     review = Review("incoming_index")
     try:
@@ -101,10 +166,13 @@ def main():
         duplicates(w)
         restrict(w, bool(review.server))
         self_reference(w)
+        composite(w, bool(review.server))
+        deferred_pair(w)
         if review.server:
             runner.restart_ours_after_crash(review.server, review.client)
             w = Wire(review.client, review.server["sock"])
             check_after(w)
+            check_pairs(w)
             w.query("INSERT INTO refs_fk VALUES(7,7)", state="23503", tag=None)
     finally:
         review.close()

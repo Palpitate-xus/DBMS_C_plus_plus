@@ -11278,7 +11278,9 @@ bool scanPinnedHeapPages(LockManager& locks, PageAllocator& allocator,
         pin.pinned = true;
         if (sample && sample->pagesRead) ++*sample->pagesRead;
         PageWrapper page(buffer, allocator.pageSize(), format);
-        visit(pageId, page);
+        // Returning false ends a successful scan. Pin acquisition and
+        // fetch failures still propagate to the caller as errors.
+        if (!visit(pageId, page)) break;
     }
     return true;
 }
@@ -11337,6 +11339,7 @@ bool scanVisibleUniqueHeap(LockManager& locks, PageAllocator& allocator,
                 const CurrentScanTupleBinding tuple(castHeapHeader(data));
                 visit(pageId, slot, data + *offset, length - *offset);
             });
+            return true;
         });
 }
 } // namespace
@@ -11572,6 +11575,7 @@ bool StorageEngine::forEachRowUsingSchema(
                 emitRow(pid, sid, data, len);
             });
             reportSamplePage();
+            return true;
         }, sample, tbl.physicalRelationId);
 }
 
@@ -30277,6 +30281,139 @@ DBStatus validateGenerationForeignKeys(StorageEngine& engine, const std::string&
 
 } // namespace
 
+namespace {
+// The generic comparator also covers domains, composite keys, collations
+// and non-integer storage. Only use raw comparisons for signed SQL integers.
+std::optional<StoredIntegerField> incomingIntegerField(const TableSchema& table, size_t ordinal) {
+    const auto& column = table.cols[ordinal];
+    if (table.formatVersion != DATA_FILE_FORMAT_VERSION || column.isUnsigned ||
+        column.isArray || column.generatedKind || !column.domainName.empty() ||
+        !isIntegerStorageType(column.dataType) || !columnUsesBinaryCollation(column)) return {};
+    return storedSignedIntegerField(table, ordinal, ExprHelper::canonicalResultTypeName(column.dataType));
+}
+
+// A single old key needs only one visible witness for NO ACTION or RESTRICT.
+// Unlike a cascading action, it can stop after the first match. The caller
+// has locked the key and captured the view used by both the index and heap.
+struct IntegerReferenceProbe {
+    struct Part {
+        size_t column;
+        StoredIntegerField field;
+        int64_t expected;
+    };
+    std::vector<Part> parts;
+    size_t required = 0;
+
+    void add(size_t column, StoredIntegerField field, int64_t expected) {
+        required = std::max(required, field.offset + field.width);
+        parts.push_back({column, field, expected});
+    }
+
+    bool matches(const TableSchema& table, const HeapTupleHeaderData* tuple,
+                 std::string_view row) const {
+        for (const auto& part : parts) {
+            if (part.field.read(row) != part.expected ||
+                (table.cols[part.column].isNull && dbms::isNull(tuple, part.column))) return false;
+        }
+        return true;
+    }
+
+    // Composite indexes can order the columns differently from the FK.
+    // Only an exact, unfiltered index is eligible. Never infer absence from
+    // a miss, an incomplete index or a stale tuple identifier.
+    std::optional<int64_t> compositeCandidate(StorageEngine& engine, const std::string& database,
+                                              const TableSchema& table) const {
+        if (!table.physicalRelationId || parts.size() < 2) return {};
+        const auto& primary = table.pkColIndices;
+        const bool usePrimary = primary.size() == parts.size() &&
+            std::all_of(parts.begin(), parts.end(), [&](const Part& part) {
+                return std::find(primary.begin(), primary.end(), part.column) != primary.end();
+            });
+        const auto indexes = usePrimary ? std::vector<StorageEngine::CompositeIndexInfo>{}
+                                        : engine.getCompositeIndexes(database, table.tablename);
+        if (!usePrimary && indexes.empty()) return {};
+        std::map<std::string, std::string> values;
+        for (const auto& part : parts)
+            values.emplace(table.cols[part.column].dataName, std::to_string(part.expected));
+        if (values.size() != parts.size()) return {};
+        BPTree* tree = nullptr;
+        std::string key;
+        if (usePrimary) {
+            tree = engine.getPKIndex(database, table.tablename);
+            if (!tree || !tree->hasCompletePrimaryKeys()) return {};
+            key = primary_key_index::keyForValues(table, *tree, values);
+        } else {
+            for (const auto& index : indexes) {
+                if (!index.whereCondition.empty() || index.columns.size() != parts.size()) continue;
+                if (!std::all_of(values.begin(), values.end(), [&](const auto& entry) {
+                        return std::find(index.columns.begin(), index.columns.end(), entry.first)
+                            != index.columns.end();
+                    })) continue;
+                tree = engine.getCompositeIndexTree(database, table.tablename, index.name);
+                if (!tree) continue;
+                key = buildCompositeKeyFromRowMap(values, table, index.columns);
+                break;
+            }
+        }
+        int64_t rid = 0;
+        if (!tree || key.empty() || tree->searchChecked(key, rid) != BPTree::SearchResult::Found)
+            return {};
+        return rid;
+    }
+
+    bool find(StorageEngine& engine, const std::string& database, const TableSchema& table,
+              const StorageEngine::ReadView& view, std::optional<int64_t>& found) const {
+        auto* heap = engine.getPageAllocator(database, table.tablename);
+        if (!heap) return false;
+        auto& locks = engine.getLockManager();
+        if (const auto rid = compositeCandidate(engine, database, table)) {
+            uint32_t page;
+            uint16_t slot;
+            StorageEngine::decodeRid(*rid, page, slot);
+            if (page < heap->numPages()) {
+                visitVisibleIndexedHeapTuple(locks, *heap, database, table, view, *rid,
+                    [&](uint32_t, uint16_t, const char* data, size_t length) {
+                        if (scanPayloadMatchesTuple(table, data, length, g_scanHeapTuple) &&
+                            matches(table, g_scanHeapTuple, {data, length})) found = *rid;
+                    });
+                if (found) {
+                    recordTableScan(database, table.tablename, 1, true, false);
+                    return true;
+                }
+            }
+        }
+
+        // Compare fixed-width fields while the page is pinned. A nonmatch
+        // cannot affect the answer, even if it is an older row version.
+        // A match still requires the full transaction visibility check.
+        bool valid = true;
+        const bool scanned = scanPinnedHeapPages(locks, *heap, database, table.tablename,
+            table.formatVersion, heap->numPages(), [&](uint32_t pageId, PageWrapper& page) {
+                std::optional<CommitLog::HeapPageReader> statuses;
+                page.forEachLive([&](uint16_t slot, const char* data, size_t length) {
+                    if (found || !valid) return;
+                    checkForQueryInterrupt();
+                    const auto offset = scanPayloadOffset(data, length, table.formatVersion, table.len());
+                    if (!offset) return;
+                    const auto* tuple = castHeapHeader(data);
+                    const std::string_view row(data + *offset, length - *offset);
+                    const bool readable = row.size() >= required &&
+                        scanPayloadMatchesTuple(table, row.data(), row.size(), tuple);
+                    if (readable && !matches(table, tuple, row)) return;
+                    if (view.commitLog && !statuses) statuses.emplace(*view.commitLog);
+                    if (!visibleHeapTuple(view, statuses ? &*statuses : nullptr,
+                                          data, length, table.formatVersion)) return;
+                    if (!readable) { valid = false; return; }
+                    found = StorageEngine::encodeRid(pageId, slot);
+                });
+                return valid && !found;
+            });
+        return scanned && valid;
+    }
+};
+
+} // namespace
+
 void StorageEngine::queueDeferredParentForeignKeyCheck(const std::string& database,
     const std::string& referencingTable, const ForeignKey& key, std::vector<std::string> oldKey) {
     auto& context = transactionContext();
@@ -30385,6 +30522,22 @@ bool StorageEngine::runDeferredParentForeignKeyChecks(const DeferredCheck* first
 
     const auto findKey = [&](const TableSchema& table, const std::vector<size_t>& columns,
                              const std::vector<std::string>& values, const ReadView& view, bool& found) {
+        if (columns.size() >= 2 && table.partitionType == TableSchema::PartitionType::None &&
+            !table.rowLevelSecurity && getIsolationLevel() != IsolationLevel::SERIALIZABLE) {
+            IntegerReferenceProbe probe;
+            for (size_t i = 0; i < columns.size(); ++i) {
+                const auto field = incomingIntegerField(table, columns[i]);
+                const auto value = parseStoredInteger(values[i]);
+                if (!field || !value || !incomingIntegerField(parent, referenced[i])) break;
+                probe.add(columns[i], *field, *value);
+            }
+            if (probe.parts.size() == columns.size()) {
+                std::optional<int64_t> hit;
+                if (!probe.find(engine, check.dbname, table, view, hit)) return false;
+                found = hit.has_value();
+                return true;
+            }
+        }
         std::vector<bool> nulls(table.len());
         return forEachConstraintRow(engine, check.dbname, table.tablename,
             [&](uint32_t, uint16_t, const char* data, size_t length) {
@@ -41709,16 +41862,6 @@ static DBStatus persistedForeignKeyMatch(const StorageEngine& engine,
 }
 
 namespace {
-// The generic comparator also covers domains, composite keys, collations
-// and non-integer storage. Only use raw comparisons for signed SQL integers.
-std::optional<StoredIntegerField> incomingIntegerField(const TableSchema& table, size_t ordinal) {
-    const auto& column = table.cols[ordinal];
-    if (table.formatVersion != DATA_FILE_FORMAT_VERSION || column.isUnsigned ||
-        column.isArray || column.generatedKind || !column.domainName.empty() ||
-        !isIntegerStorageType(column.dataType) || !columnUsesBinaryCollation(column)) return {};
-    return storedSignedIntegerField(table, ordinal, ExprHelper::canonicalResultTypeName(column.dataType));
-}
-
 // SQL distinguishes a parent-side RESTRICT failure from NO ACTION.
 // Native storage callers keep their existing foreign-key status.
 DBStatus blockedParentKey(const std::string& action, bool sqlCommand) {
@@ -41808,6 +41951,16 @@ bool scanIncomingReferences(StorageEngine& storage, const std::string& database,
                 accept(*rid);
                 return true;
             }
+            if ((action == "restrict" || action == "noaction") &&
+                child.partitionType == TableSchema::PartitionType::None &&
+                !child.rowLevelSecurity && storage.getIsolationLevel() != IsolationLevel::SERIALIZABLE) {
+                IntegerReferenceProbe probe;
+                probe.add(integers->ordinal, integers->child, keys.front());
+                std::optional<int64_t> hit;
+                if (!probe.find(storage, database, child, *explicitView, hit)) return false;
+                if (hit) accept(*hit);
+                return true;
+            }
         }
     }
     // A missing, stale or incomplete index entry does not disprove a reference.
@@ -41891,8 +42044,17 @@ struct CompositeIntegerReferences {
 
     bool collect(StorageEngine& storage, const std::string& database, const TableSchema& child,
             const std::vector<size_t>& columns, const StorageEngine::ReadView& view,
-            const std::function<void(int64_t)>& accept) {
+            const std::function<void(int64_t)>& accept, bool existenceOnly = false) {
         if (keys.empty()) return true;
+        if (existenceOnly && keys.size() == 1) {
+            IntegerReferenceProbe probe;
+            for (size_t i = 0; i < columns.size(); ++i)
+                probe.add(columns[i], fields[i], keys.front()[i]);
+            std::optional<int64_t> hit;
+            if (!probe.find(storage, database, child, view, hit)) return false;
+            if (hit) accept(*hit);
+            return true;
+        }
         if (!std::is_sorted(keys.begin(), keys.end())) std::sort(keys.begin(), keys.end());
         auto* heap = storage.getPageAllocator(database, child.tablename);
         if (!heap) return false;
@@ -42614,7 +42776,8 @@ DBStatus StorageEngine::removeInternal(
                             }
                         };
                         const bool scanned = composite
-                            ? composite->collect(*this, dbname, otherTbl, fkColIndices, *referenceView, accept)
+                            ? composite->collect(*this, dbname, otherTbl, fkColIndices, *referenceView, accept,
+                                otherTable != tablename && (fk.onDelete == "noaction" || fk.onDelete == "restrict"))
                             : scanIncomingReferences(*this, dbname, otherTbl, integers,
                                 referenceView ? &*referenceView : nullptr, otherTable == tablename,
                                 fk.onDelete, matches, accept);
@@ -46400,7 +46563,8 @@ DBStatus StorageEngine::updateInternal(
                             }
                         };
                         const bool scanned = composite
-                            ? composite->collect(*this, dbname, otherTbl, fkColIndices, *referenceView, accept)
+                            ? composite->collect(*this, dbname, otherTbl, fkColIndices, *referenceView, accept,
+                                otherTable != tablename && (fk.onUpdate == "noaction" || fk.onUpdate == "restrict"))
                             : scanIncomingReferences(*this, dbname, otherTbl, integers,
                                 referenceView ? &*referenceView : nullptr, otherTable == tablename,
                                 fk.onUpdate, matches, accept);

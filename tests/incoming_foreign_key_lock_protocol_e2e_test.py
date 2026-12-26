@@ -114,6 +114,25 @@ def actions_after_wait(w, peer):
     peer.command("RESET lock_timeout", "RESET")
 
 
+def composite_after_wait(w, peer):
+    w.command("CREATE TABLE wait_pair(a int,b int,PRIMARY KEY(a,b))", "CREATE TABLE")
+    w.command("CREATE TABLE wait_ref(id int PRIMARY KEY,x int,y int,"
+              "FOREIGN KEY(x,y) REFERENCES wait_pair(b,a))", "CREATE TABLE")
+    w.command("CREATE INDEX reverse_pair ON wait_ref(y,x)", "CREATE INDEX")
+    w.command("INSERT INTO wait_pair VALUES(7,1),(7,2),(7,3)", "INSERT 0 3")
+    peer.command("SET lock_timeout='5s'", "SET")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO wait_ref VALUES(1,1,7)", "INSERT 0 1", b"T")
+    wait_then(w, peer, "DELETE FROM wait_pair WHERE b=1", "COMMIT", state="23503")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO wait_ref VALUES(2,2,7)", "INSERT 0 1", b"T")
+    wait_then(w, peer, "UPDATE wait_pair SET a=8 WHERE b=2", "ROLLBACK", tag="UPDATE 1")
+    peer.command("RESET lock_timeout", "RESET")
+    w.query("SELECT a,b FROM wait_pair ORDER BY b",
+            rows=[("7", "1"), ("8", "2"), ("7", "3")], tag="SELECT 3")
+    w.query("SELECT x,y FROM wait_ref", rows=[("1", "7")])
+
+
 def check_rows(w):
     w.query("SELECT id FROM parent_fk ORDER BY id", rows=[(x,) for x in ("1", "2", "6", "8", "12", "17")],
             fields=[("id", 23)], tag="SELECT 6")
@@ -182,6 +201,7 @@ def main():
             peer = Wire(review.client, sock)
             concurrent_keys(w, peer)
             actions_after_wait(w, peer)
+            composite_after_wait(w, peer)
         check_rows(w)
         if review.server:
             damaged_definition(w, review.server["dir"])

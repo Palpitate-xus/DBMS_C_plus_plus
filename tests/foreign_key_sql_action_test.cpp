@@ -82,6 +82,45 @@ void checkCompositeParentProbe(dbms::DdlExecutor& ddl, Session& session) {
     assert(index && index->removeMulti(wrong, second.front()));
     assert(index->insertMulti(key, first.front()));
     assert(g_engine.query(database, "pair_child", {}, {"id"}, {}).size() == 1);
+
+    // The reverse lookup must also survive a missing entry, a stale entry
+    // for an unreferenced key and a stale entry hiding a real reference.
+    assert(!ddl.executeSql("CREATE INDEX by_pair ON pair_child(y,x)", session));
+    const auto childTree = [&] { return g_engine.getCompositeIndexTree(database, "pair_child", "by_pair"); };
+    std::string childKey;
+    int64_t childRid = 0;
+    assert(g_engine.forEachRow(database, "pair_child",
+        [&](uint32_t page, uint16_t slot, const char* data, size_t length) {
+            childRid = StorageEngine::encodeRid(page, slot);
+            childKey = g_engine.buildCompositeKey(std::string(data, length), child, {"y", "x"}, database);
+        }));
+    auto* secondary = childTree();
+    int64_t actual;
+    assert(secondary && secondary->searchChecked(childKey, actual) == BPTree::SearchResult::Found);
+    assert(actual == childRid && secondary->removeMulti(childKey, childRid));
+    const auto removeParent = [&](const std::string& a, DBStatus expected) {
+        assert(g_engine.beginTransaction(database) == DBStatus::OK);
+        assert(g_engine.beginSqlCommand());
+        assert(g_engine.remove(database, "pair_parent", {"=a " + a}) == expected);
+        assert(g_engine.rollbackTransaction() == DBStatus::OK);
+    };
+    removeParent("1", DBStatus::FOREIGN_KEY_VIOLATION);
+    assert(g_engine.insert(database, "pair_parent", {{"a", "3"}, {"b", "7"}}) == DBStatus::OK);
+    assert(g_engine.insert(database, "pair_child", {{"id", "2"}, {"x", "7"}, {"y", "3"}}) == DBStatus::OK);
+    int64_t otherRid = childRid;
+    assert(g_engine.forEachRow(database, "pair_child",
+        [&](uint32_t page, uint16_t slot, const char*, size_t) {
+            const auto rid = StorageEngine::encodeRid(page, slot);
+            if (rid != childRid) otherRid = rid;
+        }));
+    assert(otherRid != childRid && childTree()->insertMulti(childKey, otherRid));
+    removeParent("1", DBStatus::FOREIGN_KEY_VIOLATION);
+    assert(childTree()->removeMulti(childKey, otherRid));
+    assert(childTree()->insertMulti(childKey, childRid));
+    const std::string unusedKey = std::string("2") + '\x01' + "7";
+    assert(childTree()->insertMulti(unusedKey, childRid));
+    removeParent("2", DBStatus::OK);
+    assert(childTree()->removeMulti(unusedKey, childRid));
 }
 
 }  // namespace
