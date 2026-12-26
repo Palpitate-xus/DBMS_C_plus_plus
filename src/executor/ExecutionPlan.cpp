@@ -17,6 +17,7 @@
 #include "catalog/InformationSchema.h"
 #include "catalog/InformationSchemaAttributes.h"
 #include "ExecutionPlan.h"
+#include "executor/IntegerKeyLookup.h"
 #include "parser/BetweenSyntax.h"
 #include "parser/GroupingQueryShape.h"
 #include "parser/GroupingSetSyntax.h"
@@ -4231,6 +4232,7 @@ static std::string integerIndexCastType(const std::string& spelling) {
 static bool integerIndexLiteralTree(const Expr* expression) {
     if (!expression || expression->preparedSubquery) return false;
     if (const auto* literal = dynamic_cast<const LiteralExpr*>(expression)) {
+        if (literal->arraySubquery || literal->parenthesizedQuery()) return false;
         const auto type = SQLParser::toLower(literal->typeName);
         return type.empty() || type == "unknown" || type == "text" ||
             type == "smallint" || type == "integer" || type == "bigint";
@@ -4238,19 +4240,27 @@ static bool integerIndexLiteralTree(const Expr* expression) {
     if (const auto* cast = dynamic_cast<const CastExpr*>(expression))
         return cast->typeMods.empty() && !integerIndexCastType(cast->typeName).empty() &&
             integerIndexLiteralTree(cast->operand.get());
+    if (const auto* cast = dynamic_cast<const BinaryOpExpr*>(expression)) {
+        // The postfix spelling keeps the target declaration in its right
+        // child. Never treat a user type as a builtin cast solely by name.
+        const auto* target = dynamic_cast<const LiteralExpr*>(cast->right.get());
+        return cast->op == "::" && target && !target->preparedSubquery &&
+            !target->arraySubquery && !target->parenthesizedQuery() &&
+            !integerIndexCastType(target->value).empty() && integerIndexLiteralTree(cast->left.get());
+    }
     if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression))
         return (unary->op == "+" || unary->op == "-") && integerIndexLiteralTree(unary->operand.get());
     return false;
 }
 
-// Wire Bind inputs can reach the legacy planner as CAST(literal AS
+// Wire Bind inputs can use postfix :: or CAST(literal AS
 // "pg_catalog"."int4"). Decode only a structural builtin constant, never
 // a parameter, routine or subquery. Errors retain their original predicate
 // demand: an unusable input simply keeps the existing heap/filter path.
 static std::optional<ExprValue> constantIntegerIndexInput(const Expr* expression,
                                                          const std::string& type) {
     const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
-    if ((!dynamic_cast<const CastExpr*>(expression) &&
+    if ((!dynamic_cast<const CastExpr*>(expression) && !dynamic_cast<const BinaryOpExpr*>(expression) &&
          !(literal && literal->analyzedPrimitiveConstant)) || !integerIndexLiteralTree(expression))
         return std::nullopt;
     try {
@@ -19260,6 +19270,42 @@ static std::unique_ptr<CompositePrimaryKeyScanOp> compactCompositePrimarySource(
         std::move(inputs), std::move(fallback), nullptr, suffix, std::move(bounds), order);
 }
 
+struct IntegerKeyEquality {
+    const Column* key;
+    const Expr* input;
+    std::string type;
+};
+
+static std::optional<IntegerKeyEquality> integerKeyEquality(const TableSchema& table, const Expr* predicate) {
+    const auto* equality = dynamic_cast<const BinaryOpExpr*>(predicate);
+    if (!equality || equality->op != "=") return {};
+    const auto* column = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
+    const Expr* input = equality->right.get();
+    if (!column) {
+        column = dynamic_cast<const ColumnRefExpr*>(equality->right.get());
+        input = equality->left.get();
+    }
+    if (!column || !column->schema.empty() || !column->table.empty() ||
+        !isSingleColumnPrimaryKey(table, column->column)) return {};
+    for (size_t i = 0; i < table.len(); ++i) {
+        const auto& key = table.cols[i];
+        if (key.dataName != column->column || key.isArray || key.generatedKind ||
+            !key.domainName.empty() || key.isUnsigned) continue;
+        const auto type = ExprHelper::canonicalResultTypeName(key.dataType);
+        if (type == "smallint" || type == "integer" || type == "bigint")
+            return IntegerKeyEquality{&key, input, type};
+    }
+    return {};
+}
+
+bool isIntegerPrimaryCastEquality(const TableSchema& table, const Expr* predicate) {
+    const auto equality = integerKeyEquality(table, predicate);
+    if (!equality) return false;
+    const auto* cast = dynamic_cast<const BinaryOpExpr*>(equality->input);
+    const auto* target = cast && cast->op == "::" ? dynamic_cast<const LiteralExpr*>(cast->right.get()) : nullptr;
+    return target && integerIndexCastType(target->value) == equality->type && integerIndexLiteralTree(cast);
+}
+
 OpPtr QueryPlanner::buildSelectPlan(StorageEngine* engine, const PlanContext& inputContext) {
     auto ctx = inputContext;
     const auto table = engine->getTableSchema(ctx.dbname, ctx.tablename);
@@ -19342,29 +19388,15 @@ OpPtr QueryPlanner::buildSelectPlan(StorageEngine* engine, const PlanContext& in
             SQLParser parser;
             auto parsed = parser.parseForBinding("SELECT " + remainingConds.front().value);
             const auto* select = parsed.success ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
-            const auto* equality = select && select->selectList.size() == 1 && !select->fromClause
-                ? dynamic_cast<const BinaryOpExpr*>(select->selectList.front().expr.get()) : nullptr;
-            if (equality && equality->op == "=") {
-                const auto* column = dynamic_cast<const ColumnRefExpr*>(equality->left.get());
-                const Expr* input = equality->right.get();
-                if (!column) { column = dynamic_cast<const ColumnRefExpr*>(equality->right.get()); input = equality->left.get(); }
-                if (column && column->schema.empty() && column->table.empty() &&
-                    isSingleColumnPrimaryKey(table, column->column)) {
-                    for (size_t i = 0; i < table.len(); ++i) {
-                        const auto& key = table.cols[i];
-                        const auto type = ExprHelper::canonicalResultTypeName(key.dataType);
-                        if (key.dataName != column->column || key.isArray || key.generatedKind ||
-                            !key.domainName.empty() || key.isUnsigned ||
-                            (type != "smallint" && type != "integer" && type != "bigint")) continue;
-                        const auto value = constantIntegerIndexInput(input, type);
-                        if (!value) continue;
-                        auto frozen = std::make_shared<PreparedQuery>();
-                        frozen->parameters.push_back(*value);
-                        root = std::make_unique<PreparedParameterIndexScanOp>(engine, ctx.dbname,
-                            ctx.tablename, key.dataName, type, std::move(frozen), 0,
-                            std::make_unique<TableScanOp>(engine, ctx.dbname, ctx.tablename));
-                        break;
-                    }
+            const auto* predicate = select && select->selectList.size() == 1 && !select->fromClause
+                ? select->selectList.front().expr.get() : nullptr;
+            if (const auto equality = integerKeyEquality(table, predicate)) {
+                if (const auto value = constantIntegerIndexInput(equality->input, equality->type)) {
+                    auto frozen = std::make_shared<PreparedQuery>();
+                    frozen->parameters.push_back(*value);
+                    root = std::make_unique<PreparedParameterIndexScanOp>(engine, ctx.dbname,
+                        ctx.tablename, equality->key->dataName, equality->type, std::move(frozen), 0,
+                        std::make_unique<TableScanOp>(engine, ctx.dbname, ctx.tablename));
                 }
             }
         }

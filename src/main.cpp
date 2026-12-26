@@ -71,6 +71,7 @@
 #include "expression/SessionSettingProjection.h"
 #include "transaction/StatementInterruptGuard.h"
 #include "ExecutionPlan.h"
+#include "executor/IntegerKeyLookup.h"
 #include "executor/PreparedTableSource.h"
 #include "executor/GroupedRowSort.h"
 #include "NetworkServer.h"
@@ -361,14 +362,15 @@ static const dbms::ColumnRefExpr* queryDemandPhysicalOrderColumn(
 [[gnu::noinline]] static bool lowerStructuredPhysicalScan(
     const dbms::TableSchema& table,const vector<string>& conditions,
     const vector<dbms::StorageEngine::OrderBySpec>& orders,
-    bool expressionOrder,bool distinct,bool withTies) {
+    bool expressionOrder,bool distinct,bool withTies,bool integerPrimaryCast) {
     if(currentQueryRowDemand() || expressionOrder || distinct || withTies || !orders.empty() ||
        table.partitionType!=dbms::TableSchema::PartitionType::None)return false;
     for(const auto& condition:conditions)
-        if(condition=="typedexpr" || condition.rfind("typedexpr ",0)==0)return false;
+        if(condition=="typedexpr" || (condition.rfind("typedexpr ",0)==0 &&
+            !(integerPrimaryCast && conditions.size()==1)))return false;
     for(size_t i=0;i<table.len();++i) {
         const auto& column=table.cols[i];
-        // Preserve the paused enum/domain and existing compound/virtual
+        // Preserve the existing enum/domain and compound/virtual
         // source owners. Only genuine native builtin scalar declarations
         // enter this ordinary base-heap bridge.
         if(column.isArray || column.generatedKind=='v' || !column.enumValues.empty() ||
@@ -10856,9 +10858,11 @@ static bool hasNullSafeComparison(const string& sql, bool wholeQuery) {
 
 static bool hasComputedPredicate(const string& sql, bool* immutableConstant = nullptr,
                                  bool* unknownNullPredicate = nullptr,
-                                 const dbms::TableSchema* table = nullptr) {
+                                 const dbms::TableSchema* table = nullptr,
+                                 bool* integerPrimaryCast = nullptr) {
     if (immutableConstant) *immutableConstant = false;
     if (unknownNullPredicate) *unknownNullPredicate = false;
+    if (integerPrimaryCast) *integerPrimaryCast = false;
     dbms::SQLParser parser;
     const auto parsed = parser.parse("SELECT " + sql);
     const auto* select = parsed.success
@@ -10933,6 +10937,8 @@ static bool hasComputedPredicate(const string& sql, bool* immutableConstant = nu
         if (value == "true" || value == "false" || value == "null" ||
             dbms::ExprHelper::inferResultType(sql) == "boolean") computed = true;
     }
+    if (integerPrimaryCast && table && computed && !subquery && !constant)
+        *integerPrimaryCast = dbms::isIntegerPrimaryCastEquality(*table, select->selectList.front().expr.get());
     if (immutableConstant) *immutableConstant = constant && !subquery;
     return computed && !subquery;
 }
@@ -21759,6 +21765,37 @@ static const dbms::ColumnRefExpr* arrayCastColumn(const dbms::Expr* expression) 
     }
     const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(operand);
     return column && !column->isWildcard ? column : nullptr;
+}
+
+// Keep the grammar for simple casts, qualified type names and arithmetic.
+// The legacy projection scanner splits at the first '(' or '::', so it
+// cannot distinguish a parenthesized value from a function invocation.
+static bool simpleCastProjection(const dbms::SelectStmt& select) {
+    bool foundCast = false;
+    const auto simple = [&](const auto& self, const dbms::Expr* node) -> bool {
+        if (const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(node))
+            return !column->isWildcard;
+        if (!node || node->preparedSubquery) return false;
+        if (const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(node))
+            return !literal->arraySubquery && !literal->parenthesizedQuery();
+        if (dynamic_cast<const dbms::ParameterExpr*>(node)) return true;
+        if (const auto* cast = dynamic_cast<const dbms::CastExpr*>(node)) {
+            foundCast = true;
+            return self(self, cast->operand.get());
+        }
+        const auto* op = dynamic_cast<const dbms::BinaryOpExpr*>(node);
+        if (!op) return false;
+        if (op->op == "::") {
+            foundCast = true;
+            return self(self, op->left.get());
+        }
+        return (op->op == "+" || op->op == "-" || op->op == "*" ||
+                op->op == "/" || op->op == "%") &&
+            self(self, op->left.get()) && self(self, op->right.get());
+    };
+    for (const auto& target : select.selectList)
+        if (!simple(simple, target.expr.get())) return false;
+    return foundCast;
 }
 
 static bool canReadWholeTable(const Session& session,const string& table) {
@@ -35364,6 +35401,22 @@ static bool executeInternal(const string& rawSql, Session& s,
             !isTempTable(s, tnameOrig) && !checkTablePermission(s, tname, dbms::StorageEngine::TablePrivilege::Select)) return true;
 
         TableSchema tbl = g_engine.getTableSchema(queryDb, tname);
+        if (queryDb == s.currentDB && originalSelect && originalSelect->fromClause &&
+            originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
+            originalSelect->locking.empty() && originalSelect->ctes.empty() &&
+            originalSelect->setOp == dbms::SetOp::None && !originalSelect->groupingClause &&
+            // A recursive term reads its parent's materialized CTE.
+            // Rebinding its original name outside that scope can silently
+            // select a same-named permanent table.
+            simpleCastProjection(*originalSelect) && !isTempTable(s, tnameOrig) &&
+            tname.rfind(tempTablePrefix(s, ""), 0) != 0 &&
+            dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*originalSelect)) {
+            auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(queryDb, effectiveRawSql));
+            if (supportsPreparedViewRead(*query)) {
+                executePreparedReadReceiver(s, query);
+                return false;
+            }
+        }
         // A qualified type name is not a column reference. For restricted
         // readers, check bound input columns (including filters and ordering)
         // instead of splitting a cast at the dot in its type name.
@@ -37583,6 +37636,7 @@ static bool executeInternal(const string& rawSql, Session& s,
 
         // WHERE clause
         vector<string> condTokens;
+        bool integerPrimaryCast = false;
         vector<dbms::SemiJoinSpec> semiJoins;
         vector<dbms::ExistenceSpec> existenceFilters;
         vector<dbms::QuantifiedSubquerySpec> quantifiedSubqueries;
@@ -37746,7 +37800,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                 bool immutableConstant = false;
                 bool unknownNullPredicate = false;
                 if (lockedRecordWhere || requiresTypedPredicate(whereClause) ||
-                    hasComputedPredicate(whereClause, &immutableConstant, &unknownNullPredicate, &tbl) ||
+                    hasComputedPredicate(whereClause, &immutableConstant, &unknownNullPredicate, &tbl, &integerPrimaryCast) ||
                     !exprOrderBySpecs.empty() || typedQualifiedPredicate || retainedLiteralList) {
                     if (immutableConstant) {
                         // PostgreSQL checks immutable constant expressions even
@@ -42005,7 +42059,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     orderBySpecs,structuredPlainOrderSpecs,!exprOrderBySpecs.empty(),useDistinct,queryFetchWithTies);
             const bool structuredPhysicalScan = captureStructuredPlain &&
                 lowerStructuredPhysicalScan(tbl,condTokens,orderBySpecs,
-                    !exprOrderBySpecs.empty(),useDistinct,queryFetchWithTies);
+                    !exprOrderBySpecs.empty(),useDistinct,queryFetchWithTies,integerPrimaryCast);
 
             // Correlated scalar aggregate subqueries must bypass both the
             // volcano and plain paths: neither can evaluate a per-row
