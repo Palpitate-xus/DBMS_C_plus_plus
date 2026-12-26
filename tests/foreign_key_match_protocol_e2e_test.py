@@ -266,10 +266,62 @@ def wait_for_parent(w, peer):
     w.query("SELECT t,x,y FROM source_fk WHERE id=2", rows=[(None, "7", "-1")])
 
 
+def named_modes(w):
+    # Names are not unique within a schema. A non-deferrable sibling must
+    # reject the entire named request, even when the first match can defer.
+    w.command("CREATE TABLE mode_parent(k integer PRIMARY KEY)", "CREATE TABLE")
+    w.command("CREATE TABLE mode_a(k integer CONSTRAINT shared_fk REFERENCES mode_parent "
+              "DEFERRABLE)", "CREATE TABLE")
+    w.command("CREATE TABLE mode_b(k integer CONSTRAINT shared_fk REFERENCES mode_parent)",
+              "CREATE TABLE")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS shared_fk IMMEDIATE", "SET CONSTRAINTS", b"T")
+    reject(w, "SET CONSTRAINTS shared_fk DEFERRED", "42809", b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("DROP TABLE mode_b", "DROP TABLE")
+    w.command("CREATE TABLE mode_b(k integer CONSTRAINT shared_fk REFERENCES mode_parent "
+              "DEFERRABLE)", "CREATE TABLE")
+    w.command("BEGIN", "BEGIN", b"T")
+    reject(w, "SET CONSTRAINTS shared_fk,absent_fk DEFERRED", "42704", b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS shared_fk DEFERRED", "SET CONSTRAINTS", b"T")
+    w.command("INSERT INTO mode_a VALUES(1)", "INSERT 0 1", b"T")
+    w.command("INSERT INTO mode_b VALUES(2)", "INSERT 0 1", b"T")
+    w.command("INSERT INTO mode_parent VALUES(1)", "INSERT 0 1", b"T")
+    reject(w, "SET CONSTRAINTS shared_fk IMMEDIATE", "23503", b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+
+    # Only the first matching namespace is selected. Changing search_path
+    # does not change the owners of an already deferred check.
+    w.command("CREATE SCHEMA mode_ns", "CREATE SCHEMA")
+    w.command("CREATE TABLE mode_ns.mode_c(k integer CONSTRAINT shared_fk REFERENCES "
+              "public.mode_parent DEFERRABLE)", "CREATE TABLE")
+    w.command("SET search_path=mode_ns,public", "SET")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS shared_fk DEFERRED", "SET CONSTRAINTS", b"T")
+    w.command("INSERT INTO mode_c VALUES(3)", "INSERT 0 1", b"T")
+    w.command("SET search_path=public", "SET", b"T")
+    w.command("SET CONSTRAINTS shared_fk IMMEDIATE", "SET CONSTRAINTS", b"T")
+    reject(w, "SET CONSTRAINTS mode_ns.shared_fk IMMEDIATE", "23503", b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("SET search_path=public", "SET")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS mode_ns.shared_fk DEFERRED", "SET CONSTRAINTS", b"T")
+    reject(w, "INSERT INTO mode_b VALUES(4)", "23503", b"E")
+    w.command("ROLLBACK", "ROLLBACK")
+    w.command("DROP TABLE mode_ns.mode_c", "DROP TABLE")
+    w.command("DROP SCHEMA mode_ns", "DROP SCHEMA")
+    w.command("DROP TABLE mode_a", "DROP TABLE")
+    w.command("DROP TABLE mode_b", "DROP TABLE")
+    w.command("DROP TABLE mode_parent", "DROP TABLE")
+
+
 def main():
     review = Review("foreign_key_match")
     try:
         w = Wire(review.client, review.sock)
+        named_modes(w)
         definitions(w)
         constraint_properties(w)
         immediate(w)

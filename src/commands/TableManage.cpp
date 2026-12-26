@@ -16754,12 +16754,97 @@ std::optional<bool> declaredConstraintTiming(const TableSchema& table, const std
     return initial != table.storageParams.end() && initial->second == "1";
 }
 
+// A name can belong to several tables in the same schema. Keep the chosen
+// owners with the mode so a later search_path change cannot redirect it.
+std::string constraintModeKey(const std::string& table, const std::string& name) {
+    return table + '\0' + name;
+}
+
+std::set<std::string> resolveConstraintModes(const StorageEngine& engine,
+        const std::string& database, const std::vector<std::string>& names, bool deferred) {
+    const auto* session = currentSession();
+    std::vector<std::string> path;
+    std::string canonical;
+    if (!session || !parseSessionSearchPath(session->searchPath, path, canonical))
+        path = {"public"};
+    if (session) {
+        for (auto& schema : path) {
+            schema = expandSessionSearchPathEntry(schema, session->username);
+            if (schema == "pg_temp") schema = sessionTempSchemaName(*session);
+        }
+        const auto temp = sessionTempSchemaName(*session);
+        if (session->tempNamespaceCreated && std::find(path.begin(), path.end(), temp) == path.end())
+            path.insert(path.begin(), temp);
+    }
+
+    std::map<std::string, std::vector<std::string>> tables;
+    for (const auto& table : engine.getTableNames(database)) {
+        const auto logical = CatalogService::logicalName(table);
+        tables[logical.schema.empty() ? "public" : logical.schema].push_back(table);
+    }
+
+    // Resolve the entire list before touching queued events or per-key modes.
+    std::set<std::string> selected;
+    for (const auto& spelling : names) {
+        CatalogManager::QualifiedName target;
+        if (!CatalogManager::parseQualifiedName(spelling, target, true))
+            throw DbError("42601", "invalid constraint name: " + spelling);
+        if (target.schema == "pg_temp" && session) target.schema = sessionTempSchemaName(*session);
+        if (!target.schema.empty() && target.schema != "public" && target.schema != "pg_catalog" &&
+            !tables.count(target.schema) && !engine.schemaExists(database, target.schema))
+            throw DbError("3F000", "schema does not exist: " + target.schema);
+        const auto lookup = [&](const std::string& space) {
+            const auto group = tables.find(space);
+            if (group == tables.end()) return false;
+            bool found = false;
+            for (const auto& owner : group->second) {
+                checkForQueryInterrupt();
+                const auto table = engine.getTableSchema(database, owner);
+                const auto& name = target.name;
+                const auto matches = [&](const auto& key) { return key.name == name; };
+                bool present = primaryKeyConstraintName(table) == name ||
+                    std::find(table.uniqueConstraintNames.begin(), table.uniqueConstraintNames.end(),
+                              name) != table.uniqueConstraintNames.end() ||
+                    std::any_of(table.fks.begin(), table.fks.end(), matches);
+                bool deferrable = declaredConstraintTiming(table, name).has_value();
+                for (const auto& column : table.cols) {
+                    if (column.checkConstraintName == name && !column.checkExpr.empty()) {
+                        present = true;
+                        deferrable = column.deferrable;
+                    }
+                    if (column.isUnique && CatalogService::logicalName(owner).name + "_" +
+                            column.dataName + "_key" == name) present = true;
+                }
+                for (const auto& key : table.additionalCheckConstraints) {
+                    if (!matches(key)) continue;
+                    present = true;
+                    deferrable = key.deferrable;
+                }
+                if (!present) {
+                    const auto exclusions = engine.getExclusionConstraints(database, owner);
+                    present = std::any_of(exclusions.begin(), exclusions.end(), matches);
+                }
+                if (!present) continue;
+                if (deferred && !deferrable)
+                    throw DbError("42809", "constraint \"" + name + "\" is not deferrable");
+                found = true;
+                selected.insert(constraintModeKey(owner, name));
+            }
+            return found;
+        };
+        // PostgreSQL considers all matches in the first matching schema.
+        if (target.schema.empty() ? !std::any_of(path.begin(), path.end(), lookup) : !lookup(target.schema))
+            throw DbError("42704", "constraint \"" + target.name + "\" does not exist");
+    }
+    return selected;
+}
+
 // DML already has the owning table's declaration. Re-reading it for each
 // key copies every FK and its storage parameters once per constraint.
 // SET CONSTRAINTS remains a live transaction lookup, never a cached flag.
 bool deferredInSchema(const StorageEngine& engine, const TableSchema& table, const std::string& name) {
     const auto timing = declaredConstraintTiming(table, name);
-    return timing && engine.isConstraintDeferred(name, *timing);
+    return timing && engine.isConstraintDeferred(constraintModeKey(table.tablename, name), *timing);
 }
 
 bool canDeferForeignKey(const TableSchema& table, const ForeignKey& key) {
@@ -17250,9 +17335,10 @@ DBStatus StorageEngine::setConstraintMode(
     if (!context.inTransaction) return DBStatus::OK;
 
     const bool all = std::find(names.begin(), names.end(), "all") != names.end();
+    const auto selected = all ? std::set<std::string>{} :
+        resolveConstraintModes(*this, context.txnDB, names, deferred);
     const auto matches = [&](const DeferredCheck& check) {
-        return all || std::find(names.begin(), names.end(),
-                                check.constraintName) != names.end();
+        return all || selected.count(constraintModeKey(check.tablename, check.constraintName));
     };
 
     auto queued = context.deferredChecks.find(context.currentTxnId);
@@ -17279,7 +17365,7 @@ DBStatus StorageEngine::setConstraintMode(
         context.constraintMode.clear();
         context.constraintMode["all"] = deferred;
     } else {
-        for (const auto& name : names) context.constraintMode[name] = deferred;
+        for (const auto& key : selected) context.constraintMode[key] = deferred;
     }
     return DBStatus::OK;
 }
@@ -31498,8 +31584,11 @@ DBStatus StorageEngine::alterTableRenameConstraint(const std::string& dbname,
         }
     });
     if (status != DBStatus::OK) return status;
-    if (const auto mode = context.constraintMode.find(oldName); mode != context.constraintMode.end())
-        context.constraintMode[newName] = mode->second;
+    const auto oldKey = constraintModeKey(tablename, oldName);
+    if (const auto mode = context.constraintMode.find(oldKey); mode != context.constraintMode.end()) {
+        context.constraintMode[constraintModeKey(tablename, newName)] = mode->second;
+        context.constraintMode.erase(oldKey);
+    }
     return DBStatus::OK;
 }
 
@@ -36462,7 +36551,7 @@ DBStatus StorageEngine::insertInternal(
     const auto scheduleUnique = [&](const std::string& name, size_t column) {
         if (!context.inTransaction || context.txnDB != dbname) return false;
         const auto timing = declaredConstraintTiming(tbl, name);
-        if (!timing || (!context.readView.commandIdVisibility && !isConstraintDeferred(name, *timing))) return false;
+        if (!timing || (!context.readView.commandIdVisibility && !isConstraintDeferred(constraintModeKey(tablename, name), *timing))) return false;
         DeferredCheck check;
         check.kind = DeferredCheck::Kind::Unique;
         check.dbname = dbname;
@@ -37845,7 +37934,7 @@ DBStatus StorageEngine::insertInternal(
         if (expression->empty()) continue;
         const bool deferred = transactionContext().inTransaction &&
             col.deferrable && isConstraintDeferred(
-                col.checkConstraintName, col.initiallyDeferred);
+                constraintModeKey(tablename, col.checkConstraintName), col.initiallyDeferred);
         if (deferred) {
             deferredCheckCols.push_back(i);
             continue;
@@ -37865,7 +37954,7 @@ DBStatus StorageEngine::insertInternal(
         const bool deferred = transactionContext().inTransaction &&
             check.deferrable &&
             isConstraintDeferred(
-                check.name, check.initiallyDeferred);
+                constraintModeKey(tablename, check.name), check.initiallyDeferred);
         if (deferred) {
             deferredAdditionalChecks.push_back(&check);
             continue;
@@ -45909,7 +45998,7 @@ DBStatus StorageEngine::updateInternal(
             if (col.checkExpr.empty()) continue;
             const bool deferred = transactionContext().inTransaction &&
                 col.deferrable && isConstraintDeferred(
-                    col.checkConstraintName, col.initiallyDeferred);
+                    constraintModeKey(tablename, col.checkConstraintName), col.initiallyDeferred);
             if (deferred) {
                 deferredCheckCols.push_back(i);
                 continue;
@@ -45944,7 +46033,7 @@ DBStatus StorageEngine::updateInternal(
             const bool deferred = transactionContext().inTransaction &&
                 storedCheck.deferrable &&
                 isConstraintDeferred(
-                    storedCheck.name, storedCheck.initiallyDeferred);
+                    constraintModeKey(tablename, storedCheck.name), storedCheck.initiallyDeferred);
             if (deferred) {
                 deferredAdditionalChecks.push_back(&storedCheck);
                 continue;
@@ -46304,7 +46393,7 @@ DBStatus StorageEngine::updateInternal(
 
             const auto timing = declaredConstraintTiming(tbl, constraintName);
             if (context.inTransaction && context.txnDB == dbname && timing &&
-                (context.readView.commandIdVisibility || isConstraintDeferred(constraintName, *timing))) {
+                (context.readView.commandIdVisibility || isConstraintDeferred(constraintModeKey(tablename, constraintName), *timing))) {
                 DeferredCheck check;
                 check.kind = DeferredCheck::Kind::Unique;
                 check.dbname = dbname;
