@@ -8,6 +8,18 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="fk-parent-20261226"></a>
+
+## 2026-12-26 · 外键列类型和父记录查找
+
+[PostgreSQL 18.6 的建表代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L9771-L9809)先在索引的运算符族中查找跨类型比较方法，必要时再看是否允许[隐式转换](https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_cast.dat#L15-L80)。本库此前对所有数值组合都放行。`12f72f7d` 按实测的七种标量类型修正了新外键定义。
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L341-L399)查父表时会锁住引用的键。[SQLite](https://github.com/sqlite/sqlite/blob/master/src/fkey.c#L365-L420)用父键索引确认记录是否存在。[DuckDB](https://github.com/duckdb/duckdb/blob/v1.4.0/src/storage/data_table.cpp#L496-L551)分别检查已存储的数据和本事务的写入。本库在键锁等待结束后取得可见的数据版本，使用同一个版本核对索引候选行和表内记录。
+
+`CONS-02` 保持部分实现。扩展到 `oid` 后，PostgreSQL 还允许三种整数外键引用 `oid`，本库仍返回 `42804`。例如父键为 `4294967295` 时，PostgreSQL 接受 `smallint` 或 `integer` 的 `-1` 引用，但 `bigint` 的 `-1` 返回 `22003`。还需补齐这种转换、分区表和其他类型的行为。
+
+[类型表](compatibility-contract.md#fk-parent-20261226) · [测试](test-report.md#fk-parent-20261226) · [性能](performance-report-2026-10-30.md#fk-parent-20261226)
+
 <a id="fk-probes-20261226"></a>
 
 ## 2026-12-26 · 检查父记录是否仍被引用

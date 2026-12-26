@@ -154,6 +154,35 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="fk-parent-20261226"></a>
+
+## 选择能引用商品编号的列类型
+
+假设商品表用 `integer` 作主键。订单明细可以用 `smallint`、`integer` 或 `bigint` 引用商品。数据库会在定义外键时检查列类型。
+
+```sql
+CREATE TABLE products(id integer PRIMARY KEY);
+```
+
+下面这一条会返回 `42804`。即使目前所有商品编号都是整数，`numeric` 列也不能作为外键引用这个整数主键。
+
+```sql
+CREATE TABLE bad_items(product_id numeric REFERENCES products(id));
+```
+
+在自动提交模式下逐条执行下面的语句。商品 2 存在，第一次更新成功。商品 3 不存在，第二次更新返回 `23503`。最后一条查询返回 `(7, 2)`。
+
+```sql
+CREATE TABLE items(id integer PRIMARY KEY, product_id bigint REFERENCES products(id));
+INSERT INTO products VALUES(1),(2);
+INSERT INTO items VALUES(7,1);
+UPDATE items SET product_id=2 WHERE id=7;
+UPDATE items SET product_id=3 WHERE id=7;
+SELECT id,product_id FROM items;
+```
+
+[其他数值类型的搭配](compatibility-contract.md#fk-parent-20261226) · [写入与更新耗时](performance-report-2026-10-30.md#fk-parent-20261226)
+
 <a id="fk-probes-20261226"></a>
 
 ## 删除团队前检查有没有任务在用它
