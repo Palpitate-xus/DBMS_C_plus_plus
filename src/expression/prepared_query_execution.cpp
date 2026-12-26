@@ -1811,9 +1811,11 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
             const bool degreeTrig = isDegreeTrigScalarName(name.name);
             const bool dateBin = name.name=="date_bin";
             const bool dateTrunc = name.name=="date_trunc";
-            if((!numericMath && !degreeTrig && !dateBin && !dateTrunc && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
+            const bool extractField = name.name=="date_part" || name.name=="extract";
+            if((!numericMath && !degreeTrig && !dateBin && !dateTrunc && !extractField && name.name!="abs" && name.name!="factorial" && name.name!="array_position" && name.name!="array_positions" && name.name!="gcd" && name.name!="lcm") ||
                (numericMath && call->args.size()!=1 && !(name.name=="log" && call->args.size()==2)) ||
                (degreeTrig && call->args.size()!=(name.name=="atan2d" ? 2u : 1u)) ||
+               (extractField && call->args.size()!=2) ||
                (dateBin && call->args.size()!=3) ||
                (dateTrunc && call->args.size()!=2 && call->args.size()!=3) ||
                ((name.name=="gcd" || name.name=="lcm") && call->args.size()!=2) ||
@@ -1831,6 +1833,14 @@ void PreparedQueryExecution::planCompiledConstants(ExprPtr& expression,
             }
             const auto identity = evaluator_.scalarFunctionIdentity(call, engine_);
             if (name.name != "abs" && identity.rfind("builtin", 0) != 0) return {};
+            if (extractField) {
+                // The timestamptz overload reads the session time zone.
+                if (evaluator_.scalarFunctionVolatility(call, engine_) != 'i') return {};
+                const auto source = ExprHelper::canonicalResultTypeName(
+                    ExprHelper::inferParsedInputType(call->args[1].get(), {}, database_, engine_));
+                if (source != "interval" && source != "date" && source != "time" &&
+                    source != "timetz" && source != "timestamp") return {};
+            }
             if (dateTrunc) {
                 if (evaluator_.scalarFunctionVolatility(call,engine_) != 'i') return {};
                 // An implicit date/timestamp to timestamptz cast uses the

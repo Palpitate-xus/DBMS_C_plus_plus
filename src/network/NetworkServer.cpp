@@ -3918,10 +3918,17 @@ void validatePreparedStoredSignatures(const ProtocolQuerySyntax& querySyntax,Ses
     // binder before returning ParseComplete, even when
     // the client only asks for Describe and never sends an input value.
     const auto intervalDeclaration = [](const Expr* expr) {
+        const auto intervalType = [](const std::string& type) {
+            const auto target = ExprHelper::canonicalResultTypeName(type);
+            return target == "interval" || target == "interval[]";
+        };
+        if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expr); binary && binary->op == "::") {
+            const auto* label = dynamic_cast<const LiteralExpr*>(binary->right.get());
+            return label && intervalType(label->value);
+        }
         const auto* cast = dynamic_cast<const CastExpr*>(expr);
         if (!cast || cast->implicit) return false;
-        const auto target = ExprHelper::canonicalResultTypeName(cast->typeName);
-        if (target == "interval" || target == "interval[]") return true;
+        if (intervalType(cast->typeName)) return true;
         CatalogManager::QualifiedName type;
         return !cast->typeMods.empty() && CatalogManager::parseQualifiedName(cast->typeName, type, true) &&
             (type.name == "interval" || type.name == "_interval");

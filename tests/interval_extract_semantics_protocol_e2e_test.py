@@ -79,6 +79,22 @@ def main():
         return expected
 
     try:
+        # DATE_PART on a date uses midnight. EXTRACT has a distinct DATE
+        # overload. Constant field errors precede the first result column.
+        review.query("SELECT pg_catalog.date_part('second', DATE '2026-10-06') AS v",
+                     rows=[['0']], oids=[701])
+        for call in ("extract('second', DATE '2026-10-06')",
+                     "extract('year', TIME '12:34:56.123456')",
+                     "extract('year', TIMETZ '12:34:56.123456+02:30')",
+                     "date_part('year', TIME '12:34:56.123456')",
+                     "date_part('year', TIMETZ '12:34:56.123456+02:30')"):
+            sql = "SELECT pg_catalog." + call + " AS v"
+            messages = client.simple_query(sock, sql)
+            kinds = [kind for kind, _ in messages]
+            states = [client.diagnostic_fields(data).get(b'C') for kind, data in messages if kind == b'E']
+            observed = (kinds, states, messages[-1:])
+            expected = ([b'E', b'Z'], [b'0A000'], [(b'Z', b'I')])
+            review.record(sql, observed == expected, observed, expected)
         for row in corpus['cases']:
             for mode in ('simple', 'text', 'binary', 'describe'):
                 operation(mode, row['sql'], row['expected'])
@@ -140,7 +156,7 @@ def main():
             review.query("SELECT currval('" + sequence + "')", rows=[['1']], oids=[20])
         review.query('DROP SCHEMA ' + identifier(schema) + ' CASCADE', rows=[], tag='DROP SCHEMA')
         owned = False
-        review.complete(4474)
+        review.complete(4474 + 6)
     finally:
         if owned:
             client.simple_query(sock, 'DROP SCHEMA ' + identifier(schema) + ' CASCADE')

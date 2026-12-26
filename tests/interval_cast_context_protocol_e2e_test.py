@@ -73,6 +73,14 @@ def main():
         review.record((mode, sql, inputs), good, (rows, states, fields, tags), expected)
 
     try:
+        # Postfix casts have different parser nodes from CAST(... AS ...).
+        # Bad UNKNOWN input fails before ParseComplete, while an existing
+        # text value is converted only if the expression actually executes.
+        review.describe("SELECT 'bad'::interval AS v", state='22007')
+        review.describe("SELECT 'bad'::interval DAY AS v", state='22007')
+        review.describe("SELECT NULL::integer[]::interval[] AS v", state='42846')
+        review.describe("SELECT ('bad'::text)::interval AS v", oids=[1186])
+        review.describe("SELECT '1'::interval DAY AS v", oids=[1186])
         for case in corpus['cases']:
             for mode in ('simple', 'text', 'binary', 'describe'):
                 operation(mode, case['sql'], case['expected'])
@@ -113,7 +121,7 @@ def main():
         review.query('SELECT currval(' + sequence + ')', rows=[['1']], oids=[20])
         review.query('DROP SCHEMA ' + identifier(schema) + ' CASCADE', rows=[], tag='DROP SCHEMA')
         owned = False
-        review.complete(2863)
+        review.complete(2863 + 5)
     finally:
         if owned:
             client.simple_query(sock, 'DROP SCHEMA ' + identifier(schema) + ' CASCADE')
