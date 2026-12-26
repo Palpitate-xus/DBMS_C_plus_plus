@@ -1,11 +1,11 @@
 # 更新日志
 
 <details>
-<summary>减少插入时重复读表的次数 · 2026-12-26</summary>
+<summary>插入时更快发现重复编号 · 2026-12-26</summary>
 
-如果一张表上的商品编号、条码等整数列分别要求唯一，插入一行时，数据库可以读一遍表就检查多个编号。发现可能重复的值时，仍会逐项核实。
+商品编号、条码等多列都要求唯一时，数据库可以一起检查。若前几个编号已被占用，数据库可以提前报错，减少为其他列加锁的次数。
 
-[使用示例](docs/MANUAL.md#unique-insert-20261226) · [并发和恢复测试](docs/test-report.md#unique-insert-20261226) · [性能对照](docs/performance-report-2026-10-30.md#unique-insert-20261226)
+[使用示例](docs/MANUAL.md#unique-insert-20261226) · [并发和恢复测试](docs/test-report.md#early-unique-20261226) · [性能对照](docs/performance-report-2026-10-30.md#early-unique-20261226)
 
 </details>
 

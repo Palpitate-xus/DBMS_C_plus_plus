@@ -177,9 +177,9 @@ SELECT id FROM product_slot ORDER BY id;
 
 在自动提交模式下逐条运行。第三次插入占用了第一件商品的位置，返回 `23505`。最后查询只返回 `1` 和 `2`。
 
-无需更改 SQL。插入时，数据库可以一次读表检查多个整数唯一键。若另一个事务刚删除冲突行，插入可能等待它结束。对方提交删除后可以继续，对方回滚后仍会报重复。
+无需更改 SQL。插入时，数据库可以一次读表检查多个整数唯一键。如果表里只有少量数据，但有很多唯一键，数据库会分组检查，发现重复就提前报错。若另一个事务刚删除冲突行，插入可能等待它结束。对方提交删除后可以继续，对方回滚后仍会报重复。
 
-[适用条件](compatibility-contract.md#unique-insert-20261226) · [并发和恢复测试](test-report.md#unique-insert-20261226)
+[适用条件](compatibility-contract.md#unique-insert-20261226) · [并发和恢复测试](test-report.md#early-unique-20261226)
 
 <a id="catalog-sort-20261226"></a>
 

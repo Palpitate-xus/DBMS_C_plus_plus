@@ -6,7 +6,7 @@
 
 - [支持的功能和限制](compatibility-contract.md)和[项目现状](production-status.md#当前状态与验证范围)
 - [与 PostgreSQL 18.6 的对比](postgresql-comparison.md)、[逐项功能清单](postgresql-18-gap-audit.md)及其 [JSON 版本](gap-progress.json)
-- [插入时检查多个唯一键](MANUAL.md#unique-insert-20261226)、[并发和恢复测试](test-report.md#unique-insert-20261226)、[插入耗时](performance-report-2026-10-30.md#unique-insert-20261226)
+- [插入时检查多个唯一键](MANUAL.md#unique-insert-20261226)、[并发和恢复测试](test-report.md#early-unique-20261226)、[插入和拒绝重复键的耗时](performance-report-2026-10-30.md#early-unique-20261226)
 - [查看排序是否使用磁盘](MANUAL.md#catalog-sort-20261226)、[验证查询结果](test-report.md#catalog-sort-20261226)及[性能对照](performance-report-2026-10-30.md#catalog-sort-20261226)
 - [查询唯一约束](MANUAL.md#unique-catalog-20261226)、[验证升级和恢复](test-report.md#unique-catalog-20261226)及[读写耗时](performance-report-2026-10-30.md#unique-catalog-20261226)
 - [按名字管理唯一约束](MANUAL.md#constraint-names-20261226)、[重启后检查关联记录](test-report.md#constraint-names-20261226)及[读写耗时](performance-report-2026-10-30.md#constraint-names-20261226)
