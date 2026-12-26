@@ -60,7 +60,7 @@ public:
     bool usesCompositePrimaryFingerprints() const;
     bool usesCompositePrimaryRanges() const;
     void close();
-    // Flush all dirty index pages and fsync the index file.
+    // Flush all dirty index pages and make the index data durable.
     bool flush();
 
     // Insert a key-value pair. Legacy keys are truncated or padded to

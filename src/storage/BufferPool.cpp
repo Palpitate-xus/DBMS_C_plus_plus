@@ -671,7 +671,25 @@ void BufferPool::unpinPage(uint32_t pageId) {
     }
 }
 
-bool BufferPool::flushUnlocked(bool useInstalledBarrier) {
+// fdatasync persists the contents and any metadata needed to read them
+// (including size), without forcing unrelated timestamp updates. Never
+// mask a writeback error by issuing a second sync after an I/O failure.
+static bool syncPageFile(int fd, bool dataOnly) {
+    int rc;
+#if defined(__linux__)
+    if (dataOnly) {
+        do { rc = ::fdatasync(fd); } while (rc != 0 && errno == EINTR);
+        if (rc == 0) return true;
+        if (errno != ENOSYS && errno != EOPNOTSUPP && errno != EINVAL) return false;
+    }
+#else
+    (void)dataOnly;
+#endif
+    do { rc = ::fsync(fd); } while (rc != 0 && errno == EINTR);
+    return rc == 0;
+}
+
+bool BufferPool::flushUnlocked(bool useInstalledBarrier, bool indexData) {
     if (fd_ < 0) return false;
     if (useInstalledBarrier && writebackBarrier_) {
         const bool hasDirtyFrame = std::any_of(
@@ -685,10 +703,12 @@ bool BufferPool::flushUnlocked(bool useInstalledBarrier) {
     bool ok = true;
     std::vector<size_t> writtenFrames;
     std::optional<size_t> writeLastFrame;
+    bool dataOnly = indexData && !writeLastPage_ && !PageCrypto::enabled();
     for (size_t index = 0; index < frames_.size(); ++index) {
         auto& frame = frames_[index];
         if (frame.dirty && frame.pageId != static_cast<uint32_t>(-1) &&
             frame.pageId != kOrphanedPage) {
+            if (frame.pageId == 0) dataOnly = false;
             if (writeLastPage_.has_value() &&
                 frame.pageId == *writeLastPage_) {
                 writeLastFrame = index;
@@ -705,7 +725,7 @@ bool BufferPool::flushUnlocked(bool useInstalledBarrier) {
     // (for heap files, page zero's numPages/free-list header) can advertise
     // those changes.  Keep the unconditional sync: an evicted dirty page was
     // pwrite'd already but still needs a later durability barrier.
-    if (::fsync(fd_) != 0) ok = false;
+    if (!syncPageFile(fd_, dataOnly && !writtenFrames.empty())) ok = false;
     if (PageCrypto::enabled() && (tdeFd_ < 0 || ::fsync(tdeFd_) != 0)) ok = false;
     if (!ok) return false;
 
@@ -728,6 +748,11 @@ bool BufferPool::flushUnlocked(bool useInstalledBarrier) {
 bool BufferPool::flush() {
     std::lock_guard<std::mutex> lock(mutex_);
     return flushUnlocked();
+}
+
+bool BufferPool::flushIndexData() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return flushUnlocked(/*useInstalledBarrier=*/true, /*indexData=*/true);
 }
 
 bool BufferPool::flushDirtyUnpinned(

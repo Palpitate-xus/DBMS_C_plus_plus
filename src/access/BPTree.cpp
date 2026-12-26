@@ -428,7 +428,7 @@ void BPTree::close() {
 
 bool BPTree::flush() {
     std::shared_lock<std::shared_mutex> treeLock(treeMutex_);
-    return bp_ && bp_->isOpen() && bp_->flush();
+    return bp_ && bp_->isOpen() && bp_->flushIndexData();
 }
 
 bool BPTree::writeHeader() {

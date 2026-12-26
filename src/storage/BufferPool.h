@@ -113,6 +113,10 @@ public:
     // in-memory copy of the page.
     bool flush();
 
+    // B+ tree updates need durable page bytes and file length. Structural
+    // changes and encrypted files retain the full sync path.
+    bool flushIndexData();
+
     // Background writeback: do nothing when the pool is clean or any dirty
     // frame is pinned. Once eligible frames are frozen under mutex_, invoke
     // the caller's WAL barrier and only then write them. Returning true can
@@ -214,7 +218,7 @@ private:
     // Recreate the frame array after close() releases its memory. mutex_ is
     // held by open(); construction calls this before the object is shared.
     void initializeFramesUnlocked();
-    bool flushUnlocked(bool useInstalledBarrier = true);
+    bool flushUnlocked(bool useInstalledBarrier = true, bool indexData = false);
     std::optional<size_t> evictFrame();
     // Fast path: pin a cached page; waits on an in-flight load of it.
     // Returns nullptr on miss. mutex_ is NOT held on return.
