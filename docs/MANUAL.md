@@ -154,6 +154,39 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="fk-probes-20261226"></a>
+
+## 删除团队前检查有没有任务在用它
+
+公司编号和团队编号一起确定一个团队。任务表上的外键可以防止误删仍有任务的团队。经常删除团队或修改编号时，可以给任务表的这两列一起建索引。
+
+```sql
+CREATE TABLE teams (company int, team int, PRIMARY KEY(company, team));
+CREATE TABLE tasks (
+    id int PRIMARY KEY, company int, team int,
+    FOREIGN KEY(company, team) REFERENCES teams(company, team)
+);
+CREATE INDEX task_team ON tasks(company, team);
+INSERT INTO teams VALUES (1, 10), (1, 20);
+INSERT INTO tasks VALUES (7, 1, 10);
+```
+
+在自动提交模式下单独执行下面的删除。任务 7 仍属于团队 10，数据库应返回错误码 `23503`，保留该团队。
+
+```sql
+DELETE FROM teams WHERE company=1 AND team=10;
+```
+
+把任务转给团队 20 后再删除。最后一条查询只返回 `(1, 20)`。
+
+```sql
+UPDATE tasks SET team=20 WHERE id=7;
+DELETE FROM teams WHERE company=1 AND team=10;
+SELECT company, team FROM teams;
+```
+
+建索引会占用空间，写入任务时也要维护索引。能找到引用时，数据库可以提前结束检查。查不到时仍会读表确认。[适用范围](compatibility-contract.md#fk-probes-20261226) · [实测耗时](performance-report-2026-10-30.md#fk-probes-20261226)
+
 <a id="catalog-lookup-20261226"></a>
 
 ## 查看主键和外键是否会被子表继承

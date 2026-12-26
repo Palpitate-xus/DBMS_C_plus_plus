@@ -6,6 +6,7 @@
 
 - [支持的功能和限制](compatibility-contract.md)和[项目现状](production-status.md#当前状态与验证范围)
 - [与 PostgreSQL 18.6 的对比](postgresql-comparison.md)、[逐项功能清单](postgresql-18-gap-audit.md)及其 [JSON 版本](gap-progress.json)
+- [删除团队前检查任务](MANUAL.md#fk-probes-20261226)、[外键与事务测试](test-report.md#fk-probes-20261226)及[索引对耗时的影响](performance-report-2026-10-30.md#fk-probes-20261226)
 - [查询主键和外键是否会被继承](MANUAL.md#catalog-lookup-20261226)、[表结构变更测试](test-report.md#catalog-lookup-20261226)及[查询耗时](performance-report-2026-10-30.md#catalog-lookup-20261226)
 - [团队和负责人一起填写](MANUAL.md#fk-match-20261226)、[空值与恢复测试](test-report.md#fk-match-20261226)及[外键读写耗时](performance-report-2026-10-30.md#fk-match-20261226)
 - [只清空任务负责人](MANUAL.md#fk-delete-columns-20261226)、[外键恢复测试](test-report.md#fk-delete-columns-20261226)及[复合外键耗时](performance-report-2026-10-30.md#fk-delete-columns-20261226)

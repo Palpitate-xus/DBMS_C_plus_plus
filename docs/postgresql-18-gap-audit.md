@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="fk-probes-20261226"></a>
+
+## 2026-12-26 · 检查父记录是否仍被引用
+
+[PostgreSQL 18.6 的外键触发器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L2403-L2409)在只需确认存在时取一行，级联修改则处理所有匹配行。[PostgreSQL 18](https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK)把是否给引用列建索引留给用户。[SQLite](https://www.sqlite.org/foreignkeys.html#fk_indexes)也建议给子表的外键列建索引。[DuckDB](https://duckdb.org/docs/stable/sql/constraints#foreign-keys)自动为外键创建 ART 索引。
+
+本库 `882d330c` 复用已有索引，不自动增加子表索引。找到一条有效引用即可拒绝删除。索引查不到时仍会读表确认，所以没有引用的删除仍有优化空间。`CONS-02` 保持部分实现，分区表和更多类型组合仍待核对。
+
+[适用范围](compatibility-contract.md#fk-probes-20261226) · [测试](test-report.md#fk-probes-20261226) · [性能](performance-report-2026-10-30.md#fk-probes-20261226)
+
 <a id="catalog-lookup-20261226"></a>
 
 ## 2026-12-26 · 查找列信息与读取约束的继承标记
