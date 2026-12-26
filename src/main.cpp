@@ -7416,6 +7416,15 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
              s.transientTempTables.count(table))) {
             return temporaryPhysicalName(table);
         }
+        if (schema == "pg_temp" || schema == sessionTempSchemaName(s)) {
+            const auto storage = sessionTempSchemaName(s) + "." + table;
+            if (s.tempNamespaceCreated && g_engine.viewExists(s.currentDB, storage)) {
+                g_engine.noteTemporaryObjectAccess(s.currentDB);
+                return viewName(storage);
+            }
+        } else if (schema.rfind("pg_temp_", 0) == 0) {
+            throw dbms::DbError("0A000", "cannot access temporary relations of other sessions");
+        }
         if (g_engine.schemaExists(s.currentDB, schema)) {
             string physical = schema == "public"
                 ? table : schema + "__" + table;
@@ -7454,7 +7463,7 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
     }
 
     const string& table = qualified.name;
-    const bool orderedCatalogPath = table == "pg_type";
+    const bool orderedCatalogPath = table == "pg_type" || s.tempNamespaceCreated;
     std::vector<std::string> entries;
     std::string temporarySchema;
     if (orderedCatalogPath) {
@@ -7471,9 +7480,15 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
     for (const auto& rawEntry : entries) {
         const string schema = orderedCatalogPath ? rawEntry :
             dbms::expandSessionSearchPathEntry(rawEntry, s.username);
-        if (orderedCatalogPath && schema == temporarySchema &&
-            (s.tempTables.count(table) || s.transientTempTables.count(table)))
-            return temporaryPhysicalName(table);
+        if (orderedCatalogPath && schema == temporarySchema) {
+            if (s.tempTables.count(table) || s.transientTempTables.count(table))
+                return temporaryPhysicalName(table);
+            const auto storage = schema + "." + table;
+            if (s.tempNamespaceCreated && g_engine.viewExists(s.currentDB, storage)) {
+                g_engine.noteTemporaryObjectAccess(s.currentDB);
+                return viewName(storage);
+            }
+        }
         if (schema == "pg_catalog" || schema == "pg_temp" ||
             schema.rfind("pg_temp_", 0) == 0 ||
             !g_engine.schemaExists(s.currentDB, schema)) {

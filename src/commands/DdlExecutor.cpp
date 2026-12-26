@@ -1771,7 +1771,7 @@ static void validateViewReplacement(
 static Oid registerViewInCatalog(
     CatalogManager& catalog, std::vector<PgAttributeRow> attributes,
     const std::string& logicalSchema, const std::string& logicalName,
-    const std::string& owner, Oid replaceOid = INVALID_OID) {
+    const std::string& owner, bool temporary, Oid replaceOid) {
     const auto viewNamespace = catalog.getNamespaceByName(logicalSchema);
     if (!viewNamespace) {
         throw std::runtime_error("view schema has no catalog entry");
@@ -1787,6 +1787,7 @@ static Oid registerViewInCatalog(
         relation.relname = logicalName;
         relation.relnamespace = namespaceOid;
         relation.relkind = 'v';
+        relation.relpersistence = temporary ? 't' : 'p';
         relation.relnatts = static_cast<int16_t>(attributes.size());
         const auto ownerRole = authCatalog().getAuthIdByName(owner);
         if (ownerRole) relation.relowner = ownerRole->oid;
@@ -14564,7 +14565,17 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
         return true;
     }
     std::string schemaName = qualifiedName.schema;
-    if (schemaName.empty()) {
+    const auto ownTempSchema = sessionTempSchemaName(s);
+    const bool temporary = stmt->temp || schemaName == "pg_temp" || schemaName == ownTempSchema;
+    if (temporary) {
+        if (!schemaName.empty() && schemaName != "pg_temp" && schemaName != ownTempSchema) {
+            if (!g_engine.schemaExists(s.currentDB, schemaName))
+                throw DbError("3F000", "schema does not exist: " + schemaName);
+            throw DbError("42P16", "cannot create temporary relation in non-temporary schema");
+        }
+        g_engine.noteTemporaryObjectAccess(s.currentDB);
+        schemaName = ownTempSchema;
+    } else if (schemaName.empty()) {
         std::vector<std::string> searchPath;
         std::string canonicalSearchPath;
         if (!dbms::parseSessionSearchPath(
@@ -14597,7 +14608,7 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
             std::cout << "ERROR: relation \"" << viewname << "\" already exists (SQLSTATE 42P07)" << std::endl;
         return true;
     }
-    if (!g_engine.schemaExists(s.currentDB, schemaName)) {
+    if (!temporary && !g_engine.schemaExists(s.currentDB, schemaName)) {
         std::cout << "ERROR: schema \"" << schemaName
                   << "\" does not exist (SQLSTATE 3F000)" << std::endl;
         return true;
@@ -14718,6 +14729,10 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
     try {
         catalog = &g_engine.catalogService().get(s.currentDB);
         outputAttributes = viewCatalogAttributes(*catalog, output);
+        if (temporary && !catalog->getTempNamespace(s.pid)) {
+            txn.markSnapshotDirty();
+            catalog->createTempNamespace(s.pid);
+        }
         const auto viewNamespace =
             catalog->getNamespaceByName(schemaName);
         if (!viewNamespace) {
@@ -14797,7 +14812,7 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
     try {
         const Oid viewOid = registerViewInCatalog(
             *catalog, std::move(outputAttributes), schemaName, qualifiedName.name,
-            effectiveSessionRole(s), existingViewOid);
+            effectiveSessionRole(s), temporary, existingViewOid);
 
         // CREATE OR REPLACE changes the referenced relation set. Preserve
         // the namespace dependency installed by createClass(), but remove
@@ -14839,6 +14854,7 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
         txn.recordCreate(DdlObjectKind::View, viewname);
     }
     if (!txn.commit()) return true;
+    if (temporary) s.tempNamespaceCreated = true;
     std::cout << "CREATE VIEW succeeded"
               << (baseTable.empty() ? "" : " (updatable)")
               << (checkOption.empty() ? "" : " [with check option " + checkOption + "]")
@@ -15168,25 +15184,18 @@ bool DdlExecutor::executeDropView(const DropStmt* stmt, Session& s) {
     std::string viewName = qualifiedView.schema.empty()
         ? qualifiedView.name
         : qualifiedView.schema + "." + qualifiedView.name;
-    std::vector<std::string> catalogSearchPath;
-    std::vector<std::string> rawSearchPath;
-    std::string canonicalSearchPath;
-    if (!dbms::parseSessionSearchPath(
-            s.searchPath, rawSearchPath, canonicalSearchPath)) {
-        rawSearchPath = {"public"};
-    }
-    for (const auto& rawSchema : rawSearchPath) {
-        const std::string schema = dbms::expandSessionSearchPathEntry(
-            rawSchema, s.username);
-        if (g_engine.schemaExists(s.currentDB, schema)) {
-            catalogSearchPath.push_back(schema);
-        }
-    }
+    const auto catalogSearchPath = effectiveRelationSearchPath(&s);
+    const auto ownTempSchema = sessionTempSchemaName(s);
+    if (qualifiedView.schema == "pg_temp")
+        viewName = ownTempSchema + "." + qualifiedView.name;
+    if (qualifiedView.schema.rfind("pg_temp_", 0) == 0 && qualifiedView.schema != ownTempSchema)
+        throw DbError("0A000", "cannot access temporary relations of other sessions");
     CatalogManager* catalog = nullptr;
     std::optional<PgClassRow> relation;
     try {
         catalog = &g_engine.catalogService().get(s.currentDB);
-        relation = catalog->resolveRelationSnapshot(rawViewName, catalogSearchPath);
+        relation = catalog->resolveRelationSnapshot(qualifiedView.schema == "pg_temp" ?
+            quoteSqlIdentifierPart(ownTempSchema) + "." + quoteSqlIdentifierPart(qualifiedView.name) : rawViewName, catalogSearchPath);
         if (relation && relation->relkind == 'v') {
             const auto namespaceRow =
                 catalog->getNamespace(relation->relnamespace);

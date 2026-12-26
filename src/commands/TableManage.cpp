@@ -31843,7 +31843,16 @@ bool StorageEngine::dropSessionTemporaryObjects(const std::string& dbname,
         if (!nameSpace) return true;
         const Oid namespaceOid = nameSpace->oid;
         const auto relations = catalog.listClasses();
-        // Retire tables first: their owned sequences are removed by the
+        // A temporary view has both a definition file and a catalog row.
+        // Remove it before any source tables, also on DISCARD TEMP and
+        // when retiring abandoned temporary namespaces during recovery.
+        for (const auto& relation : relations) {
+            if (relation.relnamespace != namespaceOid || relation.relkind != 'v') continue;
+            const auto status = dropView(dbname, nameSpace->nspname + "." + relation.relname);
+            if (status != DBStatus::OK && status != DBStatus::TABLE_NOT_FOUND) return false;
+            if (!catalog.dropClass(relation.oid)) return false;
+        }
+        // Their owned sequences are removed by the
         // table path. Independent sequences still need both file and catalog
         // retirement when DISCARD preserves this session's namespace.
         for (const auto& relation : relations) {
