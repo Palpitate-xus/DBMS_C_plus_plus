@@ -1110,7 +1110,12 @@ std::vector<std::string> SQLParser::tokenizeImpl(const std::string& sql, std::st
     const auto emit = [&](std::string value, size_t begin, size_t end) {
         if (error && !tokens.empty() && (isStringLiteralToken(value) || isBitStringLiteralToken(value)) &&
             (isStringLiteralToken(tokens.back()) || isBitStringLiteralToken(tokens.back()))) {
-            *error = "unexpected adjacent string constants";
+            // In DO LANGUAGE 'plpgsql' $$...$$ the two strings occupy
+            // distinct grammar slots. Still reject a second block body.
+            const bool doBody = tokens.size() == 3 && toLower(tokens[0]) == "do" &&
+                toLower(tokens[1]) == "language" && isStringLiteralToken(tokens[2]) &&
+                isStringLiteralToken(value);
+            if (!doBody) *error = "unexpected adjacent string constants";
         }
         if (value.size() == 8) {
             const auto keyword = toLower(value);

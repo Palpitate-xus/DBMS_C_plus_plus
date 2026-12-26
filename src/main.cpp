@@ -9251,44 +9251,46 @@ static bool handleLoadSharedLibrary(const string& sql, Session& s) {
     return true;
 }
 
-static bool extractQuotedSqlBody(const string& s, string& body) {
-    string rest = trim(s);
-    size_t d1 = rest.find("$$");
-    if (d1 != string::npos) {
-        size_t d2 = rest.find("$$", d1 + 2);
-        if (d2 == string::npos) return false;
-        body = rest.substr(d1 + 2, d2 - d1 - 2);
-        return true;
-    }
-    size_t q1 = rest.find('\'');
-    if (q1 != string::npos) {
-        size_t q2 = q1 + 1;
-        while (q2 < rest.size()) {
-            if (rest[q2] == '\'' && q2 + 1 < rest.size() && rest[q2 + 1] == '\'') {
-                q2 += 2;
-                continue;
-            }
-            if (rest[q2] == '\'') break;
-            ++q2;
-        }
-        if (q2 >= rest.size()) return false;
-        body = rest.substr(q1 + 1, q2 - q1 - 1);
-        size_t p = 0;
-        while ((p = body.find("''", p)) != string::npos) {
-            body.replace(p, 2, "'");
-            ++p;
-        }
-        return true;
-    }
-    return false;
-}
-
 static bool handleDoBlock(const string& sql, Session& s) {
     if (!checkDB(s)) return true;
-    string body;
-    if (!extractQuotedSqlBody(sql.substr(2), body)) {
-        cout << "SQL syntax error: DO requires a quoted block" << endl;
-        return true;
+    // The lexer turns either quoting form (including $tag$) into one
+    // string token. Looking for $$ in its contents can instead select a
+    // nested literal, or mistake part of a comment for the program.
+    const auto tokens = dbms::SQLParser::tokenize(sql);
+    const auto isString = [](const string& token) {
+        return token.size() >= 2 && token.front() == '\'' && token.back() == '\'';
+    };
+    const auto decodeString = [](const string& token) {
+        string result;
+        for (size_t i = 1; i + 1 < token.size(); ++i) {
+            if (token[i] == '\'' && i + 2 < token.size() && token[i + 1] == '\'') ++i;
+            result += token[i];
+        }
+        return result;
+    };
+    std::optional<string> language, body;
+    size_t end = tokens.size();
+    if (end && tokens.back() == ";") --end;
+    for (size_t i = 1; i < end; ++i) {
+        if (!isString(tokens[i]) && toLower(tokens[i]) == "language") {
+            if (language || ++i == end)
+                throw dbms::DbError("42601", "expected a single DO language");
+            const auto& name = tokens[i];
+            if (isString(name)) language = decodeString(name);
+            else if (!name.empty() && name.front() == '"') language = decodeQuotedIdentifier(name);
+            else if (!name.empty() && (name.front() == '_' || std::isalpha(static_cast<unsigned char>(name.front())))) language = toLower(name);
+            else throw dbms::DbError("42601", "invalid DO language");
+        } else if (!body && isString(tokens[i])) {
+            body = decodeString(tokens[i]);
+        } else {
+            throw dbms::DbError("42601", "expected a single DO code block");
+        }
+    }
+    if (!body) throw dbms::DbError("42601", "no inline code specified");
+    if (language && *language != "plpgsql") {
+        if (*language == "sql" || *language == "c" || *language == "internal")
+            throw dbms::DbError("0A000", "language \"" + *language + "\" does not support inline code execution");
+        throw dbms::DbError("42704", "language \"" + *language + "\" does not exist");
     }
     // Run the entire block in one procedural scope. The PL/pgSQL receiver
     // owns nested command results, checks for missing INTO destinations
@@ -9297,7 +9299,7 @@ static bool handleDoBlock(const string& sql, Session& s) {
     block.name = "inline_code_block";
     block.language = "plpgsql";
     block.returnType = "void";
-    block.expression = body;
+    block.expression = std::move(*body);
     string result;
     if (!g_engine.callUDFDefinition(s.currentDB, block, {}, result))
         throw dbms::DbError("42601", "invalid anonymous PL/pgSQL block");
@@ -25744,7 +25746,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         }
 
         case dbms::SqlCommand::Do:
-            return handleDoBlock(sql, s);
+            return handleDoBlock(effectiveRawSql, s);
 
         case dbms::SqlCommand::ImportForeignSchema:
             return handleImportForeignSchema(sql, s);

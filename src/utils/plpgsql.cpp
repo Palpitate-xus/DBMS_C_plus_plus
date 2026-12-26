@@ -4,7 +4,7 @@
 //
 // Two phases:
 //   1. parse: the body text is parsed once into a statement tree
-//      (compound/assign/if/while/for/return/exit/raise/sql).
+//      (compound/assign/if/case/while/for/return/exit/raise/sql).
 //   2. interpret: the tree runs against variable bindings with host
 //      callbacks for scalar expressions, SQL execution and SELECT INTO.
 // ============================================================================
@@ -411,7 +411,7 @@ bool readRaiseString(const std::string& text, size_t start,
     return true;
 }
 
-bool splitRaiseList(const std::string& text, std::vector<std::string>& items) {
+bool splitExpressionList(const std::string& text, std::vector<std::string>& items) {
     const auto protectedBytes = sqlProtectedBytes(text);
     size_t begin = 0, depth = 0;
     for (size_t i = 0; i < text.size(); ++i) {
@@ -530,6 +530,8 @@ bool readUntilKeyword(Scanner& sc, const char* kw, std::string& out) {
             ++depth;
         } else if (c == ')' || c == ']') {
             --depth;
+        } else if (c == ';' && depth == 0) {
+            return false; // never search a later statement for a missing delimiter
         } else if (depth == 0 &&
                    std::isalpha(static_cast<unsigned char>(c)) &&
                    (sc.pos == start ||
@@ -597,6 +599,17 @@ struct IfStmt : Stmt {
     struct Branch { std::string cond; bool hasCond; CompoundStmt body; };
     std::vector<Branch> branches;   // last may be else (hasCond=false)
 };
+struct CaseStmt : Stmt {
+    struct Arm {
+        std::vector<std::string> tests;
+        bool subquery = false;
+        CompoundStmt body;
+    };
+    std::string selector; // empty for a searched CASE
+    std::string inputName;
+    std::vector<Arm> arms;
+    std::optional<CompoundStmt> otherwise; // an empty ELSE differs from no ELSE
+};
 struct WhileStmt : Stmt {
     std::string cond;
     CompoundStmt body;
@@ -633,6 +646,7 @@ struct Parser {
         bool loop;
     };
     std::vector<ControlScope> enclosing;
+    std::string caseInputName;
 
     explicit Parser(const std::string& body) : sc(body) {}
 
@@ -647,24 +661,25 @@ struct Parser {
             if (sc.matchKeyword("begin")) return true;
             std::string name = sc.ident();
             if (name.empty()) return fail("DECLARE: expected variable name");
-            // optional type words until := or ';'
+            // A default may start with DEFAULT, := or =.
             std::string tail = readUntilSemicolon(sc);
             size_t assignPos = std::string::npos;
-            // find ":=" outside quotes
-            {
-                const auto protectedBytes = sqlProtectedBytes(tail);
-                for (size_t i = 0; i + 1 < tail.size(); ++i) {
-                    if (protectedBytes[i] || protectedBytes[i + 1]) continue;
-                    if (tail[i] == ':' && tail[i + 1] == '=') { assignPos = i; break; }
-                }
+            size_t assignLength = 1;
+            const auto protectedBytes = sqlProtectedBytes(tail);
+            for (size_t i = 0; i < tail.size(); ++i) {
+                if (protectedBytes[i] || tail[i] != '=') continue;
+                assignLength = i && tail[i - 1] == ':' ? 2 : 1;
+                assignPos = i + 1 - assignLength;
+                break;
             }
-            size_t assignLength = 2;
             const size_t defaultPos = findTopLevelSqlKeyword(tail, "default");
             if (defaultPos != std::string::npos &&
                 (assignPos == std::string::npos || defaultPos < assignPos)) {
                 assignPos = defaultPos;
                 assignLength = 7;
             }
+            if (assignPos != std::string::npos && Scanner(tail.substr(assignPos + assignLength)).eof())
+                return fail("missing declaration default expression");
             defaults.push_back({name,
                 trimCopy(tail.substr(0, assignPos)),
                 assignPos == std::string::npos ? std::string() :
@@ -705,6 +720,7 @@ struct Parser {
             return std::make_unique<NullStmt>();
         }
         if (kw == "if") return parseIf();
+        if (kw == "case") return parseCase();
         if (kw == "return") {
             sc.pos = at + kw.size();
             auto s = std::make_unique<ReturnStmt>();
@@ -785,7 +801,7 @@ struct Parser {
             s->hasFormat = true;
             cursor = skipLeadingSqlTrivia(prefix, end);
             if (cursor < prefix.size()) {
-                if (prefix[cursor] != ',' || !splitRaiseList(prefix.substr(cursor + 1), s->args)) {
+                if (prefix[cursor] != ',' || !splitExpressionList(prefix.substr(cursor + 1), s->args)) {
                     fail("invalid RAISE argument list"); return nullptr;
                 }
             }
@@ -827,7 +843,7 @@ struct Parser {
         }
         if (usingPos != std::string::npos) {
             std::vector<std::string> options;
-            if (!splitRaiseList(text.substr(usingPos + 5), options)) {
+            if (!splitExpressionList(text.substr(usingPos + 5), options)) {
                 fail("invalid RAISE USING option list"); return nullptr;
             }
             for (const auto& option : options) {
@@ -846,6 +862,80 @@ struct Parser {
                 if (cursor >= option.size()) { fail("RAISE option requires an expression"); return nullptr; }
                 s->options.emplace_back(name, trimCopy(option.substr(cursor)));
             }
+        }
+        return s;
+    }
+
+    // Reject malformed arms even when an earlier branch always matches.
+    // A subquery used as an expression must have its own parentheses.
+    static bool validCaseExpression(const std::string& expr, bool* subquery = nullptr) {
+        const auto first = Scanner(expr).peekKeyword();
+        if (first == "select" || first == "case" ||
+            findTopLevelSqlKeyword(expr, "when") != std::string::npos) return false;
+        SQLParser parser;
+        const auto tokens = SQLParser::tokenize(expr);
+        if (tokens.empty()) return false;
+        // An incomplete binary operator must not absorb the delimiter.
+        if (tokens.back() == "+" || tokens.back() == "-" || tokens.back() == "/" ||
+            tokens.back() == "*" || tokens.back() == "=" || tokens.back() == "||") return false;
+        const auto parsed = parser.parseForBinding("SELECT " + expr + "\n");
+        const auto* select = dynamic_cast<const SelectStmt*>(parsed.stmt.get());
+        if (!parsed.success || !select || select->selectList.size() != 1) return false;
+        if (subquery) {
+            const auto* literal = dynamic_cast<const LiteralExpr*>(select->selectList.front().expr.get());
+            *subquery = literal && literal->parenthesizedQuery() && !literal->arraySubquery;
+        }
+        return true;
+    }
+
+    StmtPtr parseCase() {
+        sc.matchKeyword("case");
+        auto s = std::make_unique<CaseStmt>();
+        if (!sc.matchKeyword("when")) {
+            if (!readUntilKeyword(sc, "when", s->selector) || Scanner(s->selector).eof()) {
+                fail("CASE requires a WHEN clause");
+                return nullptr;
+            }
+        }
+        if (!s->selector.empty()) {
+            // Avoid capture even when an arm refers to a quoted local or
+            // a column of a subquery with the generated spelling.
+            std::vector<std::string> targets;
+            if (!validCaseExpression(s->selector) ||
+                !splitExpressionList(s->selector, targets) || targets.size() != 1) {
+                fail("invalid CASE expression");
+                return nullptr;
+            }
+            if (caseInputName.empty()) {
+                const auto source = lowerCopy(sc.src);
+                size_t suffix = 0;
+                do {
+                    caseInputName = "__plpgsql_case_" + std::to_string(suffix++);
+                } while (source.find(caseInputName) != std::string::npos);
+            }
+            s->inputName = caseInputName;
+        }
+        do {
+            auto& arm = s->arms.emplace_back();
+            std::string tests;
+            if (!readUntilKeyword(sc, "then", tests) ||
+                !splitExpressionList(tests, arm.tests) ||
+                !std::all_of(arm.tests.begin(), arm.tests.end(), [&](const auto& test) {
+                    return validCaseExpression(test, arm.tests.size() == 1 ? &arm.subquery : nullptr);
+                }) ||
+                (s->selector.empty() && arm.tests.size() != 1)) {
+                fail("invalid CASE WHEN expression");
+                return nullptr;
+            }
+            if (!parseCompoundInto(arm.body, true)) return nullptr;
+        } while (sc.matchKeyword("when"));
+        if (sc.matchKeyword("else")) {
+            s->otherwise.emplace();
+            if (!parseCompoundInto(*s->otherwise)) return nullptr;
+        }
+        if (!sc.matchKeyword("end") || !sc.matchKeyword("case") || !sc.matchOp(";")) {
+            fail("expected END CASE;");
+            return nullptr;
         }
         return s;
     }
@@ -1028,11 +1118,11 @@ struct Parser {
     }
 
     // Parse statements until END (terminator not consumed).
-    bool parseCompoundInto(CompoundStmt& out) {
+    bool parseCompoundInto(CompoundStmt& out, bool stopAtWhen = false) {
         while (true) {
             if (sc.eof()) return fail("unexpected end of body");
             std::string kw = sc.peekKeyword();
-            if (kw == "end" || kw == "elsif" || kw == "else") return true;
+            if (kw == "end" || kw == "elsif" || kw == "else" || (stopAtWhen && kw == "when")) return true;
             StmtPtr s = parseStatement();
             if (!s) return false;
             out.body.push_back(std::move(s));
@@ -1576,7 +1666,7 @@ struct Interp {
             return std::string("null");
         }
         // numeric literal
-        if (expr.find_first_not_of("0123456789.-") == std::string::npos && !expr.empty()) {
+        if (isNum(expr)) {
             if (valueType) {
                 *valueType = expr.find('.') == std::string::npos ? "integer" : "numeric";
                 if (*valueType == "integer") {
@@ -1916,7 +2006,118 @@ struct Interp {
     }
 
     static bool isNum(const std::string& s) {
-        return !s.empty() && s.find_first_not_of("0123456789.-") == std::string::npos;
+        bool digit = false, point = false;
+        for (size_t i = !s.empty() && s.front() == '-' ? 1 : 0; i < s.size(); ++i) {
+            if (s[i] >= '0' && s[i] <= '9') digit = true;
+            else if (s[i] == '.' && !point) point = true;
+            else return false;
+        }
+        return digit;
+    }
+
+    // Keep the selector in this invocation, never in the cached syntax tree.
+    // The host sees a typed input, not the selector's SQL text or its value
+    // interpolated into SQL. Do not expose the input to statements in the arm.
+    bool execCase(const CaseStmt& statement) {
+        QueryBindingDatum selector;
+        std::optional<ExprValue> owned;
+        if (!statement.selector.empty()) {
+            bool isNull = false;
+            auto value = eval(statement.selector, &isNull, &selector.type, &owned);
+            // A bare NULL in a SELECT target is resolved to text.
+            if (isNull && selector.type == "unknown") selector.type = "text";
+            if (!error.empty()) return false;
+            if (!value) return fail("CASE expression evaluation failed");
+            if (!isNull) selector.value = std::move(*value);
+            if (owned && owned->recordFields) {
+                selector.origin = ParameterOrigin::RuntimeCell;
+                selector.owningRuntimeValue = &*owned;
+            }
+            selector.name = statement.inputName;
+            while (vars.count(selector.name)) selector.name += '_';
+            selector.identity = "case:" + selector.name;
+        }
+        for (const auto& arm : statement.arms) {
+            bool matched = false;
+            if (statement.selector.empty()) {
+                if (!evalCondition(arm.tests.front(), matched)) return false;
+            } else if (!caseMatches(selector, arm, matched)) {
+                return false;
+            }
+            if (matched) return execCompound(arm.body);
+        }
+        if (statement.otherwise) return execCompound(*statement.otherwise);
+        return fail("case not found", "20000");
+    }
+
+    bool caseMatches(const QueryBindingDatum& selector,
+                     const CaseStmt::Arm& arm, bool& matched) {
+        const auto& tests = arm.tests;
+        // Compute all candidates of this WHEN together, including volatile
+        // expressions after an earlier match. Later WHENs have separate
+        // queries and are never opened once a branch has been selected.
+        const auto comparison = [&](const std::string& test) {
+            return selector.name + " = (" + test + "\n)";
+        };
+        if (host.queryPrepared) {
+            std::string query = "SELECT ";
+            auto inputs = bindings();
+            inputs.push_back(selector);
+            const bool list = tests.size() > 1 && selector.type.find("[]") == std::string::npos;
+            size_t columns = 1;
+            if (arm.subquery) {
+                query += selector.name + " IN " + tests.front();
+            } else if (list) {
+                // An IN list chooses one common type for the left operand
+                // and all candidates. Introduce a typed NULL so the array
+                // constructor sees the left type without adding a match.
+                // NULL and false both continue to the next WHEN.
+                query += selector.name + " = ANY(ARRAY[CASE WHEN false THEN " + selector.name + " END";
+                for (const auto& test : tests) query += ", (" + test + "\n)";
+                query += "])";
+            } else {
+                // A single comparison resolves the equality operator
+                // directly. Array candidates may have different dimensions
+                // and cannot be put in a rectangular array together.
+                columns = tests.size();
+                for (size_t i = 0; i < tests.size(); ++i) {
+                    if (i) query += ", ";
+                    query += "CASE " + selector.name + " WHEN (" + tests[i] +
+                             "\n) THEN true ELSE false END";
+                }
+            }
+            const auto result = host.queryPrepared(query, inputs, {});
+            if (!result.ok) {
+                if (list && result.sqlState == "42804" && result.message.rfind("ARRAY VALUES types ", 0) == 0)
+                    return fail("no matching equality operator for CASE value list", "42883");
+                return fail(result.message, result.sqlState);
+            }
+            if (result.rowCount != 1 || result.columnCount != columns ||
+                result.firstRow.size() != columns)
+                return fail("invalid CASE comparison result");
+            for (const auto& field : result.firstRow) {
+                if (!field) continue;
+                const auto equal = parsePostgresBoolean(*field);
+                if (!equal) return fail("invalid CASE comparison result");
+                matched |= *equal;
+            }
+            return true;
+        }
+        // Standalone interpreter hosts have only a scalar evaluator.
+        const auto& name = selector.name;
+        vars[name] = selector.value.value_or("null");
+        if (!selector.value) nullVars.insert(name);
+        variableTypes[name] = selector.type;
+        bool ok = true;
+        for (const auto& test : tests) {
+            bool equal = false;
+            if (!evalCondition(comparison(test), equal)) { ok = false; break; }
+            matched |= equal;
+        }
+        vars.erase(name);
+        nullVars.erase(name);
+        variableTypes.erase(name);
+        return ok;
     }
 
     bool execCompound(const CompoundStmt& c) {
@@ -2081,6 +2282,7 @@ struct Interp {
             if (notice) notice(rs->level, msg);
             return true;
         }
+        if (auto* c = dynamic_cast<const CaseStmt*>(&s)) return execCase(*c);
         if (auto* i = dynamic_cast<const IfStmt*>(&s)) {
             for (const auto& b : i->branches) {
                 if (!b.hasCond) return execCompound(b.body);
