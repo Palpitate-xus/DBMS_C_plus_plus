@@ -4121,7 +4121,8 @@ ExprValue ExprEvaluator::applyArithmetic(const std::string& op,
             else if (op == "-") result = a - b;
             else if (op == "*") result = a * b;
             else {
-                if (b == 0)
+                // PostgreSQL propagates a NaN dividend even for signed zero.
+                if (b == 0 && !std::isnan(a))
                     throw DbError("22012", "division by zero");
                 result = a / b;
             }
@@ -4153,7 +4154,7 @@ ExprValue ExprEvaluator::applyArithmetic(const std::string& op,
                 else if (op == "-") res = *nl - *nr;
                 else if (op == "*") res = *nl * *nr;
                 else if (op == "/") {
-                    if (nr->isFinite() && nr->sign() == 0)
+                    if (!nl->isNaN() && nr->isFinite() && nr->sign() == 0)
                         throw DbError("22012", "division by zero");
                     res = *nl / *nr;
                 }
@@ -4209,7 +4210,7 @@ ExprValue ExprEvaluator::applyArithmetic(const std::string& op,
                 else if (op == "-") res = *nl2 - *nr2;
                 else if (op == "*") res = *nl2 * *nr2;
                 else if (op == "/") {
-                    if (nr2->isFinite() && nr2->sign() == 0)
+                    if (!nl2->isNaN() && nr2->isFinite() && nr2->sign() == 0)
                         throw DbError("22012", "division by zero");
                     res = *nl2 / *nr2;
                 } else return ExprValue("numeric", "", true);
@@ -4233,7 +4234,7 @@ ExprValue ExprEvaluator::applyArithmetic(const std::string& op,
         else if (op == "-") res = a - b;
         else if (op == "*") res = a * b;
         else if (op == "/") {
-            if (b == 0) throw DbError("22012", "division by zero");
+            if (b == 0 && !std::isnan(a)) throw DbError("22012", "division by zero");
             res = a / b;
         }
         else if (op == "%") {
@@ -5687,7 +5688,11 @@ static ExprValue castToInteger(const ExprValue& value,
             auto numeric = tryParseNumeric(value.value);
             if (!numeric)
                 throwIntegerCastSyntaxError(target, trimStr(value.value));
-            if (!numeric->isFinite()) throwIntegerCastRangeError(target);
+            if (!numeric->isFinite()) {
+                const char* special = numeric->isNaN() ? "NaN" : "infinity";
+                throw DbError("0A000", std::string("cannot convert ") +
+                              special + " to " + integerCastTypeName(target));
+            }
             integerText = numeric->withScale(0).toString();
         }
 
