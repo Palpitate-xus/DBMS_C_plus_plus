@@ -154,6 +154,35 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="fk-count-20261226"></a>
+
+## 在一张表上使用多个外键
+
+一张表可以有超过 30 个外键，也可以有超过 30 个唯一约束。每一个主键、唯一键或外键最多使用 32 列。比如 40 个各占一列的外键可以建在同一张表上。把 40 列放入同一个外键会报 `54011`。
+
+有时先拿到送货记录，稍后才能补录供应商。把外键声明成 `DEFERRABLE`，就能在同一笔事务中暂缓检查。
+
+```sql
+CREATE TABLE suppliers(id integer PRIMARY KEY);
+CREATE TABLE deliveries(supplier_id integer CONSTRAINT delivery_supplier
+    REFERENCES suppliers(id) DEFERRABLE);
+BEGIN;
+SET CONSTRAINTS public.delivery_supplier DEFERRED;
+INSERT INTO deliveries VALUES(7);
+INSERT INTO suppliers VALUES(7);
+SET CONSTRAINTS public.delivery_supplier IMMEDIATE;
+COMMIT;
+SELECT supplier_id FROM deliveries;
+```
+
+在默认的 `public` 模式下运行，最后返回 `7`。如果漏掉供应商记录，切回 `IMMEDIATE` 时会报 `23503`，需要回滚事务。
+
+名称中的 `public` 是模式名。省略它时，数据库在搜索路径中找到第一个有该约束的模式，处理其中所有同名约束。若想单独控制同一模式里的两个外键，请给它们起不同的名称。
+
+**升级前请备份。** `604d028b` 不能读取超过旧限制的新表定义。若要退回旧版，请恢复升级前的备份。
+
+[支持范围](compatibility-contract.md#fk-count-20261226) · [升级测试](test-report.md#fk-count-20261226)
+
 <a id="fk-operators-20261226"></a>
 
 ## 查看外键如何比较两张表的列
@@ -2679,7 +2708,7 @@ SELECT * FROM sales_archive.orders;
 
 ### 建表
 
-普通表最多支持 1,600 列，实际能用多少列还取决于数据类型以及每行占用的空间。数据库把空值也算入固定宽度列的存储空间，因此很多宽列仍可能超出 8 KiB 数据页能容纳的行宽。使用 1,600 个 `INTEGER` 列已通过建表和读写测试。旧版只能打开最多 30 列的表定义，打开超过 30 列的表需要新版。 每张表最多可声明 30 个外键，超过时建表会报错。[宽表验证](test-report.md#wide-table-20261120)
+普通表最多支持 1,600 列，实际能用多少列还取决于数据类型以及每行占用的空间。数据库把空值也算入固定宽度列的存储空间，因此很多宽列仍可能超出 8 KiB 数据页能容纳的行宽。使用 1,600 个 `INTEGER` 列已通过建表和读写测试。旧版只能打开最多 30 列的表定义，打开超过 30 列的表需要新版。每张表的外键数量和[每个外键的列数](#fk-count-20261226)分开计算。[宽表验证](test-report.md#wide-table-20261120)
 
 在自动提交模式下，`CREATE TABLE IF NOT EXISTS` 发现已有表时直接跳过。新表的填充比例等设置也会先检查。需要创建新表时，数据库会在写入表文件或创建自增列的序列之前做好事务备份。[行为和性能对照](test-report.md#create-validate-before-backup-20261119)
 

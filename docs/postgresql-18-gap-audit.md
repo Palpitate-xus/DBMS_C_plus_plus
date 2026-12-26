@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="fk-count-20261226"></a>
+
+## 2026-12-26 · 约束个数与复合键列数
+
+[PostgreSQL 18 的限制](https://www.postgresql.org/docs/18/limits.html)将普通表的列数与索引键的列数分开。[18.6 的外键代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L13372-L13376)也按单个外键检查列数。[SQLite](https://github.com/sqlite/sqlite/blob/master/src/build.c#L3653)把同一张表上的外键串成链表。[DuckDB 1.4](https://github.com/duckdb/duckdb/blob/v1.4.0/src/parser/transform/statement/transform_create_table.cpp#L107-L117)逐项收集建表时声明的约束。本库沿用原来的计数字段，按实际读取的记录增加存储空间，避免损坏的计数触发巨额预分配。
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L5848-L5917)用约束名和模式查目录，保留命中对象的编号。本库已修正跨模式同名外键互相影响的问题，但按名称查找仍需遍历相关模式中的表。`CONS-01`、`CONS-02` 和 `CAT-03` 均保持部分实现。273 项的完成数未变。
+
+[支持范围](compatibility-contract.md#fk-count-20261226) · [对照测试](test-report.md#fk-count-20261226) · [性能报告](performance-report-2026-10-30.md#fk-count-20261226)
+
 <a id="fk-operators-20261226"></a>
 
 ## 2026-12-26 · 外键的比较运算符和对象编号
@@ -16,7 +26,7 @@
 
 [SQLite 的 foreign_key_list](https://www.sqlite.org/pragma.html#pragma_foreign_key_list)和 [DuckDB 1.4 的 duckdb_constraints](https://github.com/duckdb/duckdb/blob/v1.4.0/src/function/table/system/duckdb_constraints.cpp#L274-L301)都提供外键指向的表和列。本库保留 PostgreSQL 的列号顺序，额外返回比较方向和运算符编号。目录读取复用同一版本的表结构，只为本次查询涉及的表和索引整理列信息。
 
-`CAT-03` 和 `CONS-02` 保持部分实现。尚缺自定义运算符族和更多对象类型。两库都能在一张表上创建 30 个外键。改为 31 或 32 个时，PostgreSQL 可以建表，本库返回 `54000`。目前读写数据文件都检查 30 个外键的上限。
+`CAT-03` 和 `CONS-02` 保持部分实现。尚缺自定义运算符族和更多对象类型。当时第 31 个外键会报 `54000`。[后续版本](#fk-count-20261226)已解除限制。
 
 [示例](MANUAL.md#fk-operators-20261226) · [差异和测试](test-report.md#fk-operators-20261226) · [查询耗时](performance-report-2026-10-30.md#fk-operators-20261226)
 
