@@ -154,6 +154,47 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="advisory-functions-20261226"></a>
+
+## 避免两个连接同时处理同一任务
+
+假设两个工作进程都想处理编号为 42 的任务。让它们连接同一个数据库，使用同一个整数作为任务编号。先创建下面的函数。
+
+```sql
+CREATE FUNCTION claim_task(task_id bigint) RETURNS boolean
+LANGUAGE plpgsql AS $$
+BEGIN
+    RETURN pg_try_advisory_xact_lock(task_id);
+END $$;
+```
+
+在第一个连接里运行下面两句。先保持事务打开。
+
+```sql
+BEGIN;
+SELECT claim_task(42);  -- t，可以开始处理
+```
+
+在第二个连接里运行下面这条查询。
+
+```sql
+SELECT claim_task(42);  -- f，这次跳过
+```
+
+在第一个连接执行 `COMMIT;` 或 `ROLLBACK;`，第二个连接就能取到锁。实际处理任务时，请把取锁和业务操作放在同一个事务里。如果只运行一条自动提交的查询，返回结果时锁就已经释放了。顾问锁只约束使用同一约定的程序，其他程序依然能直接修改表。
+
+如果愿意等，第二个连接也可以在第一个连接提交前尝试下面的操作。等待超过 500 毫秒会报 `55P03`。
+
+```sql
+SET lock_timeout = '500ms';
+DO $$ BEGIN PERFORM pg_advisory_xact_lock(42); END $$;
+RESET lock_timeout;
+```
+
+`PERFORM` 会丢弃查询结果。`FOUND` 只表示查询是否产生了行。即使尝试加锁返回 `false`，这一行也存在。要判断是否成功，请像 `claim_task` 那样读取布尔返回值。
+
+[锁的种类和释放时机](#顾问锁) · [已知限制](compatibility-contract.md#advisory-functions-20261226) · [测试](test-report.md#advisory-functions-20261226)
+
 <a id="truncate-trigger-20261225"></a>
 
 ## 清空表时自动记一笔
@@ -4572,11 +4613,11 @@ LOCK TABLE orders IN ACCESS EXCLUSIVE MODE NOWAIT;
 
 ### 顾问锁
 
-顾问锁按当前数据库和 key 隔离；单个 `bigint` 与两个 `integer` 使用不同
-namespace。session 锁保持到匹配次数的 unlock、`pg_advisory_unlock_all()`、
-`DISCARD ALL`、切库或断连；transaction 锁在提交/回滚时自动释放，并遵循
-保存点回滚。shared holder 可以并存，exclusive holder 与其他 session 冲突；
-`pg_try_*` 立即返回 `boolean`，非 try 形式会等待。
+顾问锁按数据库和编号区分。一个 64 位整数和一对 32 位整数分别对应两组锁。多个连接可以同时持有同一编号的共享锁，排他锁会阻止其他连接取到该编号的锁。
+
+- 会话锁可以重复申请。每申请一次就要释放一次。`pg_advisory_unlock_all()`、`DISCARD ALL`、切换数据库和断开连接会释放会话锁。
+- 事务锁随事务提交或回滚释放。回滚到保存点会撤销在该保存点之后取得的事务锁。
+- `pg_try_*` 会立即报告能否获得顾问锁。其他加锁函数在发生冲突时等待。可以设置[等待时间](#advisory-functions-20261226)。解锁时若当前连接没有相应的会话锁，返回 `false` 并发出警告。
 
 ```sql
 SELECT pg_advisory_lock(42);                 -- void
@@ -4594,9 +4635,7 @@ COMMIT;
 SELECT pg_advisory_unlock_all();             -- void
 ```
 
-函数也接受显式 `pg_catalog.` 限定名和输出列别名。`pg_locks` 当前会列出
-顾问锁的 key、mode 与 granted/waiting 状态；完整 PostgreSQL locktag、
-fastpath、waitstart 及 predicate-lock 列仍由 `MON-05` 跟踪。
+函数也接受显式 `pg_catalog.` 限定名和输出列别名。在 `pg_locks` 中可以查看锁的编号、类型和等待状态。可用的列与 PostgreSQL 仍有差别，详见[功能清单](postgresql-18-gap-audit.md)。
 
 ### LISTEN / NOTIFY
 

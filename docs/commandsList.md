@@ -942,12 +942,9 @@ SELECT pg_advisory_unlock_shared(...)
 SELECT pg_advisory_unlock_all()
 ```
 
-**说明** 单 `bigint` 和双 `integer` key namespace 相互独立并按数据库隔离。
-session 形式支持重入，每次调用 unlock 只释放一次；transaction 形式在事务
-结束自动释放，并支持保存点回滚。shared 锁可由多个 backend 同时持有，
-exclusive 锁与其他 backend 冲突；`pg_try_*` 不等待。成功的 lock/xact-lock/
-unlock-all 返回非 NULL 的 `void` 空值，try/unlock 返回 `boolean`，NULL 参数
-遵循 strict 函数语义。
+按数据库和任务编号区分顾问锁。一个 `bigint` 和两个 `integer` 对应不同的锁。会话锁可以重复申请，每次解锁只释放一次。事务锁在提交或回滚时自动释放。多个连接可以同时持有共享锁，排他锁会阻止其他连接持有同一把锁。
+
+`pg_try_*` 返回能否取得锁，单次解锁返回是否成功。其他函数成功时返回 `void`，客户端看到空白。任一参数为 `NULL` 时返回 `NULL`。在 PL/pgSQL 里可以用 `PERFORM pg_advisory_xact_lock(42);` 等待锁，也可以用 `IF pg_try_advisory_xact_lock(42) THEN` 判断是否成功。[双连接示例](MANUAL.md#advisory-functions-20261226)
 
 ---
 

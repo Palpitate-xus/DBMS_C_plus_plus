@@ -1,5 +1,25 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="advisory-functions-20261226"></a>
+
+## 2026-12-26 · 在函数、匿名代码块和触发器里加锁
+
+[PostgreSQL 的顾问锁函数](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS)可以接收一个 64 位整数或两个 32 位整数。[18.6 源码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/lockfuncs.c)给两种键分配不同标记，并区分会话锁和事务锁。[PERFORM](https://www.postgresql.org/docs/18/plpgsql-statements.html) 执行查询并丢弃结果。[DO](https://www.postgresql.org/docs/18/sql-do.html) 执行一次匿名函数。
+
+[SQLite](https://www.sqlite.org/appfunc.html) 通过参数个数和回调注册 SQL 函数。[DuckDB](https://duckdb.org/docs/lts/clients/c/api) 可以把函数标为每行都需要重新执行。这里借鉴了函数注册与执行方式。本库将 11 个顾问锁函数登记为有副作用的函数，检查参数类型时不加锁。简单整数调用直接读取已解析的参数。出现同名函数、表达式或筛选条件时，先按 SQL 规则解析函数和参数。
+
+[PostgreSQL 的表达式求值规则](https://www.postgresql.org/docs/18/sql-expressions.html#SYNTAX-EXPRESS-EVAL)允许省略不会影响结果的调用。[18.6 的布尔简化代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/util/clauses.c)会在遇到决定结果的常量时停止。现在两端都能触发这条规则。测试也检查参数类型错误和左侧常量除零。
+
+[PostgreSQL 的死锁检测](https://www.postgresql.org/docs/18/runtime-config-locks.html)通常在等待达到设定时间后检查。[同一把锁升级时](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/storage/lmgr/proc.c)，两个持有者互相阻塞的情况可以立即报告。[SQLite](https://www.sqlite.org/c3ref/busy_handler.html) 在识别到死锁风险时可能直接返回忙碌错误。[DuckDB](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions) 对数据修改使用乐观并发控制。这里的应用需要显式等待某个任务编号，因此本库保留等待队列，并在等待达到 `deadlock_timeout` 后检查顾问锁持有者是否相互阻塞。
+
+`FUNC-06` 和 `TXN-07` 保持部分实现。尚未实现涉及行锁与顾问锁的混合死锁检测，等待队列的公平性也有待完善。`TXN-10` 的会话锁、事务锁及释放范围没有扩大到完整死锁检测或重启后恢复两阶段事务持有的锁。[使用示例](MANUAL.md#advisory-functions-20261226) · [回归结果](test-report.md#advisory-functions-20261226) · [性能](performance-report-2026-10-30.md#advisory-functions-20261226)
+
+### 中断备份清理后的恢复
+
+[PostgreSQL 的可靠性说明](https://www.postgresql.org/docs/18/wal-reliability.html)解释了存储设备缓存对写入持久性的影响。[SQLite 的回滚日志](https://www.sqlite.org/atomiccommit.html)在数据库写入完成并同步后才删除。[DuckDB 的文件说明](https://duckdb.org/docs/2.0/operations_manual/footprint_of_duckdb/files_created_by_duckdb)指出，异常退出时要保留 WAL 以完成恢复。这三种实现都要求明确区分恢复需要的文件和可以删除的文件。
+
+本库重启时根据表清单和备份标记识别数据库。删除已核实归属的物理备份前，先删除其中的表清单并同步目录。若同步失败，保留备份标记。重启时即使之后的清理被打断，也不会因为备份标记先消失而把这一份备份当作数据库。此前版本留下的残缺目录可能缺少归属证据，不能仅凭名称认定为备份。`WAL-05` 和 `CAT-18` 仍为部分实现。[故障注入与停机测试](test-report.md#advisory-functions-20261226)
+
 <a id="truncate-trigger-20261225"></a>
 
 ## 2026-12-25 · 清空表时调用触发器

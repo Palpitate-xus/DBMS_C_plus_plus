@@ -6,7 +6,13 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[最近一次全量测试](test-report.md#truncate-trigger-20261225)（`2c27364e`）通过 2124/2148 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+[最近一次全量测试](test-report.md#advisory-functions-20261226)（`46800ecc`）通过 2126/2150 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+
+## 2026-12-26 · 让多个连接协调任务
+
+存储函数、匿名代码块和清表触发器可以申请顾问锁。等待可以取消，也可以设定最长时间。已测试两个和三个事务之间的死锁，以及两个共享锁同时升级。涉及顾问锁与表锁、行锁的混合死锁仍可能一直等待，建议设置 `lock_timeout`。[双连接示例](MANUAL.md#advisory-functions-20261226) · [恢复测试](test-report.md#advisory-functions-20261226) · [性能](performance-report-2026-10-30.md#advisory-functions-20261226)
+
+修复了一处清表期间意外停机后无法启动的问题。修复后 40 次停机测试均读回三张表的原有数据。旧版本若已经留下缺少标记的残缺备份，升级后仍可能无法自动恢复。请保留现场，避免按目录名删除文件。
 
 ## 2026-12-25 · 清空表时写操作记录
 
