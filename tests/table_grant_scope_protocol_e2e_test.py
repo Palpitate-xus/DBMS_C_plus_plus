@@ -42,14 +42,15 @@ def check_role_rollback(review, sql):
     sql("SELECT id FROM mixed_a", rows=[["1"]])
 
 
-def check_mixed_privileges(review, sql):
-    def restart_or_rollback():
-        if review.server:
-            review.runner.restart_ours_after_crash(review.server, review.client)
-            review.sock = review.server["sock"]
-        else:
-            sql("ROLLBACK")
+def restart_or_rollback(review, sql):
+    if review.server:
+        review.runner.restart_ours_after_crash(review.server, review.client)
+        review.sock = review.server["sock"]
+    else:
+        sql("ROLLBACK")
 
+
+def check_mixed_privileges(review, sql):
     def check_access(table, role, allowed, update=False):
         sql(f"SET ROLE {role}", tag="SET")
         for col, value in [('id', '1'), ('"Code"', '7'), ('qty', '10')]:
@@ -98,7 +99,7 @@ def check_mixed_privileges(review, sql):
                state="42703", tag=None)
     sql("BEGIN", ready=b"T")
     sql(revoke, tag="REVOKE", ready=b"T")
-    restart_or_rollback()
+    restart_or_rollback(review, sql)
     for role in ("scope_reader", "scope_guest"):
         for table in ("mixed_a", "mixed_b"):
             check_access(table, role, {'"Code"', "id"}, True)
@@ -163,6 +164,20 @@ def main():
         sql("CREATE ROLE scope_guest")
         sql("CREATE TABLE scope_items (id integer, note text)")
         sql("INSERT INTO scope_items VALUES (1,'x')")
+        # A standalone column grant used to survive all three abort paths.
+        for boundary in ("rollback", "savepoint", "restart"):
+            sql("BEGIN", ready=b"T")
+            if boundary == "savepoint":
+                sql("SAVEPOINT before_column", ready=b"T")
+            sql(grant_id, tag="GRANT", ready=b"T")
+            if boundary == "savepoint":
+                sql("ROLLBACK TO before_column", ready=b"T")
+                sql("COMMIT", tag="COMMIT")
+            elif boundary == "restart":
+                restart_or_rollback(review, sql)
+            else:
+                sql("ROLLBACK", tag="ROLLBACK")
+            access("scope_reader", False, False)
         sql(grant_id)
         sql("GRANT SELECT(note) ON scope_items TO scope_reader")
         sql("REVOKE SELECT(note) ON scope_items FROM scope_reader")
@@ -175,11 +190,7 @@ def main():
         access("scope_reader", True, False)
         sql("BEGIN", ready=b"T")
         sql(grant_table, ready=b"T")
-        if review.server:
-            review.runner.restart_ours_after_crash(review.server, review.client)
-            review.sock = review.server["sock"]
-        else:
-            sql("ROLLBACK")
+        restart_or_rollback(review, sql)
         access("scope_reader", True, False)
         sql(grant_table)
         access("scope_reader", True, True)
