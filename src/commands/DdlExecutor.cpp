@@ -6499,7 +6499,21 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
     std::string enumTypeName;
     std::vector<std::string> enumValues;
     if (!dbname.empty()) {
-        domain = g_engine.resolveDomainAncestry(dbname, cd.typeName);
+        // NAME is a catalog type, not a SQL grammar alias. A user domain
+        // with that spelling shadows it only when earlier in search_path.
+        bool builtinName = false;
+        std::string resolvedName;
+        CatalogManager::QualifiedName requested;
+        if (baseType.find("name") != std::string::npos &&
+            CatalogManager::parseQualifiedName(cd.typeName, requested, true) &&
+            toLower(requested.name) == "name") {
+            const auto snapshot = g_engine.catalogService().metadataSnapshot(dbname);
+            const auto declared = resolveDeclaredTypeName(cd.typeName, &snapshot, currentSession());
+            builtinName = declared.typeOid == 19;
+            if (!builtinName) resolvedName = declared.typeName;
+        }
+        if (builtinName) baseType = "name";
+        else domain = g_engine.resolveDomainAncestry(dbname, resolvedName.empty() ? cd.typeName : resolvedName);
         if (!domain.name.empty()) {
             if (!cd.typeMods.empty()) {
                 error = "domain modifiers are not supported (SQLSTATE 0A000)";
@@ -6544,7 +6558,14 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
                     break;
                 }
         }
-        auto et = g_engine.getEnumType(dbname, baseType);
+        // User enum storage omits the default namespace. Keep the qualified
+        // identity on the column so public.name cannot rebind to OID 19.
+        if (!resolvedName.empty() && domain.name.empty() &&
+            CatalogManager::parseQualifiedName(resolvedName, requested, true)) {
+            baseType = requested.schema + "." + requested.name;
+        }
+        auto et = builtinName ? StorageEngine::EnumType{} : g_engine.getEnumType(dbname,
+            !resolvedName.empty() && domain.name.empty() && requested.schema == "public" ? requested.name : baseType);
         if (!et.name.empty()) {
             enumTypeName = baseType;
             enumValues = et.labels;
@@ -6600,7 +6621,7 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
     else if (baseType == "datetime") baseType = "timestamp";
 
     const auto& typeMods = cd.typeMods.empty() ? domainTypeMods : cd.typeMods;
-    if ((baseType == "oid" || baseType == "pg_lsn" || stored_regtype_detail::scalarType(baseType)) &&
+    if ((baseType == "oid" || baseType == "name" || baseType == "pg_lsn" || stored_regtype_detail::scalarType(baseType)) &&
         !typeMods.empty()) {
         error = "type modifier is not allowed for type "+baseType+" (SQLSTATE 42601)";
         return false;
@@ -6686,6 +6707,11 @@ bool DdlExecutor::columnDefToColumn(const ColumnDef& cd, const std::string& dbna
         // hold n multibyte UTF-8 characters.  Keep the declared character
         // width in dsize and use a varlena physical slot for new SQL columns.
         col.isVariableLength = true;
+    } else if (baseType == "name") {
+        error = TypeRegistry::instance().resolveColumnType(col, baseType, typeMods, storageArray);
+        if (!error.empty()) return false;
+        // The stored schema carries the element type and array flag separately.
+        col.dataType = baseType;
     } else if (baseType == "oid") {
         if (storageArray) {
             error = "storing oid arrays is not supported (SQLSTATE 0A000)";

@@ -2141,6 +2141,21 @@ void applyBoundProtocolDescriptor(std::vector<PgColumnDescription>& columns,
     };
     for (size_t i = 0; i < columns.size(); ++i) {
         const auto& field = descriptor[i];
+        // A direct $n projection can carry its array identity only in
+        // the binder's frozen declaration. Its value may be NULL.
+        const auto& declared = field.typeMetadata;
+        if (declared && declared->kind == DatumKind::Array &&
+            declared->actualOid && declared->actualOid == declared->codecOid &&
+            declared->arrayElement && declared->arrayElement->enumType &&
+            (!field.typeOid || field.typeOid == declared->actualOid)) {
+            columns[i].typeMetadata = declared;
+            if (!field.typeOid) {
+                columns[i].typeOid = declared->actualOid;
+                columns[i].typeSize = declared->codecSize;
+                columns[i].typeModifier = field.typeMod;
+                continue;
+            }
+        }
         if (field.typeOid == INVALID_OID) continue;
         auto& column = columns[i];
         if (field.physicalRelationOid && field.physicalAttributeNumber > 0) {
@@ -2580,6 +2595,15 @@ std::vector<PgColumnDescription> describeProtocolColumns(const QueryResult& resu
                         description.typeOid = type->codecOid;
                         description.typeModifier = type->effectiveTypeMod;
                         description.typeSize = type->codecSize;
+                    } else if (type && type->kind == DatumKind::Array && type->actualOid == type->codecOid &&
+                               type->arrayElement && type->arrayElement->enumType) {
+                        // An enum array can be spelled as either schema.enum[]
+                        // or its generated catalog name (notably after Bind).
+                        // Both resolve to the same declared array, even for a
+                        // NULL value or a query that returns no rows.
+                        description.typeOid = type->actualOid;
+                        description.typeSize = type->codecSize;
+                        description.typeMetadata = type;
                     } else if (type && type->kind == DatumKind::Array && type->actualOid == type->codecOid &&
                                type->arrayElement && type->arrayElement->kind == DatumKind::Scalar &&
                                !type->arrayElement->enumType &&

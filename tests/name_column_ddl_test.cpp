@@ -51,7 +51,7 @@ int main() {
         check(type+" CREATE",[&]{success("CREATE TABLE "+table+"(i integer PRIMARY KEY,n "+type+" NOT NULL DEFAULT 'seed'::name CHECK(n <> 'bad'::name),a "+type+"[])");});
         check(type+" persisted attributes",[&]{
             const auto schema=g_engine.getTableSchema(database,table);
-            require(schema.len==3,"wrong column count");
+            require(schema.len()==3,"wrong column count");
             const auto& n=schema.cols[1];const auto& a=schema.cols[2];
             require(n.dataName=="n" && n.dataType=="name" && n.dsize==64 && !n.isArray && !n.isVariableLength && !n.isNull && n.typeMod==-1,"wrong scalar NAME layout/nullability");
             require(!n.defaultValue.empty() && n.defaultOrigin==Column::DefaultOrigin::Column && !n.checkExpr.empty(),"default/check lost");
@@ -79,17 +79,17 @@ int main() {
     check("shadow domain",[&]{success("CREATE DOMAIN r214_shadow.name AS integer CHECK(VALUE > 0)");});
     session.searchPath="r214_shadow, pg_catalog, public";
     check("actual user domain selection",[&]{success("CREATE TABLE public.domain_choice(v name)");});
-    check("user domain attributes",[&]{const auto schema=g_engine.getTableSchema(database,"domain_choice");require(schema.len==1 && !schema.cols[0].domainName.empty() && ExprHelper::canonicalResultTypeName(schema.cols[0].dataType)=="integer","domain replaced by builtin NAME");});
+    check("user domain attributes",[&]{const auto schema=g_engine.getTableSchema(database,"domain_choice");require(schema.len()==1 && !schema.cols[0].domainName.empty() && ExprHelper::canonicalResultTypeName(schema.cols[0].dataType)=="integer","domain replaced by builtin NAME");});
     check("user domain write",[&]{require(g_engine.insertRow(database,"domain_choice",{{"v","7"}})==DBStatus::OK,"domain write failed");});
     check("user domain CHECK",[&]{require(g_engine.insertRow(database,"domain_choice",{{"v","-1"}})!=DBStatus::OK,"domain CHECK ignored");});
     check("explicit builtin selection",[&]{success("CREATE TABLE public.builtin_qualified(v pg_catalog.name)");});
-    check("explicit builtin attributes",[&]{const auto schema=g_engine.getTableSchema(database,"builtin_qualified");require(schema.len==1 && schema.cols[0].dataType=="name" && schema.cols[0].domainName.empty() && schema.cols[0].dsize==64,"explicit builtin captured a user domain");});
+    check("explicit builtin attributes",[&]{const auto schema=g_engine.getTableSchema(database,"builtin_qualified");require(schema.len()==1 && schema.cols[0].dataType=="name" && schema.cols[0].domainName.empty() && schema.cols[0].dsize==64,"explicit builtin captured a user domain");});
     session.searchPath="pg_catalog, r214_shadow, public";
     check("builtin first selection",[&]{success("CREATE TABLE public.builtin_first(v name)");});
-    check("builtin first attributes",[&]{const auto schema=g_engine.getTableSchema(database,"builtin_first");require(schema.len==1 && schema.cols[0].dataType=="name" && schema.cols[0].domainName.empty() && schema.cols[0].dsize==64,"builtin precedence ignored");});
+    check("builtin first attributes",[&]{const auto schema=g_engine.getTableSchema(database,"builtin_first");require(schema.len()==1 && schema.cols[0].dataType=="name" && schema.cols[0].domainName.empty() && schema.cols[0].dsize==64,"builtin precedence ignored");});
     session.searchPath="r214_shadow, pg_catalog, public";
     check("quoted user domain selection",[&]{success("CREATE TABLE public.quoted_domain(v \"name\")");});
-    check("quoted domain attributes",[&]{const auto schema=g_engine.getTableSchema(database,"quoted_domain");require(schema.len==1 && !schema.cols[0].domainName.empty() && ExprHelper::canonicalResultTypeName(schema.cols[0].dataType)=="integer","quoted user type captured by builtin");});
+    check("quoted domain attributes",[&]{const auto schema=g_engine.getTableSchema(database,"quoted_domain");require(schema.len()==1 && !schema.cols[0].domainName.empty() && ExprHelper::canonicalResultTypeName(schema.cols[0].dataType)=="integer","quoted user type captured by builtin");});
     if(controls!=165){++failures;std::cerr<<"NAME_COLUMN_DDL_NATIVE_INVENTORY "<<controls<<'\n';}
     std::cout<<"NAME_COLUMN_DDL_NATIVE_COMPLETE "<<controls<<" FAILURES "<<failures<<'\n';
     return failures?1:0;

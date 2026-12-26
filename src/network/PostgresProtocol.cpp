@@ -296,6 +296,18 @@ bool encodeBinaryValue(const std::string& value, const PgColumnDescription& colu
             encoded.insert(encoded.end(), value.begin(), value.end());
             return true;
         }
+        // Older expression producers supply the canonical array literal.
+        // Only a frozen enum-array declaration authorizes enumsend. Keep the
+        // actual element OID in the array header, including for empty arrays.
+        const auto& type = column.typeMetadata;
+        if (type && type->kind == DatumKind::Array && type->hasBinaryOutput &&
+            type->actualOid == column.typeOid && type->codecOid == column.typeOid &&
+            type->arrayElement && type->arrayElement->enumType &&
+            type->arrayElement->actualOid && type->arrayElement->hasBinaryOutput) {
+            PgColumnDescription element;
+            element.enumType = true;
+            return encodeBinaryArray(value, element, type->arrayElement->actualOid, encoded);
+        }
         if (column.typeOid == 22 || column.typeOid == 30)
             return encodeCatalogVector(value, column.typeOid, encoded);
         if(const auto range=analyzed_statistics::range_input::builtin(column.typeOid))

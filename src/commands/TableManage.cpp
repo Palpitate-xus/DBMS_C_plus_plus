@@ -25,6 +25,7 @@
 #include "commands/DdlRewrite.h"
 #include "commands/DdlTransaction.h"
 #include "common/PgLsnCodec.h"
+#include "common/PgNameCodec.h"
 #include "commands/RelationSchemaMove.h"
 #include "commands/RoutineStore.h"
 #include "commands/StoredRoutineValues.h"
@@ -1409,6 +1410,11 @@ static DBStatus normalizeCharacterColumnWidths(
         if (status != DBStatus::OK) return status;
     }
     return DBStatus::OK;
+}
+
+static bool fixedStringStorage(const Column& column) {
+    return column.dataType == "char" || column.dataType == "nchar" ||
+           column.dataType == "binary" || column.dataType == "name";
 }
 
 static bool columnAcceptsEmptyValue(const Column& column) {
@@ -6183,7 +6189,7 @@ bool usesDefaultTextLocale(const Column& column) {
     return type == "text" || type == "varchar" ||
            type == "character varying" || type == "char" ||
            type == "character" || type == "bpchar" ||
-           type == "name" || type == "nchar" || type == "nvarchar";
+           type == "nchar" || type == "nvarchar";
 }
 
 int compareTextValues(const Column& column, const std::string& left,
@@ -15558,8 +15564,7 @@ std::string StorageEngine::extractColumnValueStatic(const std::string& rowBuffer
         std::string canonical;
         return normalizeUuid(legacy, canonical) ? canonical : legacy;
     }
-    if (col.dataType == "char" || col.dataType == "nchar" ||
-        col.dataType == "binary") {
+    if (fixedStringStorage(col)) {
         std::string val(col.dsize, '\0');
         std::memcpy(val.data(), rowBuffer.data() + offset, col.dsize);
         auto nul = val.find('\0');
@@ -22922,9 +22927,13 @@ void StorageEngine::writeSchema(std::ostream& out, const TableSchema& tbl) {
         if (origin == Column::DefaultOrigin::Domain && tbl.cols[i].domainName.empty()) {
             out.setstate(std::ios::failbit); return;
         }
+        // A newly supported NAME column can have an explicit default even
+        // when there is no domain. Keep its origin across cold reloads
+        // using the existing DSO1 extension. Legacy frozen rows stay frozen.
         hasDefaultOrigins = hasDefaultOrigins || origin == Column::DefaultOrigin::Domain ||
             stored_domain::hasDomainElements(tbl.cols[i]) ||
-            (origin == Column::DefaultOrigin::Column && !tbl.cols[i].domainName.empty());
+            (origin == Column::DefaultOrigin::Column &&
+             (!tbl.cols[i].domainName.empty() || tbl.cols[i].dataType == "name"));
     }
     // Old readers reject B before consuming it rather than treating an
     // implicit domain default as a frozen SQL column expression.
@@ -33535,7 +33544,7 @@ StorageEngine::PredicateTruth StorageEngine::compareValues(
     }
     if (!col.isArray && (col.dataType=="bit" || col.dataType=="bit varying"))
         return fromCompare((left>right)-(left<right));
-    if (col.dataType == "char" ||
+    if (col.dataType == "char" || col.dataType == "name" ||
         (col.isVariableLength && col.dataType != "numeric")) {
         if (op == "=" || op == "!=" || op == "<>") {
             const bool matches = textValuesEqual(col, left, right) == (op == "=");
@@ -34455,7 +34464,7 @@ bool StorageEngine::evalConditionOnRowWithSyntax(const Condition& cond,
         if (cond.op == ">=") return comparison >= 0;
         return false;
     }
-    if (col.dataType == "char" ||
+    if (col.dataType == "char" || col.dataType == "name" ||
         (col.isVariableLength && col.dataType != "numeric")) {
         if (cond.op == "=" || cond.op == "!=") {
             return textValuesEqual(col, val, cond.value) == (cond.op == "=");
@@ -34845,8 +34854,7 @@ static std::string buildRowBuffer(const TableSchema& tbl,
             if (columnIsNull(i)) val.clear();
             if (col.dataType == "uuid") {
                 (void)writeUuidStorage(val, &rowBuffer[offset], col.dsize);
-            } else if (col.dataType == "char" || col.dataType == "nchar" ||
-                col.dataType == "binary") {
+            } else if (fixedStringStorage(col)) {
                 std::memset(&rowBuffer[offset], 0, col.dsize);
                 if (!val.empty()) {
                     size_t copyLen = std::min(val.size(), col.dsize);
@@ -34953,9 +34961,7 @@ static std::string buildRowBuffer(const TableSchema& tbl,
                 if (col.dataType == "uuid") {
                     (void)writeUuidStorage(
                         val, &fixedData[fixedOff], col.dsize);
-                } else if (col.dataType == "char" ||
-                           col.dataType == "nchar" ||
-                           col.dataType == "binary") {
+                } else if (fixedStringStorage(col)) {
                     std::memset(&fixedData[fixedOff], 0, col.dsize);
                     if (!val.empty()) {
                         size_t copyLen = std::min(val.size(), col.dsize);
@@ -36600,6 +36606,11 @@ DBStatus StorageEngine::insertInternal(
         }
         if (hasValue && !isNullMarker && col.dataType == "oid" && !col.isArray) {
             actualValues[col.dataName] = std::to_string(parseOidInput(val));
+            return DBStatus::OK;
+        }
+        if (!col.isArray && col.dataType == "name") {
+            if (hasValue && !isNullMarker)
+                actualValues[col.dataName].resize(pg_name::clip(val).size());
             return DBStatus::OK;
         }
         if (!col.isArray && col.dataType == "pg_lsn") {
@@ -43605,6 +43616,10 @@ DBStatus StorageEngine::updateInternal(
                         prepared[i] = std::to_string(parseOidInput(kv.second));
                         break;
                     }
+                    if (col.dataType == "name" && !col.isArray) {
+                        prepared[i] = std::string(pg_name::clip(kv.second));
+                        break;
+                    }
                     if (!col.isArray && col.dataType == "pg_lsn") {
                         if (!pg_lsn::parse(kv.second)) {
                             if (holdsUpdateTableLock) lockManager_.unlock(tablename);
@@ -48418,7 +48433,7 @@ std::vector<std::string> StorageEngine::query(
                         k.vals.emplace_back(
                             "", 0, 0.0, Date{},
                             val.empty() ? Numeric{} : Numeric(val));
-                    } else if (scol.dataType == "char" ||
+                    } else if (scol.dataType == "char" || scol.dataType == "name" ||
                                scol.dataType == "uuid" ||
                                scol.isVariableLength) {
                         k.vals.emplace_back(val, 0, 0.0, Date{}, Numeric{});
@@ -48490,7 +48505,7 @@ std::vector<std::string> StorageEngine::query(
                 if (scol.dataType == "numeric") {
                     less = std::get<4>(a.vals[i]) < std::get<4>(b.vals[i]);
                     greater = std::get<4>(b.vals[i]) < std::get<4>(a.vals[i]);
-                } else if (scol.dataType == "char" ||
+                } else if (scol.dataType == "char" || scol.dataType == "name" ||
                            scol.dataType == "uuid" ||
                            (scol.isVariableLength && (scol.dataType != "pg_lsn" || scol.isArray))) {
                     const int comparison = compareTextValues(
@@ -55525,7 +55540,7 @@ std::vector<std::string> StorageEngine::queryExpr(
                         k.vals.emplace_back(
                             "", 0, 0.0, Date{},
                             val.empty() ? Numeric{} : Numeric(val));
-                    } else if (scol.dataType == "char" ||
+                    } else if (scol.dataType == "char" || scol.dataType == "name" ||
                                scol.isVariableLength) {
                         k.vals.emplace_back(val, 0, 0.0, Date{}, Numeric{});
                     } else if (scol.dataType == "date") {
@@ -55598,7 +55613,7 @@ std::vector<std::string> StorageEngine::queryExpr(
                 if (scol.dataType == "numeric") {
                     less = std::get<4>(a.vals[i]) < std::get<4>(b.vals[i]);
                     greater = std::get<4>(b.vals[i]) < std::get<4>(a.vals[i]);
-                } else if (scol.dataType == "char" ||
+                } else if (scol.dataType == "char" || scol.dataType == "name" ||
                            scol.isVariableLength) {
                     less = std::get<0>(a.vals[i]) < std::get<0>(b.vals[i]);
                     greater = std::get<0>(b.vals[i]) < std::get<0>(a.vals[i]);
@@ -73064,8 +73079,19 @@ static std::filesystem::path enumPath(const std::string& dbname) {
 // readable; every successful mutation rewrites the whole file as V2.
 static constexpr const char* ENUM_METADATA_V2_PREFIX = "DBMS_ENUM_V2:";
 
+// A qualified enum is stored in .enums as one logical key, never as a
+// single filesystem identifier. Apply the byte and delimiter limits to
+// each identifier independently. Preserve old unqualified records.
+static bool validEnumMetadataName(const std::string& name) {
+    if (validMetadataObjectName(name)) return true;
+    const auto dot = name.find('.');
+    return dot != std::string::npos && name.find('.', dot + 1) == std::string::npos &&
+           validMetadataObjectName(name.substr(0, dot)) &&
+           validMetadataObjectName(name.substr(dot + 1));
+}
+
 static bool validEnumTypeDefinition(const StorageEngine::EnumType& type) {
-    if (!validMetadataObjectName(type.name) || type.labels.empty()) return false;
+    if (!validEnumMetadataName(type.name) || type.labels.empty()) return false;
     std::unordered_set<std::string> labels;
     for (const auto& label : type.labels) {
         if (label.find('\0') != std::string::npos ||
@@ -73177,7 +73203,7 @@ DBStatus StorageEngine::createEnumType(const std::string& dbname, const EnumType
 DBStatus StorageEngine::dropEnumType(const std::string& dbname, const std::string& name) {
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     if (!databaseExists(dbname)) return DBStatus::DATABASE_NOT_FOUND;
-    if (!validMetadataObjectName(name)) return DBStatus::INVALID_ARGUMENT;
+    if (!validEnumMetadataName(name)) return DBStatus::INVALID_ARGUMENT;
     const auto path = enumPath(dbname);
     std::error_code pathError;
     const bool exists = std::filesystem::exists(path, pathError);
@@ -73530,7 +73556,7 @@ StorageEngine::EnumType StorageEngine::getEnumType(const std::string& dbname,
                                                     const std::string& name) const {
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     EnumType result;
-    if (!validMetadataObjectName(name)) return result;
+    if (!validEnumMetadataName(name)) return result;
     std::vector<EnumType> types;
     if (!loadEnumTypes(enumPath(dbname), types)) return result;
     for (auto& type : types) {

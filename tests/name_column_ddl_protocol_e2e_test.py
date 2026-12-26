@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real builtin NAME column declarations, attributes, rows and type ownership."""
 from compat.numeric_type_review import Review
+from session_setting_functions_protocol_e2e_test import Wire as QueryWire
 from name_binary_result_protocol_e2e_test import Wire, literal
 from trim_keyword_identity_protocol_e2e_test import MODES, identifier
 from quoted_unqualified_scalar_projection_protocol_e2e_test import strict_data_rows
@@ -12,6 +13,38 @@ SPELLINGS = ('name', 'NAME', '"name"', 'pg_catalog.name', '"pg_catalog"."name"',
 MODIFIERS = ('1', '0', '-1', "'x'", 'a', '1,2')
 BAD = (('"NAME"', '42704'), ('pg_catalog."NAME"', '42704'),
        ('"PG_CATALOG".name', '3F000'), ('r214_absent.name', '3F000'), ('"Name"', '42704'))
+
+
+def check_shadow_enum(review, schema, table):
+    # Keep the builtin, a shadowing user enum and the generated array distinct.
+
+    client = QueryWire(review.client, review.sock)
+    enum = schema + '.name'
+    client.command(f"CREATE TYPE {enum} AS ENUM ('red','green','NULL','蓝')", 'CREATE TYPE')
+    query = f"SELECT '{enum}'::regtype::oid, '{enum}[]'::regtype::oid"
+    rows, error, _, _, tag, oids = review.runner.decode_wire_result(
+        client.send_statements(query), include_types=True)
+    assert not error and tag == 'SELECT 1' and oids == [26, 26], (query, rows, error)
+    scalar, array = map(int, rows[0])
+    assert scalar != array and {scalar, array}.isdisjoint({19, 1003})
+    client.command(f'CREATE TABLE {table}(v name, n pg_catalog.name)', 'CREATE TABLE')
+    client.command(f"INSERT INTO {table} VALUES ('red','seed')", 'INSERT 0 1')
+    client.query(f"INSERT INTO {table} VALUES ('invalid','seed')", state='22P02', tag=None)
+    client.query(f'SELECT v,n FROM {table}', rows=[('red', 'seed')], fields=[('v', scalar), ('n', 19)])
+    for term, expected in (
+        ("'{}'", binary_array(scalar, [])),
+        ("'{red,NULL,\"NULL\",蓝}'", binary_array(scalar, [b'red', None, b'NULL', '蓝'.encode()])),
+        ("ARRAY['red','green']", binary_array(scalar, [b'red', b'green'])),
+    ):
+        sql = f'SELECT {term}::{enum}[] AS v'
+        messages = client.exchange(client.parse(sql) + client.bind(result_format=1) +
+                                   client.describe_portal() + client.execute() + client.packet(b'S'))
+        assert [kind for kind, _ in messages] == [b'1', b'2', b'T', b'D', b'C', b'Z'], (sql, messages)
+        assert review.client.row_description_fields(messages) == [(b'v', 0, 0, array, -1, -1, 1)]
+        assert strict_data_rows(messages) == ([[expected]], True), (sql, messages)
+        assert messages[-2:] == [(b'C', b'SELECT 1\0'), (b'Z', b'I')]
+    client.command(f'DROP TABLE {table}', 'DROP TABLE')
+    client.command(f'DROP TYPE {enum}', 'DROP TYPE')
 
 
 def main():
@@ -95,6 +128,7 @@ def main():
         for table in ('domain_choice', 'builtin_choice', 'qualified_choice'):
             wire.command('DROP TABLE '+q+'.'+table+';', 'DROP TABLE')
         wire.command('DROP DOMAIN '+qs+'.name;', 'DROP DOMAIN')
+        check_shadow_enum(review, qs, q+'.enum_choice')
         wire.command('SET search_path=public;', 'SET', parameter_status='public')
         wire.command('DROP SCHEMA '+qs+';', 'DROP SCHEMA')
         owned.remove(shadow)

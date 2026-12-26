@@ -822,15 +822,19 @@ std::string columnAssignmentType(const TableSchema& table, const std::string& co
 // Storage's public primitive API deliberately reports INVALID_VALUE. SQL
 // input errors retain the pure parser's structured classification instead of
 // converting that status (or parsing a rendered diagnostic) after mutation.
-std::string intervalTargetInputState(const TableSchema& table,
-                                    const std::string& column,
-                                    const SqlCell& value) {
+std::string targetInputState(const TableSchema& table,
+                             const std::string& column,
+                             const SqlCell& value) {
     if (!value) return {};
     for (size_t i = 0; i < table.len(); ++i) {
         const auto& target = table.cols[i];
+        if (target.dataName != column) continue;
+        if (!target.isArray && !target.enumValues.empty()) {
+            return std::find(target.enumValues.begin(), target.enumValues.end(), *value)
+                == target.enumValues.end() ? "22P02" : "";
+        }
         const auto targetType = canonicalSetType(target.dataType);
-        if (target.dataName == column &&
-            ((!target.isArray && targetType == "interval") || targetType == "numeric")) {
+        if ((!target.isArray && targetType == "interval") || targetType == "numeric") {
             try {
                 CastExpr cast;
                 cast.typeName = targetType + std::string(target.isArray ? "[]" : "");
@@ -847,21 +851,22 @@ std::string intervalTargetInputState(const TableSchema& table,
                 return {};
             } catch (const DbError& error) { return error.sqlState(); }
         }
+        break;
     }
     return {};
 }
 
-[[noreturn]] void rejectIntervalInput(const std::string& state) {
+[[noreturn]] void rejectTargetInput(const std::string& state) {
     if (state == "22003") throw DbError(state, "numeric field overflow");
     if (state == "22P02") throw DbError(state, "invalid input syntax for target column");
     throw DbError(state, state == "22007"
         ? "invalid input syntax for type interval" : "interval value out of range");
 }
 
-void validateIntervalTargetInputs(const TableSchema& table, const SqlRow& values) {
+void validateTargetInputs(const TableSchema& table, const SqlRow& values) {
     for (const auto& value : values) {
-        const auto state = intervalTargetInputState(table, value.first, value.second);
-        if (!state.empty()) rejectIntervalInput(state);
+        const auto state = targetInputState(table, value.first, value.second);
+        if (!state.empty()) rejectTargetInput(state);
     }
 }
 
@@ -3965,7 +3970,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 literal->value.back() != '\'') continue;
             if (!literalEvaluator) literalEvaluator.emplace();
             const auto datum = literalEvaluator->eval(literal, RowContext{});
-            const auto state = intervalTargetInputState(table, columns[i],
+            const auto state = targetInputState(table, columns[i],
                 datum.isNull ? SqlCell{} : SqlCell{datum.value});
             if (!state.empty()) {
                 // Bind siblings in this original row, not later rows or
@@ -3973,7 +3978,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 // checked before extracting the protected original prefix.
                 (void)g_engine.prepareBoundQuery(s.currentDB,
                     insertValuesPrefix(originalSql, rowIndex, stmt.values.size()));
-                rejectIntervalInput(state);
+                rejectTargetInput(state);
             }
         }
     }
@@ -4366,7 +4371,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             }
             pendingRows.push_back(std::move(input));
         }
-        for (const auto& input : pendingRows) validateIntervalTargetInputs(table, input.values);
+        for (const auto& input : pendingRows) validateTargetInputs(table, input.values);
     }
 
     if (conflictUpdate || (ignoreDuplicate && !conflictTarget.empty())) {
@@ -4420,7 +4425,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 if (!readValues(inputIndex, next))
                     throw DbError("0A000", "prepared INSERT could not evaluate an input expression");
             }
-            validateIntervalTargetInputs(table, next.values);
+            validateTargetInputs(table, next.values);
         }
         SqlRow conflictingRow;
         const DBStatus status = g_engine.insertRow(
@@ -5485,7 +5490,7 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
             if (!value.isNull) constantUpdates[identifier(assignment.first)] = value.value;
         }
     }
-    validateIntervalTargetInputs(table, constantUpdates);
+    validateTargetInputs(table, constantUpdates);
     for (auto& item : update->returning) {
         // RETURNING stars are expanded by the existing projection descriptor.
         if (item.expr && !isStarProjection(item.expr.get()))
@@ -5571,7 +5576,7 @@ bool executePreparedUpdate(const UpdateStmt& stmt, Session& s, bool& fallback,
                 (value.compound->validatedArrayDomainOid || stored_domain::hasDomainElements(*domain->second)))
                 convertedDomains->emplace(target, std::move(value));
         }
-        validateIntervalTargetInputs(table, effectiveUpdates);
+        validateTargetInputs(table, effectiveUpdates);
         return true;
     };
     StorageEngine::SqlUpdateResolver resolver;
@@ -7933,7 +7938,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
             if (!evaluateUpdateAssignments(*update.deferredAction, update.targetIndex,
                                            *update.source, effectiveUpdates, convertedDomains))
                 throw DbError("22023", "MERGE UPDATE expression evaluation failed");
-            validateIntervalTargetInputs(targetSchema, effectiveUpdates);
+            validateTargetInputs(targetSchema, effectiveUpdates);
             return true;
         };
         StorageEngine::SqlUpdateResolver resolver;
