@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#fk-match-20261226)使用版本 `c9cf98bc`。2,179 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#catalog-lookup-20261226)使用版本 `111c2ed1`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 减少查询时对表结构的重复检查
+
+按表编号查找列信息。同一条 SQL 处理中，已确认没有域类型的表可以省去重复检查。普通表的主键和外键支持读取 `connoinherit`。[查询示例](MANUAL.md#catalog-lookup-20261226) · [操作耗时](performance-report-2026-10-30.md#catalog-lookup-20261226)
 
 ## 2026-12-26 · 要求外键列全部填写或全部留空
 

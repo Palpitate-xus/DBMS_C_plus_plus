@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="catalog-lookup-20261226"></a>
+
+## 2026-12-26 · 查找列信息与读取约束的继承标记
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/inval.c#L861-L892)通过失效消息处理其他事务的目录变更。[SQLite](https://www.sqlite.org/pragma.html#pragma_schema_version)执行语句时检查数据库结构版本。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/catalog/catalog_set.cpp#L528-L548)按事务可见性选择目录记录。
+
+本库用现有共享锁和目录版本限定复用范围。`pg_attribute` 至少有 64 行且重复查找达到第 4 次时，按表编号记录各列的位置。列记录变更后重建。原生接口一旦返回可被调用方直接修改的列记录，就退回逐行查找，直到成功重载目录。
+
+`CAT-02` 和 `CAT-03` 保持部分实现。普通表主键和外键的 `connoinherit` 已按 [PostgreSQL 18 目录定义](https://www.postgresql.org/docs/18/catalog-pg-constraint.html)核对。其他对象的约束和全部系统关系仍需逐项验证。[用法](MANUAL.md#catalog-lookup-20261226) · [测试](test-report.md#catalog-lookup-20261226) · [耗时](performance-report-2026-10-30.md#catalog-lookup-20261226)
+
 <a id="fk-match-20261226"></a>
 
 ## 2026-12-26 · 外键空值规则与复合主键查找

@@ -2,11 +2,21 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="catalog-lookup-20261226"></a>
+
+## 2026-12-26 · 主键查询和约束继承标记
+
+在各有 4,096 行的父表和子表上，按主键查询一条子记录的中位耗时从 3.114 毫秒降到 2.955 毫秒，PostgreSQL 18.6 为 0.508 毫秒。用绑定参数执行同样的查询，本库从 4.830 毫秒降到 4.227 毫秒，PostgreSQL 为 0.337 毫秒。新版这两项耗时仍分别约为 PostgreSQL 的 5.8 倍和 12.5 倍。按主键范围读五行的耗时变化很小。
+
+`111c2ed1` 和 PostgreSQL 18.6 都能查询受测普通表主键和外键的 `pg_constraint.connoinherit`，返回 `true`。尚未补齐分区表和其他约束类型的全部记录。
+
+[查询示例](MANUAL.md#catalog-lookup-20261226) · [测试](test-report.md#catalog-lookup-20261226) · [性能对照](performance-report-2026-10-30.md#catalog-lookup-20261226)
+
 <a id="fk-match-20261226"></a>
 
 ## 2026-12-26 · 复合外键的空值与查找速度
 
-对普通表，`c9cf98bc` 和 PostgreSQL 18.6 都允许 `MATCH FULL` 的外键全部留空，只填部分列时会在检查时返回 `23503`。两库都拒绝 `MATCH PARTIAL`。本库仍缺少 `pg_constraint.connoinherit` 字段，分区表的外键行为也未全面验证。
+对普通表，`c9cf98bc` 和 PostgreSQL 18.6 都允许 `MATCH FULL` 的外键全部留空，只填部分列时会在检查时返回 `23503`。两库都拒绝 `MATCH PARTIAL`。当时缺少的 `pg_constraint.connoinherit` 字段[已为普通表主键和外键补上](#catalog-lookup-20261226)。分区表的外键行为还未全面验证。
 
 在各有 4,096 行的两张表之间添加有效引用，旧版耗时 14.211 毫秒，新版为 3.259 毫秒，PostgreSQL 为 0.565 毫秒。找不到父记录时，新版仍需查表，耗时为 16.333 毫秒，PostgreSQL 为 0.628 毫秒。两组对照都使用默认的 `MATCH SIMPLE`。
 

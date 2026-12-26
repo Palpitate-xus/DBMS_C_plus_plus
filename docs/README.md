@@ -6,9 +6,9 @@
 
 - [支持的功能和限制](compatibility-contract.md)和[项目现状](production-status.md#当前状态与验证范围)
 - [与 PostgreSQL 18.6 的对比](postgresql-comparison.md)、[逐项功能清单](postgresql-18-gap-audit.md)及其 [JSON 版本](gap-progress.json)
+- [查询主键和外键是否会被继承](MANUAL.md#catalog-lookup-20261226)、[表结构变更测试](test-report.md#catalog-lookup-20261226)及[查询耗时](performance-report-2026-10-30.md#catalog-lookup-20261226)
 - [团队和负责人一起填写](MANUAL.md#fk-match-20261226)、[空值与恢复测试](test-report.md#fk-match-20261226)及[外键读写耗时](performance-report-2026-10-30.md#fk-match-20261226)
 - [只清空任务负责人](MANUAL.md#fk-delete-columns-20261226)、[外键恢复测试](test-report.md#fk-delete-columns-20261226)及[复合外键耗时](performance-report-2026-10-30.md#fk-delete-columns-20261226)
-- [商品改用默认分类](MANUAL.md#fk-default-20261226)、[外键回滚和恢复](test-report.md#fk-default-20261226)及[删除和更新耗时](performance-report-2026-10-30.md#fk-default-20261226)
 - [测试报告](test-report.md)和[性能报告](performance-report-2026-10-30.md)
 - [代码审查记录](review-index.md)和[问题修复进度](review-fixes-2026-10-13.md)
 - [开发计划](postgresql-18-implementation-blueprint.md)、[验收计划](review-closeout-plan.md)和[已恢复的待办事项](deferred-scope.md)

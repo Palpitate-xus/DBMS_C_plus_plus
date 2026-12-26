@@ -154,6 +154,23 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="catalog-lookup-20261226"></a>
+
+## 查看主键和外键是否会被子表继承
+
+在空库中建立团队和任务两张表。下面的查询会列出主键和外键的名称，以及它们是否只适用于定义约束的表。
+
+```sql
+CREATE TABLE teams (id int CONSTRAINT teams_pk PRIMARY KEY);
+CREATE TABLE tasks (team_id int CONSTRAINT task_team_fk REFERENCES teams(id));
+SELECT conname, connoinherit
+FROM pg_catalog.pg_constraint
+WHERE conname IN ('teams_pk', 'task_team_fk')
+ORDER BY conname;
+```
+
+`task_team_fk` 和 `teams_pk` 的 `connoinherit` 都是 `t`，表示子表不会通过普通表继承自动获得该约束。此处的继承与外键的级联删除是两件事。[适用范围](compatibility-contract.md#catalog-lookup-20261226)
+
 <a id="fk-match-20261226"></a>
 
 ## 要求团队和负责人一起填写
