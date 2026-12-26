@@ -2,6 +2,24 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="fk-match-20261226"></a>
+
+## 2026-12-26 · 复合外键的空值规则
+
+| 子行的外键值 | 默认或 `MATCH SIMPLE` | `MATCH FULL` |
+| --- | --- | --- |
+| 全为空 | 允许 | 允许 |
+| 只有部分列为空 | 允许 | 外键检查失败，返回 `23503` |
+| 全部有值 | 须匹配同一条父记录 | 须匹配同一条父记录 |
+
+- `CREATE TABLE` 和 `ALTER TABLE ... ADD CONSTRAINT` 中，`MATCH` 写在 `REFERENCES` 目标之后、删除或更新动作之前。`MATCH PARTIAL` 与 PostgreSQL 18.6 一样返回 `0A000`。
+- 可以将检查延迟到事务提交。此时允许暂时只填一列。执行 `SET CONSTRAINTS ... IMMEDIATE` 或提交前必须把该行改对或删除。`ON DELETE SET NULL (列名)` 仍会在删除时执行。
+- `ALTER TABLE ... NOT VALID` 允许先保留历史行。对于只填了一部分外键的旧行，即使只改备注，`MATCH FULL` 也会重新检查。可以一次性补齐或清空这组外键，再执行 `VALIDATE CONSTRAINT`。
+- `pg_constraint.confmatchtype` 对外键分别返回 `s` 或 `f`，对主键返回空格。`pg_get_constraintdef` 仅显示非默认的 `MATCH FULL`。受测范围是普通表，尚未覆盖分区表的全部外键语义。
+- 旧表定义按 `MATCH SIMPLE` 读取，已有的删除列清单保持有效。`MATCH FULL` 会写入扩展标记，旧版无法读取这样的表定义。需降级时使用升级前备份。
+
+[完整示例](MANUAL.md#fk-match-20261226) · [测试记录](test-report.md#fk-match-20261226)
+
 <a id="fk-delete-columns-20261226"></a>
 
 ## 2026-12-26 · 指定删除时要改的外键列

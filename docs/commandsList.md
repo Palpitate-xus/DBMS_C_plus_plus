@@ -93,6 +93,7 @@ CREATE TABLE table_name (
     column_name data_type [column_flags] [, ...]
     [, PRIMARY KEY (column_name [, ...])]
     [, FOREIGN KEY (column_name [, ...]) REFERENCES ref_table(ref_column [, ...])
+       [MATCH SIMPLE | MATCH FULL]
        [ON DELETE {CASCADE | RESTRICT | SET NULL [(column_name [, ...])]
                    | SET DEFAULT [(column_name [, ...])] | NO ACTION}]
        [ON UPDATE {CASCADE | RESTRICT | SET NULL | SET DEFAULT | NO ACTION}]]

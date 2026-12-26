@@ -154,6 +154,46 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="fk-match-20261226"></a>
+
+## 要求团队和负责人一起填写
+
+假设一项任务可以暂不分配。分配后，团队编号和成员编号必须一起填写，而且这个人必须属于对应的团队。
+
+```sql
+CREATE TABLE members (
+    team_id int,
+    member_id int,
+    PRIMARY KEY (team_id, member_id)
+);
+CREATE TABLE tasks (
+    id int PRIMARY KEY,
+    team_id int,
+    assignee int,
+    CONSTRAINT task_owner FOREIGN KEY (team_id, assignee)
+        REFERENCES members (team_id, member_id) MATCH FULL
+);
+INSERT INTO members VALUES (1, 7);
+INSERT INTO tasks VALUES (10, 1, 7), (20, NULL, NULL);
+```
+
+下面这条语句只填了团队编号。单独执行它会收到外键错误 `23503`。
+
+```sql
+INSERT INTO tasks VALUES (30, 1, NULL);
+```
+
+要取消任务 10 的分配，请同时清空两列。
+
+```sql
+UPDATE tasks SET team_id = NULL, assignee = NULL WHERE id = 10;
+SELECT id, team_id, assignee FROM tasks ORDER BY id;
+```
+
+查询结果中，任务 10 和 20 的团队编号和负责人编号都为空。
+
+如果希望保留团队编号、只清空负责人，请用下一节的默认规则 `MATCH SIMPLE`。这两个示例分别从空库开始执行。[外键规则与升级说明](compatibility-contract.md#fk-match-20261226)
+
 <a id="fk-delete-columns-20261226"></a>
 
 ## 删除团队成员时保留任务

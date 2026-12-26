@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#fk-delete-columns-20261226)使用版本 `e343f737`。2,178 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#fk-match-20261226)使用版本 `c9cf98bc`。2,179 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 要求外键列全部填写或全部留空
+
+普通表的 `MATCH FULL` 已检查即时写入、延迟约束、批量导入、历史数据、级联修改和异常重启。新增引用时可以利用父表的复合主键索引。[使用示例](MANUAL.md#fk-match-20261226) · [性能报告](performance-report-2026-10-30.md#fk-match-20261226)
 
 ## 2026-12-26 · 保留复合外键中的部分列
 

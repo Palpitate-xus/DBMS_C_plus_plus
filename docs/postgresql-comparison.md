@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="fk-match-20261226"></a>
+
+## 2026-12-26 · 复合外键的空值与查找速度
+
+对普通表，`c9cf98bc` 和 PostgreSQL 18.6 都允许 `MATCH FULL` 的外键全部留空，只填部分列时会在检查时返回 `23503`。两库都拒绝 `MATCH PARTIAL`。本库仍缺少 `pg_constraint.connoinherit` 字段，分区表的外键行为也未全面验证。
+
+在各有 4,096 行的两张表之间添加有效引用，旧版耗时 14.211 毫秒，新版为 3.259 毫秒，PostgreSQL 为 0.565 毫秒。找不到父记录时，新版仍需查表，耗时为 16.333 毫秒，PostgreSQL 为 0.628 毫秒。两组对照都使用默认的 `MATCH SIMPLE`。
+
+[示例](MANUAL.md#fk-match-20261226) · [测试](test-report.md#fk-match-20261226) · [读写耗时](performance-report-2026-10-30.md#fk-match-20261226)
+
 <a id="fk-delete-columns-20261226"></a>
 
 ## 2026-12-26 · 只清空或重置部分外键列

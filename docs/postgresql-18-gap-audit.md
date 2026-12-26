@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="fk-match-20261226"></a>
+
+## 2026-12-26 · 外键空值规则与复合主键查找
+
+[PostgreSQL 18](https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK)要求 `MATCH FULL` 的复合外键全部为空才能免查父表。其[触发器实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L261-L315)区分全部为空、部分为空和完整键。[SQLite](https://www.sqlite.org/foreignkeys.html#fk_unsupported)接受 `MATCH` 语法，但按 `MATCH SIMPLE` 执行。[DuckDB](https://duckdb.org/docs/lts/sql/constraints#foreign-keys)会为外键自动建立自适应基数树索引。
+
+本库复用父表的复合主键索引。即使外键按另一顺序列出引用列，也按主键顺序构造查找值。命中后核对可见记录的每一列。索引缺项或仅有不匹配的候选行时继续查表。删除或更新父键时，对符合条件的复合整数键可以按页检查子表，无需逐列重复取行。
+
+`CONS-02` 和 `CAT-03` 仍为部分实现。`MATCH PARTIAL` 依照[PostgreSQL 18 的支持范围](https://www.postgresql.org/docs/18/sql-createtable.html)明确拒绝。分区外键、复杂循环依赖和目录中其他字段仍有缺口。[测试](test-report.md#fk-match-20261226) · [耗时](performance-report-2026-10-30.md#fk-match-20261226)
+
 <a id="fk-delete-columns-20261226"></a>
 
 ## 2026-12-26 · 复合外键的删除动作
@@ -4387,7 +4397,7 @@ revalidation、其它sets、WALrewrite/PITR及所有剩余273内容继续。总�
 - [ ] **CONS-01** primary key/unique 支持完整多列、NULLS NOT DISTINCT、deferrable、partitioned table 和 concurrent conflict 语义。
   - 修复前已复现可延迟唯一约束的语句结束检查差距。对编号为 1 和 2 的两行执行 `UPDATE t SET k = 3 - k`，当约束是 `UNIQUE (k) DEFERRABLE INITIALLY IMMEDIATE` 时，PostgreSQL 18.6 允许交换，本库 `145b0277` 返回 `23505` 并保留原值。普通唯一约束在两端均拒绝这条语句。
   - 显式执行 `SET CONSTRAINTS ALL IMMEDIATE` 后，带 `RETURNING` 的交换语句也复现同一差距。把两行改成相同编号时，两端都报错且不返回数据行。[PostgreSQL 唯一约束检查](https://www.postgresql.org/docs/18/index-unique-checks.html)
-- [ ] **CONS-02** foreign key 支持多列、MATCH FULL/PARTIAL、deferrable、循环 FK、partitioned table、各种 action 与并发 snapshot/locking 规则。
+- [ ] **CONS-02** 普通表已支持[复合外键、空值规则与延迟检查](#fk-match-20261226)。仍需验证循环引用、分区表和并发修改时的可见性及加锁规则。
 - [ ] **CONS-03** CHECK 支持 immutable dependency、NOT VALID/VALIDATE、domain/table 语义和 partition constraint 证明。
 - [ ] **CONS-04** exclusion constraint 使用真实 GiST/opclass、任意表达式/操作符、多列、deferrable 和并发冲突检查。
 - [ ] **CONS-05** generated column 补 PostgreSQL 18 virtual/stored 默认与限制、依赖和复制行为。
