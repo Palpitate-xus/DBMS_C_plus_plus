@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>查看外键如何比较两张表的列 · 2026-12-26</summary>
+
+现在可以查询外键每一对列使用的比较运算符。如果父表用 `regclass` 或 `regtype` 保存表或类型的编号，子表也能用整数引用它。另修复了恢复备份时管理员偶尔无法查看任务状态的问题。
+
+[使用示例](docs/MANUAL.md#fk-operators-20261226) · [测试结果](docs/test-report.md#fk-operators-20261226) · [查询耗时](docs/performance-report-2026-10-30.md#fk-operators-20261226)
+
+</details>
+
+<details>
 <summary>整数外键可以引用对象编号 · 2026-12-26</summary>
 
 导入 PostgreSQL 表时，如果父表用 `oid` 保存对象编号，子表可以用三种整数类型引用它。手册说明了负数的含义，以及父表编号改变时子表会怎样更新。
@@ -15,15 +24,6 @@
 商品编号是整数时，订单明细可以用另一种整数类型引用它。把小数列用作这个外键，数据库会在建表时提示类型不匹配。写入或修改订单明细时，数据库也能更快检查商品编号是否存在。
 
 [使用示例](docs/MANUAL.md#fk-parent-20261226) · [测试结果](docs/test-report.md#fk-parent-20261226) · [检查耗时](docs/performance-report-2026-10-30.md#fk-parent-20261226)
-
-</details>
-
-<details>
-<summary>更快检查要删除的记录是否还在使用 · 2026-12-26</summary>
-
-删除团队或修改团队编号时，数据库会检查是否还有任务属于这个团队。现在可以利用任务表上已有的复合索引。找到一条有效引用，就能拒绝这次操作。
-
-[使用示例](docs/MANUAL.md#fk-probes-20261226) · [测试结果](docs/test-report.md#fk-probes-20261226) · [检查耗时](docs/performance-report-2026-10-30.md#fk-probes-20261226)
 
 </details>
 

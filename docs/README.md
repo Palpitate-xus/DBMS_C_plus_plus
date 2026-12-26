@@ -6,6 +6,7 @@
 
 - [支持的功能和限制](compatibility-contract.md)和[项目现状](production-status.md#当前状态与验证范围)
 - [与 PostgreSQL 18.6 的对比](postgresql-comparison.md)、[逐项功能清单](postgresql-18-gap-audit.md)及其 [JSON 版本](gap-progress.json)
+- [查看外键如何比较两张表的列](MANUAL.md#fk-operators-20261226)、[协议和恢复测试](test-report.md#fk-operators-20261226)及[查询耗时](performance-report-2026-10-30.md#fk-operators-20261226)
 - [用整数引用对象编号](MANUAL.md#fk-oid-20261226)、[边界值和事务测试](test-report.md#fk-oid-20261226)及[主键和唯一键查找耗时](performance-report-2026-10-30.md#fk-oid-20261226)
 - [选择商品编号的外键类型](MANUAL.md#fk-parent-20261226)、[数值类型与升级测试](test-report.md#fk-parent-20261226)及[查找父记录耗时](performance-report-2026-10-30.md#fk-parent-20261226)
 - [删除团队前检查任务](MANUAL.md#fk-probes-20261226)、[外键与事务测试](test-report.md#fk-probes-20261226)及[索引对耗时的影响](performance-report-2026-10-30.md#fk-probes-20261226)

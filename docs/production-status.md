@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#fk-oid-20261226)使用版本 `6b45a41e`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#fk-operators-20261226)使用版本 `7822f6ef`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 查询外键的比较运算符
+
+普通表的外键可以查询三组比较运算符。已测试多列、嵌套域、枚举、数组、二进制输出、旧数据文件和未提交改表后的恢复。每张表目前最多有 30 个外键。恢复期间检查管理员身份时，会保留正在读取的角色目录，直到检查结束。[使用示例](MANUAL.md#fk-operators-20261226) · [性能报告](performance-report-2026-10-30.md#fk-operators-20261226)
 
 ## 2026-12-26 · 用整数引用对象编号
 

@@ -154,6 +154,25 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="fk-operators-20261226"></a>
+
+## 查看外键如何比较两张表的列
+
+商品表用 `integer` 存编号，订单表用 `smallint` 引用这个编号。想知道数据库如何比较这两种整数，可以查 `pg_constraint`。
+
+```sql
+CREATE TABLE items(id integer PRIMARY KEY);
+CREATE TABLE orders(item_id smallint,CONSTRAINT item_fk FOREIGN KEY(item_id) REFERENCES items(id));
+SELECT conpfeqop,conppeqop,conffeqop FROM pg_constraint WHERE conname='item_fk';
+SELECT conpfeqop[1],conppeqop[1],conffeqop[1] FROM pg_constraint WHERE conname='item_fk';
+```
+
+第一条查询返回三个数组 `{533}`、`{96}`、`{94}`。第二条取出每个数组的第一项。编号 533 表示用 `integer` 和 `smallint` 比较，96 表示两个 `integer` 比较，94 表示两个 `smallint` 比较。
+
+复合外键每对列各占一个位置，顺序按 `FOREIGN KEY` 的列清单。若不同表有同名约束，可以在查询条件中加上 `AND conrelid='orders'::regclass::oid`。
+
+[列含义与限制](compatibility-contract.md#fk-operators-20261226) · [测试](test-report.md#fk-operators-20261226) · [查询耗时](performance-report-2026-10-30.md#fk-operators-20261226)
+
 <a id="fk-oid-20261226"></a>
 
 ## 用整数引用对象编号
