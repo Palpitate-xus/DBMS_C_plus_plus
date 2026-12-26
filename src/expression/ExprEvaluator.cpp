@@ -8780,7 +8780,8 @@ ResolvedScalarFunction leadingConcreteBuiltin(const std::string& name,
         !(isDeclaredStringTransform(name) || isTrimScalarName(name) ||
           isStringLengthScalarName(name) || isCharacterCodeScalarName(name) ||
           name == "nextval" || name == "currval" || name == "setval" || name == "lastval" ||
-          name == "starts_with" || name == "strpos" || name == "sqrt" ||
+          name == "starts_with" || name == "strpos" || name == "abs" ||
+          advisoryFunction(name) || name == "sqrt" ||
           name == "exp" || name == "ln" || name == "log" || name == "log10")) return {};
     for (const auto& signature : scalarSignatures(name)) {
         if (inputs.size() != signature.inputs.size()) continue;
@@ -9177,26 +9178,33 @@ struct BoundScalarRoutine {
     }
 };
 
-// A quoted sequence name can prefer a stored text overload even with
-// pg_catalog first. Only skip namespace filtering if no routine files
-// exist for this name anywhere on the path. The normal signature resolver
-// still validates the regclass literal against the current catalog.
-bool onlyBuiltinSequenceCandidate(StorageEngine& engine, const std::string& database,
-    const std::string& name, const FunctionCallExpr& call, const std::vector<std::string>& inputs,
-    const std::vector<std::string>& path) {
+// An int4 advisory key can prefer a stored int4 overload to the builtin
+// bigint signature, even with pg_catalog first. A quoted sequence name
+// can likewise prefer a stored text overload to regclass.
+bool canProbeBuiltinCandidate(const std::string& name, const FunctionCallExpr& call,
+    const std::vector<std::string>& inputs) {
+    if (!call.namedArgs.empty() || hasAggregateSyntax(call)) return false;
+    if (const auto* advisory = advisoryFunction(name))
+        return advisory->takesKey() && inputs.size() == 1 && inputs.front() == "integer";
     if (name != "nextval" && name != "currval" && name != "setval" &&
         name != "pg_sequence_last_value") return false;
-    if (inputs.empty() || inputs.front() != "unknown" || !call.namedArgs.empty() ||
-        call.hasOver || hasAggregateSyntax(call)) return false;
+    if (inputs.empty() || inputs.front() != "unknown") return false;
     if (name == "setval") {
         if ((inputs.size() != 2 && inputs.size() != 3) ||
             (inputs[1] != "integer" && inputs[1] != "bigint") ||
             (inputs.size() == 3 && inputs[2] != "boolean")) return false;
     } else if (inputs.size() != 1) return false;
     const auto* literal = dynamic_cast<const LiteralExpr*>(call.args.front().get());
-    if (!literal || literal->preparedSubquery || literal->arraySubquery ||
-        !literal->typeName.empty() || !isQuotedString(literal->value) ||
-        !engine.databaseExists(database)) return false;
+    return literal && !literal->preparedSubquery && !literal->arraySubquery &&
+        literal->typeName.empty() && isQuotedString(literal->value);
+}
+
+// Skip namespace filtering only after ruling out stored overloads on the
+// entire path. Leave coercion and regclass validation to resolveTypedScalar.
+bool onlyBuiltinCandidate(StorageEngine& engine, const std::string& database,
+    const std::string& name, const FunctionCallExpr& call, const std::vector<std::string>& inputs,
+    const std::vector<std::string>& path) {
+    if (!canProbeBuiltinCandidate(name, call, inputs) || !engine.databaseExists(database)) return false;
 
     // Require the transaction itself to own the lock through conversion.
     // A short-lived fence cannot protect the following catalog read.
@@ -9284,8 +9292,7 @@ ResolvedScalarFunction resolveScalarFunction(
                 auto builtin = leadingConcreteBuiltin(result.name, inputs, *call);
                 if (builtin.found) return builtin;
             }
-            if (schema.empty() && onlyBuiltinSequenceCandidate(*engine, database, result.name,
-                                                                 *call, inputs, path))
+            if (schema.empty() && onlyBuiltinCandidate(*engine, database, result.name, *call, inputs, path))
                 return resolveTypedScalar(result.name, inputs, call, {"pg_catalog"}, engine, database);
             if (schema.empty()) filterFunctionNamespaces(*engine, database, path);
             return resolveTypedScalar(result.name, inputs, call, path, engine, database, sortOrder);

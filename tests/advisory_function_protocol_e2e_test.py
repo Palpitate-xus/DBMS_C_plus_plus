@@ -118,6 +118,56 @@ def effects(wire, peer):
     wire.command("DROP FUNCTION public.pg_try_advisory_lock(integer)", "DROP FUNCTION")
 
 
+def overload_resolution(wire, peer):
+    # The integer overload beats an implicit cast to bigint even when
+    # pg_catalog comes first. Recheck after each transactional DDL change.
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("SET LOCAL search_path TO pg_catalog, public", "SET", b"T")
+    scalar(wire, "pg_try_advisory_lock(51)", "t", 16, b"T")
+    wire.command("CREATE FUNCTION public.pg_try_advisory_lock(k integer) RETURNS integer "
+                 "LANGUAGE SQL AS $$ SELECT k + 100 $$", "CREATE FUNCTION", b"T")
+    scalar(wire, "pg_try_advisory_lock(52)", "152", 23, b"T")
+    wire.command("""DO $$ BEGIN
+        FOR k IN 53..54 LOOP PERFORM pg_try_advisory_lock(k); END LOOP;
+    END $$""", "DO", b"T")
+    wire.command("SAVEPOINT original_function", "SAVEPOINT", b"T")
+    wire.command("CREATE OR REPLACE FUNCTION public.pg_try_advisory_lock(k integer) RETURNS integer "
+                 "LANGUAGE SQL AS $$ SELECT k + 200 $$", "CREATE FUNCTION", b"T")
+    scalar(wire, "pg_try_advisory_lock(52)", "252", 23, b"T")
+    wire.command("DROP FUNCTION public.pg_try_advisory_lock(integer)", "DROP FUNCTION", b"T")
+    scalar(wire, "pg_try_advisory_lock(55)", "t", 16, b"T")
+    wire.command("ROLLBACK TO SAVEPOINT original_function", "ROLLBACK", b"T")
+    scalar(wire, "pg_try_advisory_lock(52)", "152", 23, b"T")
+
+    # For equal signatures, the first schema wins. Check both the
+    # descriptor and value so a cached builtin cannot mask a stored call.
+    wire.command("CREATE FUNCTION public.abs(k integer) RETURNS text "
+                 "LANGUAGE SQL AS $$ SELECT 'user'::text $$", "CREATE FUNCTION", b"T")
+    for args, value in (("k bigint", 71), ("k integer, j integer", 72)):
+        wire.command(f"CREATE FUNCTION public.pg_try_advisory_lock({args}) RETURNS integer "
+                     f"LANGUAGE SQL AS $$ SELECT {value} $$", "CREATE FUNCTION", b"T")
+    scalar(wire, "abs(-7)", "7", 23, b"T")
+    scalar(wire, "pg_try_advisory_lock(56::bigint)", "t", 16, b"T")
+    scalar(wire, "pg_try_advisory_lock(56,1)", "t", 16, b"T")
+    wire.command("SET LOCAL search_path TO public, pg_catalog", "SET", b"T")
+    scalar(wire, "abs(-7)", "user", 25, b"T")
+    scalar(wire, "pg_try_advisory_lock(57::bigint)", "71", 23, b"T")
+    scalar(wire, "pg_try_advisory_lock(57,1)", "72", 23, b"T")
+    scalar(wire, "pg_catalog.abs(-7)", "7", 23, b"T")
+    scalar(wire, "pg_catalog.pg_try_advisory_lock(58)", "t", 16, b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+    scalar(wire, "pg_try_advisory_lock(59)", "t", 16)
+
+    # Session locks survive rollback. Probe after releasing the DDL lock,
+    # then check that each builtin ran exactly once and no user call locked.
+    for key in (52, 53, 54, 57, "57,1"):
+        available(peer, key, True)
+    for key in (51, 55, 56, "56,1", 58, 59):
+        available(peer, key, False)
+        scalar(wire, f"pg_advisory_unlock({key})", "t", 16)
+        available(peer, key, True)
+
+
 def describe(wire, peer):
     messages = wire.exchange(wire.parse("SELECT pg_advisory_lock(32)") +
                              wire.packet(b"D", b"S\0") + wire.packet(b"S"))
@@ -311,6 +361,7 @@ def main():
                 signatures(mode, peer)
                 unlock_warnings(mode)
                 effects(mode, peer)
+                overload_resolution(mode, peer)
                 anonymous_blocks(mode, peer)
                 boolean_effects(mode, peer)
             describe(wire, peer)
