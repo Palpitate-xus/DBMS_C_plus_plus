@@ -8,6 +8,18 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="fk-oid-20261226"></a>
+
+## 2026-12-26 · 整数外键引用对象编号
+
+[PostgreSQL 18.6 的类型转换表](https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_cast.dat#L103-L112)允许从整数隐式转换为 `oid`。[八字节整数的转换函数](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/int8.c#L1311-L1321)检查范围。[更新外键的检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L1386-L1405)还区分本事务写入的行和已提交的行。
+
+[SQLite](https://www.sqlite.org/foreignkeys.html#fk_basics)比较外键前按父列的类型偏好处理子值。[DuckDB 1.4](https://github.com/duckdb/duckdb/blob/v1.4.0/src/planner/binder/statement/bind_create_table.cpp#L471-L480)要求两端类型相同。本库按 PostgreSQL 的转换方向处理这三种整数。`6b45a41e` 在写入、验证已有行和查找引用时使用相同的编号。级联更新按子列类型写回。
+
+`CONS-02` 保持部分实现。此次覆盖普通表，未穷举分区、数组、自定义类型和所有跨类型比较。
+
+[转换规则](compatibility-contract.md#fk-oid-20261226) · [事务测试](test-report.md#fk-oid-20261226) · [性能](performance-report-2026-10-30.md#fk-oid-20261226)
+
 <a id="fk-parent-20261226"></a>
 
 ## 2026-12-26 · 外键列类型和父记录查找
@@ -16,7 +28,7 @@
 
 [PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L341-L399)查父表时会锁住引用的键。[SQLite](https://github.com/sqlite/sqlite/blob/master/src/fkey.c#L365-L420)用父键索引确认记录是否存在。[DuckDB](https://github.com/duckdb/duckdb/blob/v1.4.0/src/storage/data_table.cpp#L496-L551)分别检查已存储的数据和本事务的写入。本库在键锁等待结束后取得可见的数据版本，使用同一个版本核对索引候选行和表内记录。
 
-`CONS-02` 保持部分实现。扩展到 `oid` 后，PostgreSQL 还允许三种整数外键引用 `oid`，本库仍返回 `42804`。例如父键为 `4294967295` 时，PostgreSQL 接受 `smallint` 或 `integer` 的 `-1` 引用，但 `bigint` 的 `-1` 返回 `22003`。还需补齐这种转换、分区表和其他类型的行为。
+`CONS-02` 保持部分实现。当时发现的三种整数引用 `oid` 的差异[已在后续版本修正](#fk-oid-20261226)。分区表和其他类型仍需验证。
 
 [类型表](compatibility-contract.md#fk-parent-20261226) · [测试](test-report.md#fk-parent-20261226) · [性能](performance-report-2026-10-30.md#fk-parent-20261226)
 

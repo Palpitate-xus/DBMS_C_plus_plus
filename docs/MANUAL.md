@@ -154,6 +154,34 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="fk-oid-20261226"></a>
+
+## 用整数引用对象编号
+
+`oid` 是 PostgreSQL 的对象编号类型，取值从 0 到 4294967295。如果子表要用正整数表示整个范围，可以选 `bigint`。若已有数据把较大的编号存成负数，要先确认原列的类型。
+
+例如，下面的 `integer` 值 `-1` 引用编号 `4294967295`。父表编号减一后，子表的值随之变成 `-2`。
+
+```sql
+CREATE TABLE objects(id oid PRIMARY KEY);
+CREATE TABLE links(object_id integer REFERENCES objects(id) ON UPDATE CASCADE);
+INSERT INTO objects VALUES ('4294967295');
+INSERT INTO links VALUES (-1);
+UPDATE objects SET id='4294967294';
+SELECT object_id FROM links;
+```
+
+换用 `bigint` 时需要写出完整编号。在自动提交模式下逐条运行，第二条语句会返回 `22003`，最后的查询只返回 `4294967294`。
+
+```sql
+CREATE TABLE wide_links(object_id bigint REFERENCES objects(id));
+INSERT INTO wide_links VALUES (-2);
+INSERT INTO wide_links VALUES (4294967294);
+SELECT object_id FROM wide_links;
+```
+
+[三种整数的转换规则](compatibility-contract.md#fk-oid-20261226) · [测试结果](test-report.md#fk-oid-20261226)
+
 <a id="fk-parent-20261226"></a>
 
 ## 选择能引用商品编号的列类型
