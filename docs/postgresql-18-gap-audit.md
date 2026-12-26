@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="unique-catalog-20261226"></a>
+
+## 2026-12-26 · 从系统目录读取唯一约束
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/pg_constraint.c)给约束分配对象编号，用列号数组保存键的顺序。[SQLite](https://www.sqlite.org/pragma.html#pragma_index_list)可以区分由唯一约束产生的索引、主键索引和独立创建的索引。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/function/table/system/duckdb_constraints.cpp)根据约束种类和表结构列出参与约束的列。
+
+`b040663a` 保存约束编号和名称，查询时从所属表读取约束定义，用当前列信息还原列号。普通表中的独立唯一索引不计入约束。测试中五个唯一约束的名称和延迟检查属性全部匹配，六张表中两张的整个结果与 PostgreSQL 一致。缺少隐式索引编号、检查约束和非空约束等信息，`CAT-03`、`CONS-01`、`CONS-02` 仍为部分实现。
+
+[支持范围](compatibility-contract.md#unique-catalog-20261226) · [测试结果](test-report.md#unique-catalog-20261226) · [耗时](performance-report-2026-10-30.md#unique-catalog-20261226)
+
 <a id="constraint-names-20261226"></a>
 
 ## 2026-12-26 · 按名称查找约束和验证单列外键

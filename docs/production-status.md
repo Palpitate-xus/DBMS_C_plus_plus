@@ -6,7 +6,13 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#constraint-names-20261226)使用版本 `802f6a8e`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#unique-catalog-20261226)使用版本 `b040663a`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 查询唯一约束
+
+可以查询普通表的唯一约束名称、列顺序和检查时间。首次打开旧库会登记能从表结构确定的唯一约束。隐式唯一索引尚无独立的目录编号，依赖这些编号的工具仍可能漏掉索引。
+
+[查询示例](MANUAL.md#unique-catalog-20261226) · [测试结果](test-report.md#unique-catalog-20261226) · [读写耗时](performance-report-2026-10-30.md#unique-catalog-20261226)
 
 ## 2026-12-26 · 按名称管理唯一约束
 

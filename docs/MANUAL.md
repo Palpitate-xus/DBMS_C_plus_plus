@@ -154,6 +154,34 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="unique-catalog-20261226"></a>
+
+## 查询唯一约束
+
+想知道哪些列的值或组合不能重复，可以查询 `pg_constraint`，用 `contype='u'` 筛选唯一约束。
+
+```sql
+CREATE TABLE shops (
+    region int,
+    store int,
+    code int UNIQUE,
+    CONSTRAINT local_store UNIQUE (store, region) DEFERRABLE
+);
+SELECT conname, conkey, condeferrable, pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE conrelid='shops'::regclass::oid AND contype='u'
+ORDER BY conname;
+```
+
+| 名称 | 列号 | 可以延迟 | 定义 |
+| --- | --- | --- | --- |
+| `local_store` | `{2,1}` | `t` | `UNIQUE (store, region) DEFERRABLE` |
+| `shops_code_key` | `{3}` | `f` | `UNIQUE (code)` |
+
+`conkey` 按约束声明的顺序列出列号。这里 `store` 是表里的第二列，在联合唯一约束中排第一。`condeferrable` 说明能否延迟检查，`condeferred` 说明初始是否延迟。
+
+[支持范围和旧库升级](compatibility-contract.md#unique-catalog-20261226) · [协议和恢复测试](test-report.md#unique-catalog-20261226)
+
 <a id="constraint-names-20261226"></a>
 
 ## 按名称管理唯一约束
