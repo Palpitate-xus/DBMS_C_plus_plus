@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Verify physical column/item reads with checksum-valid private test pages."""
 import json
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import struct
@@ -9,6 +8,7 @@ import subprocess
 import time
 
 from compat import pg_diff_runner as runner
+from compat.sort_spill import expect_sort_spill
 from array_binary_result_protocol_e2e_test import binary_array
 from stored_composite_protocol_e2e_test import binary_field, binary_record, int4
 from variable_row_corruption_protocol_e2e_test import checksum
@@ -168,31 +168,13 @@ def main():
         plan = json.loads(sql(f'EXPLAIN (ANALYZE, FORMAT JSON) {statement}', 'EXPLAIN')[0][0])
         assert plan['plan']['children'][0]['nodeType'] == 'TypedSort', plan
         # TypedSort only exposes a spill flag for presorted input in EXPLAIN.
-        # Observe the private, unlinked sort file on this actual server.
-        def check_spill(operation, *args):
-            directory = Path('/proc') / str(server['process'].pid) / 'fd'
-            saw_spill = False
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                completed = pool.submit(operation, *args)
-                while not completed.done() and not saw_spill:
-                    for fd in directory.iterdir():
-                        try:
-                            path = str(fd.readlink())
-                        except FileNotFoundError:
-                            continue
-                        if runner.is_query_scratch_target(home, path) and path.endswith(' (deleted)'):
-                            saw_spill = True
-                            break
-                    if not saw_spill:
-                        time.sleep(.002)
-                completed.result()
-            assert saw_spill, 'sort did not spill under the configured budget'
-
-        check_spill(sql, statement, 'SELECT 128', [[str(k), label] for _, k, label in sorted(wanted)])
+        with expect_sort_spill(home):
+            sql(statement, 'SELECT 128', [[str(k), label] for _, k, label in sorted(wanted)])
         item_oid, array_oid = map(int, sql("SELECT 'demand_item'::regtype::oid,'demand_item[]'::regtype::oid", 'SELECT 1')[0])
         expected = [(int4(k), None if label is None else binary_array(item_oid, [
             binary_record((23, int4(k)), (25, label.encode()), (16, b'\x01'))])) for _, k, label in sorted(wanted)]
-        check_spill(binary, 'SELECT k,parts FROM demand_sort ORDER BY grp,k', expected, [23, array_oid])
+        with expect_sort_spill(home):
+            binary('SELECT k,parts FROM demand_sort ORDER BY grp,k', expected, [23, array_oid])
 
         fresh_item, fresh_array = map(int, sql("SELECT 'demand_fresh_item'::regtype::oid,"
                                              "'demand_fresh_item[]'::regtype::oid", 'SELECT 1')[0])

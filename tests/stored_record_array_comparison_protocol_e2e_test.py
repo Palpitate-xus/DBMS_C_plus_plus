@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Compare and sort named-record arrays by their declared fields, not display bytes."""
-from concurrent.futures import ThreadPoolExecutor
 import os
-from pathlib import Path
 import socket
 import sys
-import time
 
 from compat import pg_diff_runner as runner
+from compat.sort_spill import expect_sort_spill
 from stored_composite_protocol_e2e_test import record_text
 from stored_record_array_evolution_protocol_e2e_test import array_body, literal
 
@@ -148,24 +146,8 @@ def main():
         if reference:
             ids(sort, list(range(128, 0, -1)))
         else:
-            root = Path(server['dir']).resolve()
-            fds = Path('/proc') / str(server['process'].pid) / 'fd'
-            spilled = False
-            with ThreadPoolExecutor(max_workers=1) as worker:
-                complete = worker.submit(ids, sort, list(range(128, 0, -1)))
-                while not complete.done() and not spilled:
-                    for fd in fds.iterdir():
-                        try:
-                            path = str(fd.readlink())
-                        except FileNotFoundError:
-                            continue
-                        if runner.is_query_scratch_target(root, path) and path.endswith(' (deleted)'):
-                            spilled = True
-                            break
-                    if not spilled:
-                        time.sleep(.002)
-                complete.result()
-            assert spilled, 'typed array comparison did not survive an observed sort spill'
+            with expect_sort_spill(server['dir']):
+                ids(sort, list(range(128, 0, -1)))
         print(f'{count} checks passed for named record array comparisons and sorting.')
     finally:
         if server:
