@@ -2,13 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="fk-delete-columns-20261226"></a>
+
+## 2026-12-26 · 只清空或重置部分外键列
+
+`e343f737` 和 PostgreSQL 18.6 在受测场景中都能保留团队编号，只清空或重置负责人。列号顺序、重复列名、未提交事务恢复和无效列的错误码一致。错误消息的措辞有差异。指定列清单只适用于删除，更新父键时仍按整组外键处理。
+
+在 1,024 行子表上，删除父键并给匹配行的两列赋默认值，本库耗时从 83.306 毫秒降至 5.980 毫秒，PostgreSQL 为 1.019 毫秒。只重设其中一列时，本库为 6.143 毫秒，PostgreSQL 为 0.695 毫秒。
+
+[示例](MANUAL.md#fk-delete-columns-20261226) · [适用条件](compatibility-contract.md#fk-delete-columns-20261226) · [测试](test-report.md#fk-delete-columns-20261226) · [性能差距](performance-report-2026-10-30.md#fk-delete-columns-20261226)
+
 <a id="fk-default-20261226"></a>
 
 ## 2026-12-26 · 外键改用默认值
 
 旧版 `a4f4d226` 创建带 `ON DELETE SET DEFAULT` 的表会返回 `XX000`。`678fb233` 与 PostgreSQL 18.6 都能创建受测约束，目录中的删除和更新动作代码均为 `d`。测试还对照了自引用、复合键、按行调用序列、更换默认值和两个连接等待后的结果。
 
-一个仍然存在的差异是 `ON DELETE SET DEFAULT (y)`。PostgreSQL 可只改复合外键中的 `y`，本库拒绝该写法。两库均拒绝在 `ON UPDATE` 后指定这样的列清单。[支持范围](compatibility-contract.md#fk-default-20261226) · [测试结果](test-report.md#fk-default-20261226) · [耗时](performance-report-2026-10-30.md#fk-default-20261226)
+版本 `678fb233` 会拒绝 `ON DELETE SET DEFAULT (y)`，此后已[补上该功能](#fk-delete-columns-20261226)。两库均拒绝在 `ON UPDATE` 后指定这样的列清单。[支持范围](compatibility-contract.md#fk-default-20261226) · [测试结果](test-report.md#fk-default-20261226) · [耗时](performance-report-2026-10-30.md#fk-default-20261226)
 
 <a id="incoming-keys-20261226"></a>
 

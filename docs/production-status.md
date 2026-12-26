@@ -6,11 +6,15 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#fk-default-20261226)使用版本 `678fb233`。2,178 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#fk-delete-columns-20261226)使用版本 `e343f737`。2,178 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 保留复合外键中的部分列
+
+删除团队成员时可以保留任务所属团队，只清空负责人或将其改为默认值。已检查两支团队使用相同成员编号、删除失败后回滚和强制重启的结果。[使用示例](MANUAL.md#fk-delete-columns-20261226) · [性能对照](performance-report-2026-10-30.md#fk-delete-columns-20261226)
 
 ## 2026-12-26 · 使用外键列的默认值
 
-删除父行或修改父键时可以让子表改用列默认值。已经核对动作执行顺序、提交与回滚、并发和异常重启。暂不支持只给复合外键中的部分列赋默认值。[使用示例](MANUAL.md#fk-default-20261226) · [性能测试](performance-report-2026-10-30.md#fk-default-20261226)
+删除父行或修改父键时可以让子表改用列默认值。已经核对动作执行顺序、提交与回滚、并发和异常重启。[使用示例](MANUAL.md#fk-default-20261226) · [性能测试](performance-report-2026-10-30.md#fk-default-20261226)
 
 ## 2026-12-26 · 外键并发检查
 

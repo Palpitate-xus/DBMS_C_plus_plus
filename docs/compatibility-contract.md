@@ -2,15 +2,27 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="fk-delete-columns-20261226"></a>
+
+## 2026-12-26 · 指定删除时要改的外键列
+
+普通表的 `CREATE TABLE` 和 `ALTER TABLE ... ADD CONSTRAINT` 可以在 `ON DELETE SET NULL` 或 `ON DELETE SET DEFAULT` 后列出子表的外键列。数据库用全部键列查找关联行，只给指定列赋值。重复的列名保留第一次出现的位置。没指定的列不会调用默认值表达式。
+
+- 列不存在时返回 `42703`。列存在但不属于该外键时返回 `42P10`。`ON UPDATE` 后使用这类列清单会返回 `0A000`。
+- `pg_constraint.confdelsetcols` 返回按清单顺序排列的子表列号，类型为 `smallint[]`。省略清单时返回 SQL 空值。`pg_get_constraintdef` 会显示清单及改名后的列名。
+- 新版可以读取旧版表定义。只有显式列清单会写入扩展格式。旧版无法读取带有该扩展的表定义。需要退回旧版时应恢复升级前的备份。
+
+[示例](MANUAL.md#fk-delete-columns-20261226) · [检查范围](test-report.md#fk-delete-columns-20261226)
+
 <a id="fk-default-20261226"></a>
 
 ## 2026-12-26 · 外键的 SET DEFAULT
 
-普通表在 `CREATE TABLE` 和 `ALTER TABLE ... ADD CONSTRAINT` 中支持 `ON DELETE SET DEFAULT` 和 `ON UPDATE SET DEFAULT`。每个匹配行按当前列定义求默认值。复合外键的所有引用列一起赋值。列定义中写明的约束名称会保留，`pg_constraint` 对应动作代码为 `d`。
+普通表在 `CREATE TABLE` 和 `ALTER TABLE ... ADD CONSTRAINT` 中支持 `ON DELETE SET DEFAULT` 和 `ON UPDATE SET DEFAULT`。每个匹配行按当前列定义求默认值。不指定列清单时，复合外键的所有引用列一起赋值。列定义中写明的约束名称会保留，`pg_constraint` 对应动作代码为 `d`。
 
 默认值要满足列和外键约束。即时检查失败会撤销整条语句。可延迟的外键可以在提交前补齐新目标，但动作本身仍在原语句中执行。如果默认值仍指向刚删除的键，受测延迟约束也会立即拒绝删除。
 
-PostgreSQL 可以在 `ON DELETE SET DEFAULT` 后指定只改哪些列。本库目前对此返回 `0A000`，避免改动其余列。分区表、复杂触发器组合和所有默认表达式仍需单独验证。[示例](MANUAL.md#fk-default-20261226) · [测试范围](test-report.md#fk-default-20261226)
+删除时可以[指定要修改的列](#fk-delete-columns-20261226)。分区表、复杂触发器组合和所有默认表达式仍需单独验证。[示例](MANUAL.md#fk-default-20261226) · [测试范围](test-report.md#fk-default-20261226)
 
 <a id="incoming-keys-20261226"></a>
 

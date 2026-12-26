@@ -154,6 +154,41 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="fk-delete-columns-20261226"></a>
+
+## 删除团队成员时保留任务
+
+两支团队各有一名编号为 7 的成员。删除第一支团队的成员时，任务 10 需要重新分配，任务 20 仍由第二支团队的成员负责。
+
+```sql
+CREATE TABLE members (
+    team_id int,
+    member_id int,
+    PRIMARY KEY (team_id, member_id)
+);
+CREATE TABLE tasks (
+    id int PRIMARY KEY,
+    team_id int NOT NULL,
+    assignee int,
+    FOREIGN KEY (team_id, assignee)
+        REFERENCES members (team_id, member_id)
+        ON DELETE SET NULL (assignee)
+);
+INSERT INTO members VALUES (1, 7), (2, 7);
+INSERT INTO tasks VALUES (10, 1, 7), (20, 2, 7);
+DELETE FROM members WHERE team_id = 1 AND member_id = 7;
+SELECT id, team_id, assignee FROM tasks ORDER BY id;
+```
+
+| id | team_id | assignee |
+| ---: | ---: | ---: |
+| 10 | 1 | NULL |
+| 20 | 2 | 7 |
+
+如果每支团队都有一个编号为 0 的接收人，可以把列定义改为 `assignee int DEFAULT 0`，并使用 `ON DELETE SET DEFAULT (assignee)`。如果对应团队没有该成员，示例中的即时约束会让整条删除语句失败。省略列清单会同时修改团队编号，可能违反 `NOT NULL`。
+
+[外键限制与升级说明](compatibility-contract.md#fk-delete-columns-20261226) · [测试结果](test-report.md#fk-delete-columns-20261226)
+
 <a id="fk-default-20261226"></a>
 
 ## 删除商品分类时保留商品

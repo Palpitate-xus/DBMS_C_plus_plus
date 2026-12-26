@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="fk-delete-columns-20261226"></a>
+
+## 2026-12-26 · 复合外键的删除动作
+
+[PostgreSQL 18.6 的约束检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/tablecmds.c#L10005-L10070)要求指定的列属于外键。[执行删除动作](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L1183-L1205)时，查找子行和选择赋值列是两个步骤。[系统目录](https://www.postgresql.org/docs/18/catalog-pg-constraint.html)用 `confdelsetcols` 保存列号。[SQLite 的外键说明](https://www.sqlite.org/foreignkeys.html#fk_actions)介绍了整组列置空和取默认值的行为。[DuckDB 的存储实现](https://github.com/duckdb/duckdb/blob/main/src/storage/data_table.cpp#L823-L953)分别处理插入和删除时的外键检查。
+
+本库按完整旧键匹配子行。对符合条件的复合整数键，先对旧键排序，再按页读取可见行并查找匹配项。处理后重新检查是否还有行指向已删除的键。分区外键、复杂循环引用和完整的约束目录仍有缺口。`CONS-02` 和 `CAT-03` 继续列为部分实现。
+
+[测试结果](test-report.md#fk-delete-columns-20261226) · [耗时对照](performance-report-2026-10-30.md#fk-delete-columns-20261226)
+
 <a id="fk-default-20261226"></a>
 
 ## 2026-12-26 · 删除或改键时使用列默认值
@@ -16,7 +26,7 @@
 
 本库在父表改动完成后按旧键查找仍然匹配的子行，逐行计算默认值并检查结果。对普通表的单列整数键，在索引无法证明有匹配行时仍核对实际行，同一页的行可复用事务状态读取结果。串行化事务保留原有读取跟踪。
 
-`CONS-02` 仍为部分实现。删除时指定部分引用列、分区外键和更复杂的循环引用仍需补齐。[并发与重启](test-report.md#fk-default-20261226) · [耗时对照](performance-report-2026-10-30.md#fk-default-20261226)
+`CONS-02` 仍为部分实现。删除时指定部分引用列的功能已在[后续版本](#fk-delete-columns-20261226)补上。分区外键和更复杂的循环引用仍需补齐。[并发与重启](test-report.md#fk-default-20261226) · [耗时对照](performance-report-2026-10-30.md#fk-default-20261226)
 
 <a id="incoming-keys-20261226"></a>
 
