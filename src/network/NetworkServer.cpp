@@ -9933,6 +9933,17 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             result.notices.clear();
             const auto sendExecuteRows = [&](const std::vector<PgColumnDescription>& columns,
                                              size_t first, size_t count) {
+                // Prepare the portal's output functions on the first row,
+                // including NULL fields. The lower-level packet encoder
+                // keeps its existing bool failure contract for other users.
+                if (count) {
+                    for (const auto& column : columns) {
+                        if (column.formatCode == 0 || column.formatCode == 1) continue;
+                        sendExtendedProtocolError("22023", "unsupported format code: " +
+                                                  std::to_string(column.formatCode));
+                        return false;
+                    }
+                }
                 PostgresProtocol::DataRowBatch batch(protocol, columns);
                 bool sent = true;
                 try {
@@ -10010,11 +10021,23 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                                              : std::min(remaining, static_cast<size_t>(maxRows));
                 if (!sendExecuteRows(columns, portalState.rowOffset, batchSize)) continue;
                 portalState.rowOffset += batchSize;
-                if (portalState.rowOffset < result.rows.size()) {
+                // Exhausting the receiver quota is not an EOF probe. When
+                // exactly maxRows were sent the next Execute observes EOF.
+                if (maxRows > 0 && batchSize == static_cast<size_t>(maxRows)) {
                     protocol.sendPortalSuspended();
                 } else {
                     portalState.completed = true;
-                    protocol.sendCommandComplete(result.commandTag);
+                    // Row-bearing commands report this Execute's count.
+                    // Preserve static utility tags and the INSERT OID.
+                    const auto& tag = result.commandTag;
+                    if (batchSize != result.rows.size() &&
+                        (tag.rfind("SELECT ", 0) == 0 || tag.rfind("INSERT 0 ", 0) == 0 ||
+                         tag.rfind("UPDATE ", 0) == 0 || tag.rfind("DELETE ", 0) == 0 ||
+                         tag.rfind("MERGE ", 0) == 0 || tag.rfind("FETCH ", 0) == 0))
+                        protocol.sendCommandComplete(tag.substr(0, tag.rfind(' ') + 1) +
+                                                     std::to_string(batchSize));
+                    else
+                        protocol.sendCommandComplete(tag);
                 }
             } else {
                 portalState.completed = true;

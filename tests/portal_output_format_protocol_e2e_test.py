@@ -39,7 +39,21 @@ def main():
         for fmt in (0, 1):
             run("SELECT nextval('fmt_seq') FROM fmt_source", fmt, b"12TDDCZ")
         w.query("SELECT currval('fmt_seq')", rows=[("6",)])
-        print("Portal result formats, empty results and sequence effects passed")
+        # Each Execute reports its own count, including after exhaustion.
+        for sql, limits, kinds, tags in (
+            ("SELECT 1", (1, 1), b"12TDsCZ", ["SELECT 0"]),
+            ("SELECT 1", (2, 0), b"12TDCCZ", ["SELECT 1", "SELECT 0"]),
+            ("VALUES (1),(2)", (1, 1, 1), b"12TDsDsCZ", ["SELECT 0"]),
+            ("SELECT n FROM fmt_source ORDER BY n", (1, 0), b"12TDsDCZ", ["SELECT 1"]),
+            ("INSERT INTO fmt_source VALUES (3),(4) RETURNING n",
+             (1, 0), b"12TDsDCZ", ["INSERT 0 1"]),
+        ):
+            requests = b"".join(w.packet(b"E", b"\0" + struct.pack("!I", n)) for n in limits)
+            frames = w.exchange(w.parse(sql) + w.bind() + w.describe_portal() + requests + w.packet(b"S"))
+            assert b"".join(k for k, _ in frames) == kinds, (sql, frames)
+            assert [p for k, p in frames if k == b"C"] == [t.encode() + b"\0" for t in tags], frames
+        w.query("SELECT n FROM fmt_source ORDER BY n", rows=[("1",), ("2",), ("3",), ("4",)], tag="SELECT 4")
+        print("Portal result formats, paging, empty results and sequence effects passed")
     finally:
         review.close()
 

@@ -607,11 +607,14 @@ def extended_query_portal_pagination(sock):
     assert data_row_values(first_batch) == [[b"1"]], first_batch
     assert not any(kind == b"C" for kind, _ in first_batch), first_batch
 
-    sock.sendall(typed(b"E", b"paged\0" + struct.pack("!I", 1)) + typed(b"S"))
+    # PostgreSQL suspends on the exact boundary as well. An additional
+    # Execute is needed to see the end, and it returns zero new rows.
+    page = typed(b"E", b"paged\0" + struct.pack("!I", 1))
+    sock.sendall(page + page + typed(b"S"))
     second_batch = read_until_ready(sock)
     assert data_row_values(second_batch) == [[b"3"]], second_batch
-    assert not any(kind == b"s" for kind, _ in second_batch), second_batch
-    assert any(kind == b"C" for kind, _ in second_batch), second_batch
+    assert [kind for kind, _ in second_batch] == [b"D", b"s", b"C", b"Z"], second_batch
+    assert second_batch[1:3] == [(b"s", b""), (b"C", b"SELECT 0\0")], second_batch
 
     sock.sendall(typed(b"E", b"paged\0" + struct.pack("!I", 1)) + typed(b"S"))
     messages = read_until_ready(sock)
