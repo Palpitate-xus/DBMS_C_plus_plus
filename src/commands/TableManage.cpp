@@ -17103,19 +17103,58 @@ struct StoredUniqueIntegerKey {
     int64_t value;
 };
 
-std::optional<StoredUniqueIntegerKey> storedUniqueIntegerKey(const TableSchema& table,
-        const std::vector<size_t>& columns, const std::vector<std::string>& values) {
-    if (table.formatVersion != DATA_FILE_FORMAT_VERSION || columns.size() != 1) return std::nullopt;
-    const auto index = columns.front();
+std::optional<StoredUniqueIntegerKey> storedUniqueIntegerField(const TableSchema& table,
+        size_t index, const std::string& input) {
+    if (table.formatVersion != DATA_FILE_FORMAT_VERSION) return std::nullopt;
     const auto& column = table.cols[index];
     if (column.isArray || column.isUnsigned || column.generatedKind == 'v' ||
         !isIntegerStorageType(column.dataType) || !columnUsesBinaryCollation(column)) return std::nullopt;
     const auto field = storedSignedIntegerField(table, index,
         ExprHelper::canonicalResultTypeName(column.dataType));
     if (!field) return std::nullopt;
-    const auto value = parseStoredInteger(values.front());
+    const auto value = parseStoredInteger(input);
     if (!value) return std::nullopt;
     return StoredUniqueIntegerKey{*field, *value};
+}
+
+std::optional<StoredUniqueIntegerKey> storedUniqueIntegerKey(const TableSchema& table,
+        const std::vector<size_t>& columns, const std::vector<std::string>& values) {
+    if (columns.size() != 1) return std::nullopt;
+    return storedUniqueIntegerField(table, columns.front(), values.front());
+}
+
+struct InsertIntegerUniqueKey {
+    std::vector<size_t> columns;
+    std::vector<std::string> values;
+    std::vector<StoredUniqueIntegerKey> fields;
+    LockManager::RowLockCheckpoint checkpoint;
+};
+
+// Only disprove conflicts here. A possible match (including a row being
+// deleted) must still pass through the ordinary wait and MVCC recheck.
+size_t uniqueConflictFreePrefix(const TableSchema& table, const std::vector<InsertIntegerUniqueKey>& keys,
+        size_t count, const char* data, size_t length) {
+    if (!scanPayloadMatchesTuple(table, data, length, g_scanHeapTuple)) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& key = keys[i];
+        bool matches = true;
+        for (size_t j = 0; j < key.columns.size(); ++j) {
+            const auto column = key.columns[j];
+            if (table.cols[column].isNull && dbms::isNull(g_scanHeapTuple, column)) {
+                matches = false;
+                break;
+            }
+            const auto& field = key.fields[j];
+            const auto value = field.field.read({data, length});
+            if (!value) return i;
+            if (*value != field.value) {
+                matches = false;
+                break;
+            }
+        }
+        if (matches) return i;
+    }
+    return count;
 }
 
 struct UniqueConflictVersion {
@@ -37086,6 +37125,70 @@ DBStatus StorageEngine::insertInternal(
             }
         }
 
+        // Lock immediate integer keys in declaration order before taking one
+        // fresh visibility snapshot. Never wait for a later key before proving
+        // that all earlier keys are conflict-free.
+        std::vector<InsertIntegerUniqueKey> pending;
+        const auto flushUniqueKeys = [&]() -> DBStatus {
+            size_t locked = 0;
+            if (pending.size() > 1) {
+                for (auto& key : pending) {
+                    checkForQueryInterrupt();
+                    const auto status = lockConstraintKey(lockManager_, tbl, key.columns,
+                        [&](size_t i) -> const std::string& { return key.values[i]; },
+                        true, true, &key.checkpoint);
+                    if (status != DBStatus::OK) break;
+                    ++locked;
+                }
+            }
+            size_t clear = locked;
+            if (locked) {
+                const auto view = foreignKeyReadView();
+                ReadView autocommitView, commandInternalView;
+                const auto* scanView = prepareRowScanView(dbname, tablename, &view, false,
+                    autocommitView, commandInternalView);
+                noteScanSiread(dbname, tablename);
+                auto* heap = getPageAllocator(dbname, tablename);
+                if (!heap || !scanVisibleUniqueHeap(lockManager_, *heap, dbname, tablename, tbl, *scanView,
+                        [&](int64_t rid) { noteScanSiread(dbname, tablename, rid); },
+                        [&](uint32_t, uint16_t, const char* data, size_t length) {
+                            if (clear) clear = uniqueConflictFreePrefix(tbl, pending, clear, data, length);
+                        })) return DBStatus::IO_ERROR;
+            }
+            // Keep the proven prefix locked until transaction end. Release
+            // speculative locks in reverse order, preserving prior ownership
+            // even when several declarations address the same lock resource.
+            for (size_t i = locked; i > clear; --i)
+                if (!lockManager_.restoreRowLock(pending[i - 1].checkpoint)) return DBStatus::LOCK_CONFLICT;
+            for (size_t i = clear; i < pending.size(); ++i) {
+                const auto status = checkUniqueKey(pending[i].columns, pending[i].values);
+                if (status != DBStatus::OK) return status;
+            }
+            pending.clear();
+            return DBStatus::OK;
+        };
+        const bool combineKeys = canReleaseInsertRelation && holdsInsertRelationLock &&
+            tbl.partitionType == TableSchema::PartitionType::None &&
+            (tbl.uniqueConstraints.size() > 1 ||
+             tbl.uniqueConstraints.size() + std::count_if(tbl.cols.begin(), tbl.cols.end(),
+                [](const Column& column) { return column.isUnique; }) > 1);
+        const auto validateUnique = [&](const std::vector<size_t>& columns,
+                                        std::vector<std::string> values) -> DBStatus {
+            if (!combineKeys) return checkUniqueKey(columns, values);
+            std::vector<StoredUniqueIntegerKey> fields;
+            fields.reserve(columns.size());
+            for (size_t i = 0; i < columns.size(); ++i) {
+                const auto field = storedUniqueIntegerField(tbl, columns[i], values[i]);
+                if (!field) {
+                    const auto status = flushUniqueKeys();
+                    return status == DBStatus::OK ? checkUniqueKey(columns, values) : status;
+                }
+                fields.push_back(*field);
+            }
+            pending.push_back({columns, std::move(values), std::move(fields), {}});
+            return DBStatus::OK;
+        };
+
         // Deferrable declarations still queue their final key for the
         // corresponding statement or transaction boundary.
         for (size_t i = 0; i < tbl.len(); ++i) {
@@ -37099,7 +37202,7 @@ DBStatus StorageEngine::insertInternal(
             const std::string constraintName = tablename + "_" + col.dataName + "_key";
             if (scheduleUnique(constraintName, i)) continue;
             if (isConflictKey({i})) continue;
-            const auto status = checkUniqueKey({i}, {value->second});
+            const auto status = validateUnique({i}, {value->second});
             if (status != DBStatus::OK) return status;
         }
 
@@ -37133,9 +37236,10 @@ DBStatus StorageEngine::insertInternal(
             if (containsNull || scheduleUnique(constraintName, columns.front())) continue;
             if (isConflictKey(columns)) continue;
 
-            const auto status = checkUniqueKey(columns, compositeKey);
+            const auto status = validateUnique(columns, std::move(compositeKey));
             if (status != DBStatus::OK) return status;
         }
+        if (const auto status = flushUniqueKeys(); status != DBStatus::OK) return status;
 
         const auto validateStandaloneUniqueIndex = [&]
             (const std::vector<size_t>& columns, const std::string& predicate) -> DBStatus {

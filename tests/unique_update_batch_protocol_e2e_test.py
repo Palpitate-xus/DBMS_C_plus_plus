@@ -297,6 +297,61 @@ def check_concurrent_immediate_unique_keys(client, runner, writer_sock, reader_s
     writer("SELECT k FROM immediate_shift ORDER BY id", "SELECT 3", (("0",), ("1",), ("2",)))
 
 
+def check_multiple_insert_keys(w, peer):
+    from incoming_foreign_key_lock_protocol_e2e_test import wait_then
+
+    w.command("CREATE TABLE grouped_u(id int PRIMARY KEY, a smallint UNIQUE, pad text, b bigint, c int, "
+              "d int, e int, CONSTRAINT b_key UNIQUE(b), CONSTRAINT cd_key UNIQUE(c,d), "
+              "CONSTRAINT e_key UNIQUE(e))", "CREATE TABLE")
+    put = "INSERT INTO grouped_u(id,a,b,c,d,e) VALUES "
+    w.command("INSERT INTO grouped_u VALUES (1,-32768,repeat('p',5000),-9223372036854775808,1,2,3)", "INSERT 0 1")
+    for values in ("2,-32768,1,1,3,5", "2,32767,-9223372036854775808,1,3,5",
+                   "2,32767,1,1,2,5", "2,32767,1,1,3,3"):
+        w.query(put + "(" + values + ")", tag=None, state="23505")
+    w.command(put + "(2,32767,9223372036854775807,1,3,5),(3,NULL,NULL,1,NULL,6),"
+              "(4,NULL,NULL,1,NULL,7)", "INSERT 0 3")
+    w.query(put + "(5,1,1,5,1,8),(6,2,2,5,1,9)", tag=None, state="23505")
+    w.query("SELECT id FROM grouped_u ORDER BY id", rows=[("1",), ("2",), ("3",), ("4",)], tag="SELECT 4")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command(put + "(5,1,1,5,1,8)", "INSERT 0 1", b"T")
+    w.command("SAVEPOINT keep", "SAVEPOINT", b"T")
+    w.query(put + "(6,2,2,5,1,9)", state="23505", tag=None, ready=b"E")
+    w.command("ROLLBACK TO keep", "ROLLBACK", b"T")
+    w.command("COMMIT", "COMMIT")
+
+    # A duplicate on an earlier key must not wait on an unrelated later key.
+    peer.command("SET lock_timeout='500ms'", "SET")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command(put + "(6,2,2,6,2,9)", "INSERT 0 1", b"T")
+    peer.query(put + "(7,1,3,7,3,9)", tag=None, state="23505")
+    peer.query(put + "(7,3,3,7,3,9)", tag=None, state="55P03")
+    peer.command("SET lock_timeout='5s'", "SET")
+    wait_then(w, peer, put + "(7,3,3,7,3,9)", "ROLLBACK", tag="INSERT 0 1")
+
+    # The conflicting version may disappear, or become visible again.
+    for action, result in (("ROLLBACK", {"state": "23505"}), ("COMMIT", {"tag": "INSERT 0 1"})):
+        w.command("BEGIN", "BEGIN", b"T")
+        w.command("DELETE FROM grouped_u WHERE id=5", "DELETE 1", b"T")
+        wait_then(w, peer, put + "(8,4,4,5,1,10)", action, **result)
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command(put + "(9,5,5,9,4,11)", "INSERT 0 1", b"T")
+    wait_then(w, peer, put + "(10,6,6,9,4,12)", "COMMIT", state="23505")
+    w.query("SELECT id FROM grouped_u ORDER BY id", tag="SELECT 7",
+            rows=[("1",), ("2",), ("3",), ("4",), ("7",), ("8",), ("9",)])
+    peer.command("RESET lock_timeout", "RESET")
+
+    # Check the boundaries between integer groups, text and deferred checks.
+    w.command("CREATE TABLE mixed_u(a int UNIQUE,b int UNIQUE,t text UNIQUE,c int UNIQUE,d int UNIQUE,"
+              "e int CONSTRAINT later UNIQUE DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE")
+    w.command("INSERT INTO mixed_u VALUES (1,1,'x',1,1,1)", "INSERT 0 1")
+    for values in ("2,1,'y',2,2,2", "2,2,'x',2,2,2", "2,2,'y',2,1,2"):
+        w.query("INSERT INTO mixed_u VALUES (" + values + ")", tag=None, state="23505")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO mixed_u VALUES (2,2,'y',2,2,1)", "INSERT 0 1", b"T")
+    w.query("COMMIT", tag=None, state="23505")
+    w.query("SELECT t FROM mixed_u", rows=[("x",)])
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
@@ -409,6 +464,7 @@ def main():
             client.startup(peer, "alice", "info")
             check_concurrent_key_reuse(client, runner, sock, peer)
             check_concurrent_immediate_unique_keys(client, runner, sock, peer)
+            check_multiple_insert_keys(Wire(client, sock), Wire(client, peer))
         print("[UNIQUE UPDATE BATCH PROTOCOL E2E] passed")
     finally:
         runner.stop_ours(server)
