@@ -488,7 +488,13 @@ static void test_int_math() {
     assert(callFn(eval, "factorial", {I(21)}).value ==
            "51090942171709440000");
     expectOutOfRange("factorial", {I(-1)});
-    expectOutOfRange("factorial", {I(450)});
+    // 450! exceeds a declared NUMERIC(1000) but fits an unconstrained
+    // result. The signature test independently compares every digit.
+    const auto wide = callFn(eval, "factorial", {I(450)});
+    assert(!wide.isNull && wide.typeName == "numeric" && wide.value.size() == 1001);
+    assert(wide.value.substr(0, 24) == "173336873311263265934471");
+    assert(wide.value.find_last_not_of('0') == 889);
+    expectOutOfRange("factorial", {I(32178)});
     std::cout << "[MATHFN] gcd/lcm/div/factorial OK" << std::endl;
 }
 
