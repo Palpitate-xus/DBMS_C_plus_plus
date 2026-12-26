@@ -30,6 +30,11 @@ def main():
         assert state == expected_state, (sql, rows, state, message)
 
     try:
+        missing = "path_guard_missing"
+        expect(f"ALTER DATABASE {missing} RENAME TO {valid};", "3D000")
+        expect(f"ALTER DATABASE {missing} OWNER TO postgres;", "3D000")
+        expect(f"ALTER DATABASE {missing} RESET ALL;", "3D000")
+        assert not (data_dir / missing).exists()
         expect("CREATE DATABASE " + valid + ";", None)
         (data_dir / ordinary).mkdir()
         sentinel = data_dir / ordinary / "keep.txt"
@@ -37,6 +42,19 @@ def main():
         expect("DROP DATABASE " + ordinary + ";", "3D000")
         expect("CREATE DATABASE " + ordinary + ";", "42P04")
         assert sentinel.read_text() == "unrelated data"
+
+        # A reserved backup directory can contain a valid table list.
+        # Even if its marker is a broken link, no database DDL owns it.
+        backup = "path_guard_backup"
+        marker = data_dir / backup / ".dbms_physical_backup"
+        marker.parent.mkdir()
+        (marker.parent / "tlist.lst").write_text("")
+        marker.symlink_to("missing_target")
+        expect(f"ALTER DATABASE {backup} RENAME TO path_guard_moved;", "3D000")
+        expect(f"DROP DATABASE {backup};", "3D000")
+        expect(f"CREATE DATABASE {backup};", "42P04")
+        assert marker.is_symlink() and (marker.parent / "tlist.lst").is_file()
+        assert not (data_dir / "path_guard_moved").exists()
 
         (data_dir / alias).symlink_to(valid, target_is_directory=True)
         expect("DROP DATABASE " + alias + ";", "3D000")

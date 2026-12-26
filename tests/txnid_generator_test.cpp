@@ -1,6 +1,7 @@
 // test_sources: src/transaction/TxnIdGenerator.cpp
 
 #include "transaction/TxnIdGenerator.h"
+#include "common/DbError.h"
 
 #include <cassert>
 #include <cstdint>
@@ -93,7 +94,13 @@ int childMode(const std::string& mode) {
             ? 0 : 1;
     }
     if (mode == "invalid") {
-        return generator.nextTxId() == 0 ? 0 : 1;
+        try {
+            (void)generator.maxCommittedTxId();
+            return 1;
+        } catch (const dbms::DbError& error) {
+            if (error.sqlState() != "58030") return 1;
+        }
+        return generator.nextTxId() == 0 && !generator.advancePast(100) ? 0 : 1;
     }
     if (mode == "exhausted") {
         return generator.nextTxId() == 0 ? 0 : 1;
@@ -174,6 +181,23 @@ int main(int argc, char** argv) {
     const fs::path badChecksum = makeCase(base, "bad_checksum");
     writeCurrentState(badChecksum / ".txnid", 5, 4, true);
     assert(runChild(executable, badChecksum, "invalid"));
+
+    // Neither a new allocator nor an existing counter may silently
+    // redirect state, treat a dangling link as a new cluster or use a
+    // non-regular coordination file. Keep the linked target untouched.
+    for (const auto& name : {".txnid", ".txnid.lock"}) {
+        auto link = makeCase(base, std::string(name) + "_redirect");
+        fs::create_symlink("other", link / name);
+        assert(runChild(executable, link, "invalid"));
+        assert(fs::is_symlink(link / name) && !fs::exists(link / "other"));
+        writeLegacyState(link / "other", 42, 40);
+        assert(runChild(executable, link, "invalid"));
+        assert(fs::is_symlink(link / name) && fs::file_size(link / "other") == 16);
+        auto pipe = makeCase(base, std::string(name) + "_fifo");
+        assert(::mkfifo((pipe / name).c_str(), 0600) == 0);
+        assert(runChild(executable, pipe, "invalid"));
+        assert(fs::is_fifo(pipe / name));
+    }
 
     const fs::path exhausted = makeCase(base, "exhausted");
     writeCurrentState(exhausted / ".txnid",

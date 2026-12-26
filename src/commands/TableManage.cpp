@@ -22484,18 +22484,13 @@ bool StorageEngine::databaseExists(const std::string& dbname) const {
     if (dbname.empty() || !validStoredIdentifier(dbname, MAX_TABLE_NAME_LEN)) return false;
     // Existence is a name-generation check, not table/catalog access. In
     // particular, checking a deferred transaction must not promote it.
-    const auto path = std::filesystem::path(dbname);
-    std::error_code ec;
-    if (std::filesystem::is_symlink(path, ec) || ec ||
-        !std::filesystem::is_directory(path, ec) || ec) {
+    // Inspect each entry once without following a link. In particular a
+    // dangling backup marker still identifies a reserved directory.
+    struct stat entry{};
+    if (::lstat(dbname.c_str(), &entry) != 0 || !S_ISDIR(entry.st_mode)) return false;
+    if (::lstat((dbname + "/tlist.lst").c_str(), &entry) != 0 || !S_ISREG(entry.st_mode))
         return false;
-    }
-    const auto list = path / "tlist.lst";
-    if (std::filesystem::is_symlink(list, ec) || ec ||
-        !std::filesystem::is_regular_file(list, ec) || ec) {
-        return false;
-    }
-    return !std::filesystem::exists(path / kPhysicalBackupMarker, ec) && !ec;
+    return ::lstat((dbname + "/" + kPhysicalBackupMarker).c_str(), &entry) != 0 && errno == ENOENT;
 }
 
 std::vector<std::string> StorageEngine::getDatabaseNames() const {
@@ -66801,15 +66796,42 @@ DatabaseTransactionLockRegistry& databaseTransactionLockRegistry() {
     return *registry;
 }
 
+// A name must keep the same lock while CREATE, DROP or RENAME changes
+// whether the last path component exists. weakly_canonical("db") alone
+// can return a relative path before creation and an absolute one after it.
+std::string databaseLockName(const std::string& dbname) {
+    // Preserve the unnamed catalog lock. absolute("") can throw.
+    if (dbname.empty()) return {};
+#if defined(__linux__)
+    // getcwd already resolves the physical parent. For an ordinary child
+    // only the leaf can be a symlink. Recheck it on every lookup so a
+    // different cwd or replacement directory never reuses a stale mapping.
+    if (validStoredIdentifier(dbname, MAX_TABLE_NAME_LEN)) {
+        char parent[1024];
+        struct stat entry{};
+        if (::getcwd(parent, sizeof(parent)) && parent[0] == '/' &&
+            (::lstat(dbname.c_str(), &entry) == 0 ? !S_ISLNK(entry.st_mode) : errno == ENOENT)) {
+            std::string key(parent);
+            if (key.back() != '/') key += '/';
+            key += dbname;
+            return key;
+        }
+    }
+#endif
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const auto absolute = fs::absolute(dbname);
+    auto path = fs::weakly_canonical(absolute, error);
+    if (error) path = absolute.lexically_normal();
+    if (!path.has_filename() && path.has_relative_path()) path = path.parent_path();
+    return path.string();
+}
+
 std::shared_ptr<std::shared_mutex> databaseTxnLockFor(const std::string& dbname) {
     auto& registry = databaseTransactionLockRegistry();
-    // Namespace/physical snapshots must share their owner for lexical aliases
-    // of the same database, not only identical caller strings.
-    std::error_code error;
-    auto canonical = std::filesystem::weakly_canonical(dbname, error);
-    if (error) canonical = std::filesystem::absolute(dbname).lexically_normal();
+    const auto key = databaseLockName(dbname);
     std::lock_guard<std::mutex> guard(registry.mutex);
-    auto& lock = registry.locks[canonical.string()];
+    auto& lock = registry.locks[key];
     if (!lock) lock = std::make_shared<std::shared_mutex>();
     return lock;
 }

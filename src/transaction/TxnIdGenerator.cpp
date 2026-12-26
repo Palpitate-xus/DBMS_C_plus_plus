@@ -4,13 +4,13 @@
 
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
+#include <string_view>
 #include <limits>
 #include <string>
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace dbms {
@@ -32,8 +32,14 @@ class CounterFileLock {
 public:
     explicit CounterFileLock(const std::string& statePath) {
         const std::string path = statePath + ".lock";
-        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
         if (fd_ < 0) return;
+        struct stat info{};
+        if (::fstat(fd_, &info) != 0 || !S_ISREG(info.st_mode)) {
+            ::close(fd_);
+            fd_ = -1;
+            return;
+        }
         while (::flock(fd_, LOCK_EX) != 0) {
             if (errno == EINTR) continue;
             ::close(fd_);
@@ -69,7 +75,7 @@ void append(std::string& bytes, const T& value) {
 }
 
 template <typename T>
-bool extract(const std::string& bytes, size_t& offset, T& value) {
+bool extract(std::string_view bytes, size_t& offset, T& value) {
     if (offset > bytes.size() || bytes.size() - offset < sizeof(value)) return false;
     std::memcpy(&value, bytes.data() + offset, sizeof(value));
     offset += sizeof(value);
@@ -89,19 +95,33 @@ TxnIdGenerator::TxnIdGenerator() {
 }
 
 bool TxnIdGenerator::load() {
-    std::error_code ec;
-    if (!std::filesystem::exists(persistPath_, ec))
-        return !ec && nextTxId_ == 1 && maxCommitted_ == 0;
-    const uintmax_t fileSize = std::filesystem::file_size(persistPath_, ec);
-    if (ec || (fileSize != kLegacyStateSize && fileSize != kStateSize)) return false;
+    // A different process can publish a new counter between snapshots.
+    // Reopen it under the counter lock, then validate and read the same
+    // file descriptor. Never treat a dangling link as an unused counter.
+    const int fd = ::open(persistPath_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT && nextTxId_ == 1 && maxCommitted_ == 0;
+    struct CloseFile {
+        int fd;
+        ~CloseFile() { ::close(fd); }
+    } closeFile{fd};
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        (info.st_size != kLegacyStateSize && info.st_size != kStateSize)) return false;
 
-    std::ifstream ifs(persistPath_, std::ios::binary);
-    if (!ifs) return false;
-    std::string bytes(static_cast<size_t>(fileSize), '\0');
-    if (!ifs.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
-        ifs.peek() != std::char_traits<char>::eof()) {
-        return false;
+    // Reserve one extra byte to reject trailing data. Short reads must
+    // not allow a damaged current record to be decoded as a legacy one.
+    char buffer[kStateSize + 1];
+    const auto size = static_cast<size_t>(info.st_size);
+    size_t used = 0;
+    while (used < sizeof(buffer)) {
+        const ssize_t n = ::read(fd, buffer + used, sizeof(buffer) - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return false;
+        if (!n) break;
+        used += static_cast<size_t>(n);
     }
+    if (used != size) return false;
+    const std::string_view bytes(buffer, used);
 
     uint64_t parsedNext = 0;
     uint64_t parsedHighWater = 0;

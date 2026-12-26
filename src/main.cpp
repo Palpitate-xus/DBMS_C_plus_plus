@@ -17994,7 +17994,8 @@ static bool handleAlterDatabase(const string& sql, Session& s) {
     }
     string dbname = tokens[0];
     if (!g_engine.databaseExists(dbname)) {
-        cout << "Database " << dbname << " not exist" << endl;
+        cout << "ERROR: database \"" << dbname
+             << "\" does not exist (SQLSTATE 3D000)" << endl;
         return true;
     }
 
