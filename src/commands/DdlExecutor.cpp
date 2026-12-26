@@ -10049,7 +10049,7 @@ bool DdlExecutor::executeDropTable(const DropStmt* stmt, Session& s) {
     if (!stmt->ifExists) {
         for (const auto& target : targets)
             if (!target.initiallyPresent && !g_engine.viewExists(s.currentDB, target.physical))
-                throw DbError("42P01", "table \"" + target.logical + "\" does not exist");
+                return rejectDdlCommand("42P01", "table \"" + target.logical + "\" does not exist");
     }
     orderInheritedDrops(s, stmt->cascade, targets, seen);
     std::set<std::string> existing;
