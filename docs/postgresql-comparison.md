@@ -2,6 +2,18 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="xact-tail-20261226"></a>
+
+## 2026-12-26 · 提交和回滚时读取事务状态
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/transam/clog.c) 按页管理事务状态，每个事务用两位表示。[SQLite](https://www.sqlite.org/atomiccommit.html) 说明了回滚日志和数据库文件的同步顺序，[DuckDB](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions) 讨论了同步预写日志对事务耗时的影响。
+
+本库仍会持锁合并修改，同步临时文件，替换原文件并同步目录。`b6155dae` 利用 [Linux 的 SEEK_DATA](https://man7.org/linux/man-pages/man2/lseek.2.html) 确认文件末尾是否为空。位于空洞之后的状态也必须保留。首块已有数据、其余为空时，本机每次读入 4 KiB，上版为 256 KiB。
+
+相对 `33a63038`，普通列更新和更新唯一键的中位耗时分别减少 11.9% 和 7.1%。与同轮的 PostgreSQL 18.6 相比，普通列更新仍耗时 2.9429 毫秒，对方是 0.5609 毫秒。文本导入 32 行分别耗时 10.1524 和 0.4961 毫秒，相差约 20.5 倍。成功提交一条带延迟检查的记录时，单独计时的提交请求分别用时 0.9483 和 0.1266 毫秒。以上为单连接、内存文件系统上的结果。
+
+[计时及复测方法](performance-report-2026-10-30.md#xact-tail-20261226) · [测试报告](test-report.md#xact-tail-20261226)
+
 <a id="write-errors-20261226"></a>
 
 ## 2026-12-26 · 更新、导入和提交失败时的错误详情

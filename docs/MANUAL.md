@@ -154,6 +154,16 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="xact-tail-20261226"></a>
+
+## 提交和回滚时怎样读取事务状态
+
+数据库在 `pg_xact` 目录中记录事务是进行中、已提交还是已回滚。每个文件的逻辑大小为 256 KiB。建库初期，通常只有开头几页存有记录。Linux 文件系统能确认尾部为空时，数据库会跳过这部分读取。文件系统不支持检测时，数据库仍按原方式读取。
+
+这项优化自动生效，无需改配置或重建表。旧数据目录可继续使用。备份时仍需按完整文件处理，不能根据磁盘占用量截断文件，中间空白的文件末尾仍可能有记录。
+
+[并发写入与恢复检查](test-report.md#xact-tail-20261226) · [文件读取量与 SQL 耗时](performance-report-2026-10-30.md#xact-tail-20261226)
+
 <a id="write-errors-20261226"></a>
 
 ## 更新或导入时查看重复的键

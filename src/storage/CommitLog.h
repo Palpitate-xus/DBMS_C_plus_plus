@@ -21,9 +21,9 @@ namespace dbms {
 //   10 = ABORTED
 //   11 = SUB_COMMITTED（用于子事务，当前简化处理）
 //
-// 文件布局（与 PG 兼容）：
-//   <dataDir>/pg_xact/0000    // 覆盖 xid [0, kXidsPerSegment)
-//   <dataDir>/pg_xact/0001    // 覆盖 xid [kXidsPerSegment, 2*kXidsPerSegment)
+// 本项目的文件布局使用不补零的小写十六进制段号。
+//   <dataDir>/pg_xact/0       // 覆盖 xid [0, kXidsPerSegment)
+//   <dataDir>/pg_xact/1       // 覆盖 xid [kXidsPerSegment, 2*kXidsPerSegment)
 //   ...
 //
 // 每段文件大小 = kXidsPerSegment / 4 bytes

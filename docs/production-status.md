@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#write-errors-20261226)使用版本 `3082394b`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#xact-tail-20261226)使用版本 `b6155dae`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 减少事务状态文件的读取量
+
+在 Linux 上，确认事务状态文件的尾部没有数据后可以跳过读取。已验证新旧版本并发写入、文件中间的空洞、读取出错和重启恢复。[支持范围](compatibility-contract.md#xact-tail-20261226) · [测试结果](test-report.md#xact-tail-20261226) · [性能对照](performance-report-2026-10-30.md#xact-tail-20261226)
 
 ## 2026-12-26 · 更新、导入和提交时识别重复键
 
