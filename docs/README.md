@@ -6,6 +6,7 @@
 
 - [支持的功能和限制](compatibility-contract.md)和[项目现状](production-status.md#当前状态与验证范围)
 - [与 PostgreSQL 18.6 的对比](postgresql-comparison.md)、[逐项功能清单](postgresql-18-gap-audit.md)及其 [JSON 版本](gap-progress.json)
+- [按编号列表和范围查询](MANUAL.md#integer-ranges-20261226)、[扫描检查](test-report.md#integer-ranges-20261226)和[读写耗时](performance-report-2026-10-30.md#integer-ranges-20261226)
 - [按整数主键查询](MANUAL.md#bound-query-20261226)、[预备查询的限制](compatibility-contract.md#bound-query-20261226)和[延迟对照](performance-report-2026-10-30.md#bound-query-20261226)
 - [测试报告](test-report.md)和[性能报告](performance-report-2026-10-30.md)
 - [代码审查记录](review-index.md)和[问题修复进度](review-fixes-2026-10-13.md)

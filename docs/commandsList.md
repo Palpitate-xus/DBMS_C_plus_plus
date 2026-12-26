@@ -663,6 +663,8 @@ TABLE [ONLY] table_name [*]
 
 ### SELECT
 
+用 `IN` 或 `BETWEEN` 按整数主键筛选时，可以同时指定排序和行数限制。[查看示例](MANUAL.md#integer-ranges-20261226)
+
 **语法**
 ```sql
 SELECT

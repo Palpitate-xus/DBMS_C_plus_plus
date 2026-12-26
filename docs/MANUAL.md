@@ -154,6 +154,26 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="integer-ranges-20261226"></a>
+
+## 按一组编号或一段范围查记录
+
+```sql
+CREATE TABLE tickets (id integer PRIMARY KEY, title text);
+INSERT INTO tickets VALUES (2, '售票'), (5, '检票'), (9, '退票');
+SELECT id, title FROM tickets
+WHERE id IN (9::integer, 2::integer, 9::integer, NULL::integer)
+ORDER BY id;
+SELECT id FROM tickets WHERE id BETWEEN 2::integer AND 9::integer
+ORDER BY id DESC LIMIT 2;
+```
+
+第一条查询返回编号 2 和 9。列表里的 9 重复出现，结果只返回一次。第二条返回 9 和 5。应用通过客户端协议传入两个整数时，可以把范围条件写成 `id BETWEEN $1::integer AND $2::integer`。
+
+`IN` 中的空值不会增加匹配的行。`NOT IN` 也要考虑空值，例如 `WHERE id NOT IN (2, NULL)` 不会返回任何行。
+
+[索引适用条件](compatibility-contract.md#integer-ranges-20261226) · [测试结果](test-report.md#integer-ranges-20261226) · [耗时对照](performance-report-2026-10-30.md#integer-ranges-20261226)
+
 <a id="bound-query-20261226"></a>
 
 ## 按整数主键查一条记录

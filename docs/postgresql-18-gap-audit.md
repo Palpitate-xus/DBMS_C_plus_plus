@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="integer-ranges-20261226"></a>
+
+## 2026-12-26 · 从整数条件提取索引范围
+
+[PostgreSQL 的 B 树](https://www.postgresql.org/docs/18/indexes-types.html)支持范围和等值条件。索引顺序符合[排序和行数限制](https://www.postgresql.org/docs/18/indexes-ordering.html)时，数据库可以提前停止读取。[SQLite](https://www.sqlite.org/optoverview.html#the_between_optimization)会分析 `BETWEEN` 的两个边界，也会识别同列等值条件组成的 `OR`。[DuckDB](https://duckdb.org/docs/stable/guides/performance/indexing)会考虑对等值和 `IN` 使用单列 ART 索引。
+
+本库复用已有的整数 B 树。查询入口把普通 `IN` 列表交给执行器检查。执行器只提取能证明安全的整数边界，合并重叠范围并保留原条件。空值处理遵循 [PostgreSQL 的 IN 和 NOT IN 规则](https://www.postgresql.org/docs/18/functions-comparisons.html)。更新和删除也能用这些范围查找候选行。
+
+`OPT-01`、`OPT-03`、`IDX-03`、`QRY-10`、`DML-01` 和 `OPT-16` 仍为部分实现。通用计划选择、完整的索引页管理和全部写入路径需要继续验证。[测试报告](test-report.md#integer-ranges-20261226) · [性能对照](performance-report-2026-10-30.md#integer-ranges-20261226)
+
 <a id="bound-query-20261226"></a>
 
 ## 2026-12-26 · 预备查询何时需要重新检查
