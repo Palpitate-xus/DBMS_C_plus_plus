@@ -18,6 +18,8 @@ namespace dbms {
 
 namespace {
 enum class SegmentRead { Missing, Loaded, Failed };
+constexpr size_t blockSize = 4096;
+static_assert(CommitLog::kSegmentFileSize % blockSize == 0);
 
 struct SegmentReadDescriptor {
     int fd;
@@ -51,21 +53,44 @@ bool sameGeneration(const Segment& segment, const struct stat& identity) {
 // Callers provide a zero-filled private buffer. Missing files and real EOF
 // retain the existing InProgress tail convention; IO errors never mean zero.
 SegmentRead readSegmentFile(const std::string& path, std::vector<uint8_t>& data,
-                            struct stat& identity) {
+                            struct stat& identity, size_t* bytesRead = nullptr) {
+    if (bytesRead) *bytesRead = 0;
     int fd;
     do { fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); }
     while (fd < 0 && errno == EINTR);
     if (fd < 0) return errno == ENOENT ? SegmentRead::Missing : SegmentRead::Failed;
     const SegmentReadDescriptor descriptor{fd};
     if (::fstat(fd, &identity) != 0) return SegmentRead::Failed;
+    size_t limit = data.size();
+#if defined(__linux__) && defined(SEEK_DATA)
+    // New segments generally contain a short contiguous prefix. st_blocks
+    // only suggests where to probe: a peer may have populated the last byte
+    // after a large hole. Only SEEK_DATA on this descriptor can rule it out.
+    if (S_ISREG(identity.st_mode) && identity.st_size == static_cast<off_t>(limit) &&
+        identity.st_blocks >= 0 && static_cast<uint64_t>(identity.st_blocks) < limit / 512) {
+        const size_t probe = std::max(blockSize, static_cast<size_t>(identity.st_blocks) * 512);
+        off_t next;
+        do { next = ::lseek(fd, probe, SEEK_DATA); } while (next < 0 && errno == EINTR);
+        if (next < 0) {
+            // Failed seeks leave the position unchanged. Unsupported file
+            // systems still read the full image.
+            if (errno == ENXIO) limit = probe;
+        } else {
+            off_t start;
+            do { start = ::lseek(fd, 0, SEEK_SET); } while (start < 0 && errno == EINTR);
+            if (start != 0) return SegmentRead::Failed;
+        }
+    }
+#endif
     size_t done = 0;
-    while (done < data.size()) {
-        const auto count = ::read(fd, data.data() + done, data.size() - done);
+    while (done < limit) {
+        const auto count = ::read(fd, data.data() + done, limit - done);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) return SegmentRead::Failed;
         if (count == 0) break;
         done += static_cast<size_t>(count);
     }
+    if (bytesRead) *bytesRead = done;
     return SegmentRead::Loaded;
 }
 
@@ -219,16 +244,19 @@ bool CommitLog::saveSegment(uint64_t segNo, int heldLockFd) {
     // transaction status written by another backend between cache loads.
     std::vector<uint8_t> latest(kSegmentFileSize, 0);
     struct stat identity {};
-    if (readSegmentFile(path, latest, identity) == SegmentRead::Failed) {
+    size_t contentEnd;
+    if (readSegmentFile(path, latest, identity, &contentEnd) == SegmentRead::Failed) {
         releaseLock();
         std::cerr << "[CLOG] Failed to read segment for merge: " << path << std::endl;
         return false;
     }
     if (it->second.pendingBits.empty()) {
         latest = it->second.data;
+        contentEnd = latest.size();
     } else {
         for (const auto& [offset, update] : it->second.pendingBits) {
             if (offset >= latest.size()) continue;
+            contentEnd = std::max(contentEnd, offset + 1);
             latest[offset] = static_cast<uint8_t>((latest[offset] & ~update.first) |
                                                    (update.second & update.first));
         }
@@ -252,24 +280,25 @@ bool CommitLog::saveSegment(uint64_t segNo, int heldLockFd) {
     do { sized = ::ftruncate(fd, static_cast<off_t>(kSegmentFileSize)); }
     while (sized != 0 && errno == EINTR);
     bool ok = sized == 0;
-    constexpr size_t blockSize = 4096;
-    static_assert(kSegmentFileSize % blockSize == 0);
+    // The unread tail is zero-filled. Include every local update even if
+    // it falls beyond the last block that came from disk.
+    const size_t scanEnd = (contentEnd + blockSize - 1) / blockSize * blockSize;
     static constexpr uint8_t zeroBlock[blockSize]{};
     const auto emptyBlock = [&](size_t offset) {
         return std::memcmp(latest.data() + offset, zeroBlock, blockSize) == 0;
     };
     // Compare each block once. The first empty block following a run of
     // data has already been examined when we issue the write.
-    for (size_t cursor = 0; ok && cursor < latest.size();) {
+    for (size_t cursor = 0; ok && cursor < scanEnd;) {
         if (emptyBlock(cursor)) {
             cursor += blockSize;
             continue;
         }
         const size_t offset = cursor;
         cursor += blockSize;
-        while (cursor < latest.size() && !emptyBlock(cursor)) cursor += blockSize;
+        while (cursor < scanEnd && !emptyBlock(cursor)) cursor += blockSize;
         const size_t end = cursor;
-        if (cursor < latest.size()) cursor += blockSize;
+        if (cursor < scanEnd) cursor += blockSize;
         off_t position;
         do { position = ::lseek(fd, static_cast<off_t>(offset), SEEK_SET); }
         while (position < 0 && errno == EINTR);

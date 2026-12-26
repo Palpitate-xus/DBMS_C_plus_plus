@@ -20,7 +20,10 @@ enum class Fault { None, Write, ZeroWrite, ShortWrite, WriteEintr,
                    Seek, SeekEintr, Size, SizeEintr, FileSync, DirectorySync, Rename };
 Fault fault = Fault::None;
 bool active = false, injected = false;
-int imageFd = -1, directoryFd = -1;
+int imageFd = -1, directoryFd = -1, sourceFd = -1;
+enum class Probe { Native, Tail, Unsupported, Interior, RewindError };
+Probe probe = Probe::Native;
+size_t readBytes = 0, probes = 0, rewinds = 0;
 size_t writtenBytes = 0;
 std::string directory;
 
@@ -61,7 +64,8 @@ void expect(const std::string& path, const std::vector<std::pair<dbms::TxnId, St
 }
 void arm(Fault selected, const std::string& root) {
     fault = selected; injected = false; writtenBytes = 0;
-    imageFd = directoryFd = -1; directory = root + "/pg_xact"; active = true;
+    readBytes = probes = rewinds = 0;
+    imageFd = directoryFd = sourceFd = -1; directory = root + "/pg_xact"; active = true;
 }
 }
 
@@ -75,15 +79,24 @@ extern "C" int open(const char* path, int flags, ...) {
     } else descriptor = call(path, flags);
     if (active && descriptor >= 0 && std::strncmp(path, directory.c_str(), directory.size()) == 0) {
         if (std::strstr(path, ".tmp.")) imageFd = descriptor;
+        else if ((flags & O_ACCMODE) == O_RDONLY &&
+                 std::strcmp(path + directory.size(), "/0") == 0) sourceFd = descriptor;
         else if ((flags & O_DIRECTORY) && std::strcmp(path, directory.c_str()) == 0) directoryFd = descriptor;
     }
     return descriptor;
 }
 extern "C" int close(int descriptor) {
     static const auto call = original<int(*)(int)>("close");
+    if (descriptor == sourceFd) sourceFd = -1;
     if (descriptor == imageFd) imageFd = -1;
     if (descriptor == directoryFd) directoryFd = -1;
     return call(descriptor);
+}
+extern "C" ssize_t read(int descriptor, void* data, size_t length) {
+    static const auto call = original<ssize_t(*)(int,void*,size_t)>("read");
+    const auto count = call(descriptor, data, length);
+    if (active && descriptor == sourceFd && count > 0) readBytes += count;
+    return count;
 }
 extern "C" ssize_t write(int descriptor, const void* data, size_t length) {
     static const auto call = original<ssize_t(*)(int,const void*,size_t)>("write");
@@ -99,6 +112,22 @@ extern "C" ssize_t write(int descriptor, const void* data, size_t length) {
 }
 extern "C" off_t lseek(int descriptor, off_t offset, int whence) {
     static const auto call = original<off_t(*)(int,off_t,int)>("lseek");
+#if defined(__linux__) && defined(SEEK_DATA)
+    if (active && descriptor == sourceFd && probe != Probe::Native) {
+        if (whence == SEEK_DATA) {
+            ++probes;
+            if (probe == Probe::Unsupported) { errno = EINVAL; return -1; }
+            if (probe == Probe::Tail) { errno = ENXIO; return -1; }
+            if (probes == 1) { errno = EINTR; return -1; }
+            return call(descriptor, Log::kSegmentFileSize - 1, SEEK_SET);
+        }
+        if (whence == SEEK_SET && offset == 0) {
+            ++rewinds;
+            if (probe == Probe::RewindError) { errno = EIO; return -1; }
+            if (rewinds == 1) { errno = EINTR; return -1; }
+        }
+    }
+#endif
     if (active && descriptor == imageFd && (inject(Fault::Seek) || inject(Fault::SeekEintr))) return -1;
     return call(descriptor, offset, whence);
 }
@@ -220,5 +249,43 @@ int main() {
             ++controls;
         }
     }
+#if defined(__linux__) && defined(SEEK_DATA)
+    for (auto mode : {Probe::Tail, Probe::Unsupported, Probe::Interior, Probe::RewindError}) {
+        Temporary temporary;
+        Log writer(temporary.path);
+        writer.setStatus(first, Status::Committed);
+        const bool interior = mode == Probe::Interior || mode == Probe::RewindError;
+        if (interior) writer.setStatus(far, Status::Aborted);
+        assert(writer.flush());
+        const auto path = temporary.path + "/pg_xact/0";
+        const auto before = bytes(path);
+        struct stat st{};
+        assert(::stat(path.c_str(), &st) == 0);
+        const bool sparse = st.st_blocks * 512 < static_cast<off_t>(Log::kSegmentFileSize);
+        // Put a pending bit beyond the confirmed prefix or preserve an
+        // existing peer bit after a hole. Both must survive publication.
+        writer.setStatus(interior ? middle : far, Status::SubCommitted);
+        arm(Fault::None, temporary.path);
+        probe = mode;
+        const bool ok = writer.flush();
+        active = false;
+        probe = Probe::Native;
+        if (sparse && mode == Probe::RewindError) {
+            assert(!ok && probes == 2 && rewinds == 1 && !readBytes);
+            assert(bytes(path) == before && writer.getStatus(middle) == Status::SubCommitted);
+            assert(writer.flush());
+        } else {
+            assert(ok);
+            if (sparse) assert(probes == (interior ? 2 : 1) && rewinds == (interior ? 2 : 0));
+            if (sparse && mode == Probe::Tail) assert(readBytes >= 4096 && readBytes < before.size());
+            else assert(readBytes == before.size());
+        }
+        if (interior)
+            expect(path, {{first,Status::Committed},{middle,Status::SubCommitted},{far,Status::Aborted}});
+        else
+            expect(path, {{first,Status::Committed},{far,Status::SubCommitted}});
+        ++controls;
+    }
+#endif
     std::cout << "[CLOG SPARSE PUBLICATION] " << controls << " controls passed\n";
 }
