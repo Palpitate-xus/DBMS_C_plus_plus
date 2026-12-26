@@ -9,6 +9,7 @@
 #include "commands/CopyRelation.h"
 #include "commands/CopyFile.h"
 #include "process/SqlExecutionDepth.h"
+#include "process/QueryRowDemand.h"
 #include "commands/StoredZonedClockPredicate.h"
 #include "commands/StoredRecordArrayLock.h"
 #include "catalog/type_catalog.h"
@@ -285,30 +286,8 @@ static thread_local unsigned metadataCaptureDepth = 0;
 // Transparent wrappers (views/parentheses) still inherit client presentation.
 static thread_local unsigned storedReferenceMaterializationDepth = 0;
 
-// A demand belongs to exactly one executed SQL statement. Derived queries,
-// CTE bodies and nested function commands execute at a different depth and
-// must not inherit a caller's cap on delivered result rows.
-struct QueryRowDemandFrame {
-    unsigned depth;
-    size_t maxRows;
-};
-static thread_local vector<QueryRowDemandFrame> queryRowDemandFrames;
-class QueryRowDemandScope {
-public:
-    explicit QueryRowDemandScope(size_t maxRows) {
-        queryRowDemandFrames.push_back({executeDepth + 1, maxRows});
-    }
-    ~QueryRowDemandScope() { queryRowDemandFrames.pop_back(); }
-    QueryRowDemandScope(const QueryRowDemandScope&) = delete;
-    QueryRowDemandScope& operator=(const QueryRowDemandScope&) = delete;
-};
-static size_t currentQueryRowDemand() {
-    for (auto frame = queryRowDemandFrames.rbegin();
-         frame != queryRowDemandFrames.rend(); ++frame) {
-        if (frame->depth == executeDepth) return frame->maxRows;
-    }
-    return 0;
-}
+using dbms::QueryRowDemandScope;
+using dbms::currentQueryRowDemand;
 
 // Receiver placement uses the already parsed ORDER expression, including
 // output-alias/ordinal precedence. A same-spelled physical column does not

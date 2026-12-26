@@ -1076,6 +1076,13 @@ bool PostgresProtocol::appendDataRow(std::vector<uint8_t>& packet,
     const auto width = columns.size();
     if (width > std::numeric_limits<uint16_t>::max() || (!nulls.empty() && nulls.size() != width))
         return false;
+    // PostgreSQL prepares the column output functions at the first
+    // row, even for NULL fields. Empty results never need a codec.
+    if (packet.empty()) {
+        for (const auto& column : columns)
+            if (column.formatCode != 0 && column.formatCode != 1)
+                throw DbError("22023", "unsupported format code: " + std::to_string(column.formatCode));
+    }
     const auto start = packet.size();
     packet.push_back('D');
     appendUInt32(packet, 0);

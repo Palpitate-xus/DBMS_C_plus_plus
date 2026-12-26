@@ -32,6 +32,7 @@
 #include "commands/CopyRelation.h"
 #include "commands/CopyFormat.h"
 #include "process/SqlExecutionDepth.h"
+#include "process/QueryRowDemand.h"
 #include "commands/CopyBinary.h"
 #include "executor/ExecutionPlan.h"
 #include "parser/BetweenSyntax.h"
@@ -9390,12 +9391,8 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             for (uint16_t i = 0; i < resultFormatCount; ++i) {
                 const uint16_t format = PostgresProtocol::readUInt16(message.payload, offset);
                 offset += 2;
-                if (format > 1) {
-                    sendExtendedProtocolError("08P01", "unsupported result format code");
-                    extendedQueryError = true;
-                    resultFormats.clear();
-                    break;
-                }
+                // Result formats are part of the portal description.
+                // Their output functions are needed only for an actual row.
                 resultFormats.push_back(format);
             }
             if (extendedQueryError) continue;
@@ -9627,6 +9624,14 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                                   trimText(portalState.sql));
                 // Extended Parse already analyzed direct type declarations.
                 // Rebinding/executing the portal must not repeat their notice.
+                // The receiver will reject the first emitted tuple for
+                // unsupported formats. Respect that demand for SELECT so
+                // volatile projections on later rows are never evaluated.
+                std::optional<QueryRowDemandScope> outputDemand;
+                if (std::any_of(portalState.resultFormats.begin(), portalState.resultFormats.end(),
+                                [](uint16_t format) { return format > 1; }) &&
+                    SQLParser::classify(portalState.sql) == SqlCommand::Select)
+                    outputDemand.emplace(1);
                 portalState.result = executeForProtocol(portalState.sql, true,
                     portalState.parameterOids.empty(),
                     std::all_of(portalState.resultFormats.begin(),portalState.resultFormats.end(),

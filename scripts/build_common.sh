@@ -595,6 +595,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/temp_sequence_lifecycle_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/sequence_notice_metadata_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/bind_portal_lifecycle_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/portal_output_format_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/numeric_binary_zero_scale_known_gap.py)
     DBMS_E2E_TESTS+=(tests/sql_execute_argument_once_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/sql_prepared_page_protocol_e2e_test.py)
