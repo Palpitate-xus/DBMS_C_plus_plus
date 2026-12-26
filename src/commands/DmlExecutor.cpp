@@ -4269,7 +4269,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
             return false;
         }
         if (status != DBStatus::OK) {
-            std::cout << "INSERT DEFAULT VALUES failed (SQLSTATE "
+            std::cout << "ERROR: INSERT DEFAULT VALUES failed (SQLSTATE "
                       << sqlstateForDBStatus(status) << ")" << std::endl;
             return true;
         }
@@ -4462,7 +4462,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 }
                 // A target-specific DO NOTHING must not hide a duplicate
                 // raised by a different unique constraint.
-                std::cout << "Duplicate key (SQLSTATE 23505)" << std::endl;
+                std::cout << "ERROR: Duplicate key (SQLSTATE 23505)" << std::endl;
                 return true;
             }
             if (conflictUpdate && (lockedConflict || !conflictArbiter)) {
@@ -4562,16 +4562,16 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
                 ++inserted;
                 continue;
             }
-            std::cout << "Duplicate key (SQLSTATE 23505)" << std::endl;
+            std::cout << "ERROR: Duplicate key (SQLSTATE 23505)" << std::endl;
             return true;
         }
         if (status != DBStatus::OK) {
             if (status == DBStatus::STRING_DATA_RIGHT_TRUNCATION) {
-                std::cout << "value too long for character column "
+                std::cout << "ERROR: value too long for character column "
                              "(SQLSTATE 22001)" << std::endl;
                 return true;
             }
-            std::cout << "Invalid data, please check (SQLSTATE "
+            std::cout << "ERROR: Invalid data, please check (SQLSTATE "
                       << sqlstateForDBStatus(status) << ")" << std::endl;
             return true;
         }

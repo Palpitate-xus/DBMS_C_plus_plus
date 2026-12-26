@@ -333,6 +333,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/plpgsql_query_binding_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/plpgsql_select_into_execution_demand_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/plpgsql_repeated_read_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/plpgsql_for_shadow_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/plpgsql_literal_assignment_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/plpgsql_mutation_found_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/plpgsql_quoted_scalar_binding_protocol_e2e_test.py)

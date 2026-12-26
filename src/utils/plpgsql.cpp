@@ -467,6 +467,19 @@ struct Scanner {
         pos = after;
         return out;
     }
+    std::string label() {
+        // PL/pgSQL labels accept unreserved words and quoted identifiers.
+        static const std::set<std::string> reserved{
+            "all", "begin", "by", "case", "declare", "else", "end", "execute",
+            "for", "foreach", "from", "if", "in", "into", "loop", "not", "null",
+            "or", "strict", "then", "to", "using", "when", "while"
+        };
+        skipWs();
+        const bool quoted = pos < src.size() && src[pos] == '"';
+        auto name = ident();
+        if (!quoted && reserved.count(name)) return {};
+        return name;
+    }
     char peekChar() { skipWs(); return pos < src.size() ? src[pos] : '\0'; }
     bool matchOp(const char* op) {
         skipWs();
@@ -563,6 +576,10 @@ struct ReturnStmt : Stmt {
     std::string expr;
 };
 struct ExitStmt : Stmt {
+    // The enclosing loop or block owns this body for the parsed program's
+    // lifetime. Resolve labels once, including repeated labels in inner scopes.
+    const CompoundStmt* target = nullptr;
+    bool isContinue = false;
     bool hasWhen = false;
     std::string cond;
 };
@@ -585,6 +602,7 @@ struct WhileStmt : Stmt {
     CompoundStmt body;
 };
 struct ForStmt : Stmt {
+    std::string label;
     std::string var;
     bool reverse = false;
     std::string from, to, step;
@@ -608,6 +626,13 @@ struct Parser {
     Scanner sc;
     std::string error;
     std::string errorSqlState = "42601";
+
+    struct ControlScope {
+        std::string label;
+        const CompoundStmt* target;
+        bool loop;
+    };
+    std::vector<ControlScope> enclosing;
 
     explicit Parser(const std::string& body) : sc(body) {}
 
@@ -648,24 +673,29 @@ struct Parser {
     }
 
     StmtPtr parseStatement() {
-        if (sc.peekChar() == '<' || sc.peekKeyword() == "begin" || sc.peekKeyword() == "declare") {
+        std::string label;
+        if (sc.matchOp("<<")) {
+            label = sc.label();
+            if (label.empty() || !sc.matchOp(">>")) { fail("invalid statement label"); return nullptr; }
+        }
+        size_t at;
+        const std::string kw = sc.peekKeyword(&at);
+        if (kw == "while") return parseWhile(label);
+        if (kw == "for") return parseFor(label);
+        if (kw == "loop") return parseLoop(label);
+        if (!label.empty() || kw == "begin" || kw == "declare") {
             auto block = std::make_unique<BlockStmt>();
-            if (sc.matchOp("<<")) {
-                block->label = sc.ident();
-                if (block->label.empty() || !sc.matchOp(">>")) { fail("invalid block label"); return nullptr; }
-            }
+            block->label = label;
             if (sc.matchKeyword("declare")) {
                 if (!parseDeclares(block->declarations)) return nullptr;
             } else if (!sc.matchKeyword("begin")) { fail("block requires BEGIN"); return nullptr; }
-            if (!parseCompoundInto(block->body) || !sc.matchKeyword("end")) return nullptr;
+            if (!parseRegion(block->body, label, false) || !sc.matchKeyword("end")) return nullptr;
             if (!block->label.empty() && sc.peekChar() != ';') {
-                if (sc.ident() != block->label) { fail("END label does not match block"); return nullptr; }
+                if (sc.label() != block->label) { fail("END label does not match block"); return nullptr; }
             }
             if (!sc.matchOp(";")) { fail("missing ';' after END"); return nullptr; }
             return block;
         }
-        size_t at;
-        std::string kw = sc.peekKeyword(&at);
         if (kw == "null") {
             sc.pos = at + kw.size();
             if (!sc.matchOp(";")) {
@@ -675,25 +705,11 @@ struct Parser {
             return std::make_unique<NullStmt>();
         }
         if (kw == "if") return parseIf();
-        if (kw == "while") return parseWhile();
-        if (kw == "for") return parseFor();
-        if (kw == "loop") return parseLoop();
         if (kw == "return") {
             sc.pos = at + kw.size();
             auto s = std::make_unique<ReturnStmt>();
             std::string rest = trimCopy(readUntilSemicolon(sc));
             if (!rest.empty()) { s->hasExpr = true; s->expr = rest; }
-            return s;
-        }
-        if (kw == "exit") {
-            sc.pos = at + kw.size();
-            auto s = std::make_unique<ExitStmt>();
-            std::string rest = trimCopy(readUntilSemicolon(sc));
-            std::string low = lowerCopy(rest);
-            if (low.compare(0, 5, "when ") == 0) {
-                s->hasWhen = true;
-                s->cond = trimCopy(rest.substr(5));
-            }
             return s;
         }
         if (kw == "raise") {
@@ -722,7 +738,7 @@ struct Parser {
                     recordField = true;
                 }
             }
-            if (sc.matchOp(":=") || (recordField && sc.matchOp("="))) {
+            if (sc.matchOp(":=") || sc.matchOp("=")) {
                 auto s = std::make_unique<AssignStmt>();
                 s->var = name;
                 s->expr = readUntilSemicolon(sc);
@@ -730,6 +746,12 @@ struct Parser {
                 return s;
             }
             sc.pos = save;
+        }
+        // EXIT and CONTINUE are also legal variable names. Check for an
+        // assignment before interpreting either word as a control transfer.
+        if (kw == "exit" || kw == "continue") {
+            sc.pos = at + kw.size();
+            return parseExit(kw == "continue");
         }
         // SQL passthrough
         auto s = std::make_unique<SqlStmt>();
@@ -862,18 +884,53 @@ struct Parser {
         }
     }
 
-    StmtPtr parseWhile() {
+    StmtPtr parseExit(bool isContinue) {
+        auto jump = std::make_unique<ExitStmt>();
+        jump->isContinue = isContinue;
+        std::string label;
+        if (sc.peekChar() != ';' && sc.peekKeyword() != "when") {
+            label = sc.label();
+            if (label.empty()) { fail("invalid loop label"); return nullptr; }
+        }
+        // Without a label, skip blocks and choose the nearest loop.
+        for (auto it = enclosing.rbegin(); it != enclosing.rend(); ++it) {
+            if (label.empty() ? !it->loop : it->label != label) continue;
+            if (isContinue && !it->loop) {
+                fail("block label cannot be used in CONTINUE");
+                return nullptr;
+            }
+            jump->target = it->target;
+            break;
+        }
+        if (!jump->target) {
+            fail(!label.empty() ? "no enclosing block or loop has label " + label :
+                 isContinue ? "CONTINUE cannot be used outside a loop" :
+                              "EXIT cannot be used outside a loop, unless it has a label");
+            return nullptr;
+        }
+        if (sc.matchKeyword("when")) {
+            jump->hasWhen = true;
+            jump->cond = readUntilSemicolon(sc);
+            if (Scanner(jump->cond).eof()) { fail("missing WHEN condition"); return nullptr; }
+        } else if (!sc.matchOp(";")) {
+            fail("expected WHEN or ';' after loop control");
+            return nullptr;
+        }
+        return jump;
+    }
+
+    StmtPtr parseWhile(const std::string& label) {
         if (!sc.matchKeyword("while")) return nullptr;
         auto s = std::make_unique<WhileStmt>();
         if (!readUntilKeyword(sc, "loop", s->cond)) { fail("WHILE without LOOP"); return nullptr; }
-        if (!parseCompoundInto(s->body)) return nullptr;
-        if (!expectEnd("loop", ";")) return nullptr;
+        if (!parseLoopBody(s->body, label)) return nullptr;
         return s;
     }
 
-    StmtPtr parseFor() {
+    StmtPtr parseFor(const std::string& label) {
         if (!sc.matchKeyword("for")) return nullptr;
         auto s = std::make_unique<ForStmt>();
+        s->label = label;
         s->var = sc.ident();
         if (!sc.matchKeyword("in")) { fail("FOR without IN"); return nullptr; }
         if (sc.matchKeyword("reverse")) s->reverse = true;
@@ -941,25 +998,32 @@ struct Parser {
             (hasStep && !hasExpression(s->step))) {
             fail("missing expression in FOR range"); return nullptr;
         }
-        if (!parseCompoundInto(s->body)) return nullptr;
-        if (!expectEnd("loop", ";")) return nullptr;
+        if (!parseLoopBody(s->body, label)) return nullptr;
         return s;
     }
 
-    StmtPtr parseLoop() {
+    StmtPtr parseLoop(const std::string& label) {
         if (!sc.matchKeyword("loop")) return nullptr;
         // plain LOOP → modeled as WHILE 'true'
         auto s = std::make_unique<WhileStmt>();
         s->cond = "true";
-        if (!parseCompoundInto(s->body)) return nullptr;
-        if (!expectEnd("loop", ";")) return nullptr;
+        if (!parseLoopBody(s->body, label)) return nullptr;
         return s;
     }
 
-    bool expectEnd(const char* kw, const char* term) {
-        if (!sc.matchKeyword("end")) return fail(std::string("missing END ") + kw);
-        if (!sc.matchKeyword(kw)) return fail(std::string("missing END ") + kw);
-        if (term && !sc.matchOp(term)) return fail(std::string("missing '") + term + "'");
+    bool parseRegion(CompoundStmt& body, const std::string& label, bool loop) {
+        enclosing.push_back({label, &body, loop});
+        const bool ok = parseCompoundInto(body);
+        enclosing.pop_back();
+        return ok;
+    }
+
+    bool parseLoopBody(CompoundStmt& body, const std::string& label) {
+        if (!parseRegion(body, label, true)) return false;
+        if (!sc.matchKeyword("end") || !sc.matchKeyword("loop")) return fail("missing END LOOP");
+        if (sc.peekChar() != ';' && (label.empty() || sc.label() != label))
+            return fail("END LOOP label does not match loop");
+        if (!sc.matchOp(";")) return fail("missing ';' after END LOOP");
         return true;
     }
 
@@ -986,15 +1050,21 @@ static std::shared_ptr<const BlockStmt> parseBody(const std::string& source,
         return std::shared_ptr<const BlockStmt>{};
     };
     if (parser.sc.matchOp("<<")) {
-        program->label = parser.sc.ident();
+        program->label = parser.sc.label();
         if (program->label.empty() || !parser.sc.matchOp(">>")) return fail("invalid block label");
     }
-    parser.sc.matchKeyword("declare");
-    if (!parser.parseDeclares(program->declarations)) return fail("DECLARE parse failed");
-    if (!parser.parseCompoundInto(program->body)) return fail("body parse failed");
-    parser.sc.matchKeyword("end");
-    if (!program->label.empty() && parser.sc.peekChar() != ';' && !parser.sc.eof() &&
-        parser.sc.ident() != program->label) return fail("END label does not match block");
+    if (parser.sc.matchKeyword("declare")) {
+        if (!parser.parseDeclares(program->declarations)) return fail("DECLARE parse failed");
+    } else if (!parser.sc.matchKeyword("begin")) {
+        return fail("block requires BEGIN");
+    }
+    if (!parser.parseRegion(program->body, program->label, false)) return fail("body parse failed");
+    if (!parser.sc.matchKeyword("end")) return fail("block requires END");
+    if (!parser.sc.eof() && parser.sc.peekChar() != ';' &&
+        (program->label.empty() || parser.sc.label() != program->label))
+        return fail("END label does not match block");
+    parser.sc.matchOp(";");
+    if (!parser.sc.eof()) return fail("unexpected text after END");
     return program;
 }
 
@@ -1089,6 +1159,43 @@ struct Interp {
         }
         scopes.push_back(std::move(frame));
     }
+    // FOUND is a function-local boolean, even when a parameter, iterator
+    // or block variable has the same spelling. Preserve the parameter's
+    // positional binding before exposing the special variable by name.
+    size_t foundScope = 0;
+    void initializeFound() {
+        foundScope = scopes.size();
+        pushScope(host.functionLabel, {{"found", "boolean", {}}});
+        variableTypes["found"] = "boolean";
+        setFound(false);
+    }
+
+    bool foundHidden() const {
+        for (size_t i = foundScope + 1; i < scopes.size(); ++i)
+            if (scopes[i].datums.count("found")) return true;
+        return false;
+    }
+
+    void setFound(bool value) {
+        if (foundHidden()) {
+            scopes[foundScope].datums.at("found").value = value ? "t" : "f";
+        } else {
+            vars["found"] = value ? "t" : "f";
+            nullVars.erase("found");
+        }
+    }
+
+    void popScope() {
+        const bool hidFound = scopes.back().datums.count("found") != 0;
+        scopes.pop_back();
+        if (hidFound && !foundHidden()) {
+            const auto& status = scopes[foundScope].datums.at("found").value;
+            vars["found"] = status.value_or("null");
+            if (status) nullVars.erase("found");
+            else nullVars.insert("found");
+        }
+    }
+
     std::string returnValue;
     std::string returnType = "unknown";
     bool captureOwningReturn = false;
@@ -1097,7 +1204,17 @@ struct Interp {
     bool hasReturn = false;
     PlPgsqlTriggerResult triggerReturn;
     std::set<std::string> triggerAssignments;
-    bool exitLoop = false;
+    const ExitStmt* pendingJump = nullptr;
+
+    // Propagate jumps across intervening loops and blocks. A matching
+    // CONTINUE follows the normal increment or WHILE condition check.
+    bool leaveLoop(const CompoundStmt& body) {
+        if (!pendingJump) return false;
+        if (pendingJump->target != &body) return true;
+        const bool leave = !pendingJump->isContinue;
+        pendingJump = nullptr;
+        return leave;
+    }
     std::string error;
     std::string errorSqlState;
     std::function<void(const std::string&, const std::string&)> notice;
@@ -1107,8 +1224,6 @@ struct Interp {
     Interp(const PlPgsqlHost& h, const std::map<std::string, std::string>& params,
            std::function<void(const std::string&, const std::string&)> n)
         : host(h), vars(params), variableTypes(h.parameterTypes), notice(std::move(n)) {
-        vars["found"] = "f";
-        variableTypes["found"] = "boolean";
         if (host.trigger) for (const auto& [column, type] : host.trigger->columnTypes) {
             variableTypes.emplace("new." + column, type);
             variableTypes.emplace("old." + column, type);
@@ -1808,7 +1923,7 @@ struct Interp {
         for (const auto& s : c.body) {
             if (!budget()) return false;
             if (!exec(*s) || !error.empty()) return false;
-            if (hasReturn || exitLoop) return true;
+            if (hasReturn || pendingJump) return true;
         }
         return true;
     }
@@ -1831,7 +1946,7 @@ struct Interp {
                     if (type == savedTypes.end()) variableTypes.erase(declaration.name);
                     else variableTypes[declaration.name] = type->second;
                 }
-                scopes.pop_back();
+                popScope();
             };
             struct Restore { const decltype(restore)& action; ~Restore() { action(); } } guard{restore};
             for (const auto& declaration : block->declarations) {
@@ -1845,7 +1960,9 @@ struct Interp {
                     if (!value || !assignValue(declaration.name, isNull ? std::nullopt : value, type)) return false;
                 }
             }
-            return execCompound(block->body);
+            if (!execCompound(block->body)) return false;
+            if (pendingJump && pendingJump->target == &block->body) pendingJump = nullptr;
+            return true;
         }
         if (auto* a = dynamic_cast<const AssignStmt*>(&s)) {
             if (a->recordField) {
@@ -1901,7 +2018,7 @@ struct Interp {
                 if (!evalCondition(x->cond, value)) return false;
                 if (!value) return true;
             }
-            exitLoop = true;
+            pendingJump = x;
             return true;
         }
         if (auto* rs = dynamic_cast<const RaiseStmt*>(&s)) {
@@ -1981,10 +2098,9 @@ struct Interp {
                 bool value = false;
                 if (!evalCondition(w->cond, value)) return false;
                 if (!value) break;
-                exitLoop = false;
                 if (!execCompound(w->body)) return false;
                 if (hasReturn) return true;
-                if (exitLoop) { exitLoop = false; break; }
+                if (leaveLoop(w->body)) break;
             }
             return true;
         }
@@ -2062,6 +2178,7 @@ struct Interp {
                 std::optional<std::string> previous;
                 bool previousIsNull;
                 std::optional<std::string> previousType;
+                Interp& interp;
                 ~IteratorScope() {
                     if (previous) values[name] = *previous;
                     else values.erase(name);
@@ -2069,17 +2186,22 @@ struct Interp {
                     else nulls.erase(name);
                     if (previousType) types[name] = *previousType;
                     else types.erase(name);
+                    interp.popScope();
                 }
             };
             bool found = false;
             {
                 const auto previous = vars.find(f->var);
                 const auto previousType = variableTypes.find(f->var);
+                // Give the iterator its own datum. Updating the value map alone
+                // would also rebind $1 and references qualified by an outer
+                // block or the function name to the current loop counter.
+                pushScope(f->label, {{f->var, "integer", {}}});
                 IteratorScope iteratorScope{vars, nullVars, variableTypes, f->var,
                     previous == vars.end() ? std::nullopt : std::optional<std::string>{previous->second},
                     nullVars.count(f->var) != 0,
                     previousType == variableTypes.end() ? std::nullopt :
-                        std::optional<std::string>{previousType->second}};
+                        std::optional<std::string>{previousType->second}, *this};
                 variableTypes[f->var] = "integer";
                 // Controls are int4; perform the next-step calculation in int64
                 // so crossing an int4 endpoint terminates without signed overflow.
@@ -2088,10 +2210,9 @@ struct Interp {
                     found = true;
                     vars[f->var] = std::to_string(i);
                     nullVars.erase(f->var);
-                    exitLoop = false;
                     if (!execCompound(f->body)) return false;
                     if (hasReturn) return true;
-                    if (exitLoop) { exitLoop = false; break; }
+                    if (leaveLoop(f->body)) break;
                     const int64_t next = f->reverse ? i - step : i + step;
                     if (next < -2147483648LL || next > 2147483647LL) break;
                     i = next;
@@ -2099,8 +2220,7 @@ struct Interp {
             }
             // FOUND describes whether the loop ran, but is not changed before
             // or during its body (which can set FOUND independently).
-            vars["found"] = found ? "t" : "f";
-            nullVars.erase("found");
+            setFound(found);
             return true;
         }
         if (auto* q = dynamic_cast<const SqlStmt*>(&s)) {
@@ -2180,8 +2300,7 @@ struct Interp {
                         ? result.columnTypes[i] : "unknown";
                     if (!assignValue(intoVars[i], value, sourceType)) return false;
                 }
-                vars["found"] = result.rowCount ? "t" : "f";
-                nullVars.erase("found");
+                setFound(result.rowCount != 0);
                 return true;
             }
             if (mutation) return fail("RETURNING INTO requires a complete-query host", "0A000");
@@ -2200,8 +2319,7 @@ struct Interp {
                 if (rc == 1) { vars[v] = "null"; nullVars.insert(v); }
                 else nullVars.erase(v);
             }
-            vars["found"] = rc ? "f" : "t";
-            nullVars.erase("found");
+            setFound(!rc);
             return true;
         }
         if (host.queryPrepared || ((discardResult || mutation) && host.query)) {
@@ -2214,8 +2332,7 @@ struct Interp {
             if (!discardResult && result.columnCount)
                 return fail("query has no destination for result data", "42601");
             if (discardResult || mutation) {
-                vars["found"] = result.rowCount ? "t" : "f";
-                nullVars.erase("found");
+                setFound(result.rowCount != 0);
             }
             return true;
         }
@@ -2259,6 +2376,7 @@ bool PlPgsql::run(const std::string& body,
     Interp interp(host, params, sink);
     interp.captureOwningReturn=owningReturn!=nullptr;
     if (nullParams) interp.nullVars.insert(nullParams->begin(), nullParams->end());
+    interp.initializeFound();
     interp.pushScope(program->label, program->declarations);
     for (const auto& d : program->declarations) {
         if (!d.type.empty()) interp.variableTypes[d.name] = d.type;

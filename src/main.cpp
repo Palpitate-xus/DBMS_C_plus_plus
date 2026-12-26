@@ -9327,54 +9327,18 @@ static bool handleDoBlock(const string& sql, Session& s) {
         cout << "SQL syntax error: DO requires a quoted block" << endl;
         return true;
     }
-    // PERFORM consumes a query result inside one PL/pgSQL invocation. A
-    // statement-by-statement SQL dispatcher cannot retain FOUND or variables
-    // and would expose rows to the outer DO command.
-    const auto tokens = dbms::SQLParser::tokenize(body);
-    if (std::any_of(tokens.begin(), tokens.end(), [](const string& token) {
-            return toLower(token) == "perform";
-        })) {
-        dbms::StorageEngine::UDFInfo block;
-        block.name = "inline_code_block";
-        block.language = "plpgsql";
-        block.returnType = "void";
-        block.expression = body;
-        string result;
-        if (!g_engine.callUDFDefinition(s.currentDB, block, {}, result))
-            throw dbms::DbError("42601", "invalid anonymous PL/pgSQL block");
-        cout << "DO" << endl;
-        return false;
-    }
-    body = trim(body);
-    if (startsWithKeyword(toLower(body), "begin")) {
-        body = trim(body.substr(5));
-        if (!body.empty() && body.back() == ';') body = trim(body.substr(0, body.size() - 1));
-        if (body.size() >= 3 && toLower(body.substr(body.size() - 3)) == "end" &&
-            (body.size() == 3 || !isSqlIdentChar(body[body.size() - 4])))
-            body = trim(body.substr(0, body.size() - 3));
-    }
-    int executed = 0;
-    for (auto stmt : splitTopLevelSemicolon(body)) {
-        stmt = trim(stmt);
-        if (stmt.empty()) continue;
-        if (startsWithKeyword(toLower(stmt), "raise")) {
-            // Use the same format expansion and severity as a stored body.
-            string result, error, state;
-            auto notice = [](const string& level, const string& message) {
-                if (level == "warning") dbms::emitWarning(message);
-                else if (level == "notice") dbms::emitNotice(message);
-            };
-            if (!dbms::PlPgsql::run("BEGIN " + stmt + "; END", {}, {}, result,
-                                   error, notice, nullptr, nullptr, &state))
-                throw dbms::DbError(state.empty() ? "P0001" : state, error);
-            ++executed;
-            continue;
-        }
-        bool failed = execute(stmt, s);
-        if (failed) return true;
-        ++executed;
-    }
-    cout << "DO " << executed << " statement(s)" << endl;
+    // Run the entire block in one procedural scope. The PL/pgSQL receiver
+    // owns nested command results, checks for missing INTO destinations
+    // even on empty row sets, and leaves the outer DO in charge of rollback.
+    dbms::StorageEngine::UDFInfo block;
+    block.name = "inline_code_block";
+    block.language = "plpgsql";
+    block.returnType = "void";
+    block.expression = body;
+    string result;
+    if (!g_engine.callUDFDefinition(s.currentDB, block, {}, result))
+        throw dbms::DbError("42601", "invalid anonymous PL/pgSQL block");
+    cout << "DO" << endl;
     return false;
 }
 
