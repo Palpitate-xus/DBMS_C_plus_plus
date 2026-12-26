@@ -2,6 +2,32 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="bound-query-20261226"></a>
+
+## 2026-12-26 · 主键查找、延迟读取和回滚
+
+版本 `bb3e5d64` 的 **2,169 个注册程序全部通过**。另有 512 条 SQL 与 PostgreSQL 18.6 逐条对照，包含列名检查，全部通过。两组结果分别统计。
+
+| 测试 | 通过 / 注册 | 说明 |
+| --- | ---: | --- |
+| C++ 原生程序 | 1,228 / 1,228 | 包含目录、写入日志、存储和恢复 |
+| 前端程序 | 4 / 4 | 检查执行、会话和返回值 |
+| Python 程序 | 937 / 937 | 比上轮增加 9 个，含单独用 OpenSSL 版本运行的 TLS 超时检查 |
+
+先跑的 `750cd7b6` 有两个原生程序失败。批量删除时遇到不存在的表，未捕获的异常导致原生调用方退出。修复后，[批量删除](../tests/drop_multiple_tables_test.cpp)和[级联删除](../tests/drop_cascade_test.cpp)能收到错误返回值，先前的表仍在。客户端收到 `42P01`。表中只计修复后的完整复测，按程序名去重。
+
+### 新增检查
+
+9 个程序也在独立的 PostgreSQL 18.6 实例上运行。计划统计和强制结束进程只在本库验证。
+
+- [主键查询](../tests/integer_parameter_cast_index_protocol_e2e_test.py)覆盖三种整数宽度、正反向比较、嵌套转换、空值、越界和同名用户类型。对 9 条普通 SQL 和 126 次非空参数绑定，逐次检查扫描计数。每次查一次索引，命中读一行，未命中读零行，均未顺序扫描。
+- [类型转换](../tests/cast_projection_protocol_e2e_test.py)的 21 组检查覆盖 7 种写法，每种验证普通查询、参数查询和重新绑定。[结果列复核](../tests/prepared_result_revalidation_protocol_e2e_test.py)的 33 组检查包含删表重建、修改长度、失败事务和错误的结果格式数量。另在[原生类型测试](../tests/declared_type_physical_catalog_test.cpp)中核对了 2,684 项，包含新增的 2,049 种声明。
+- [保存点](../tests/portal_savepoint_protocol_e2e_test.py)的 36 组检查及[错误恢复](../tests/portal_savepoint_errors_protocol_e2e_test.py)的 37 组预期报错，覆盖同名保存点、回滚、关闭、名称复用和未命名查询。
+- [表结构变化](../tests/portal_ddl_protocol_e2e_test.py)、[占用冲突](../tests/portal_ddl_conflicts_protocol_e2e_test.py)和[同名表与改名](../tests/portal_bound_range_protocol_e2e_test.py)共 62 组，包含继承、级联清表、部分列别名和临时表遮蔽。
+- [延迟取行](../tests/portal_snapshot_protocol_e2e_test.py)的 32 组检查覆盖同一事务多次更新、插入再删除、双连接交错提交和搜索路径变化。本库在查询暂停且更新未提交时强制结束测试服务器，再从原目录重启。已提交的删除保留，未提交的更新撤销，原查询返回 `34000`。参考库用显式回滚验证相应的事务结果。
+
+服务器使用 CMake、GCC 13.3、C++17 和 `-O2`，测试程序自身用 `-O0` 编译。启用 OpenSSL 的服务器实测 4 组 TLS 分段输入超时并关闭连接。复测方法见[测试清单](../scripts/build_common.sh)和[性能对照](performance-report-2026-10-30.md#bound-query-20261226)。[支持范围](compatibility-contract.md#bound-query-20261226)
+
 <a id="query-fixes-20261226"></a>
 
 ## 2026-12-26 · 修复上轮失败的查询、临时视图和客户端协议问题

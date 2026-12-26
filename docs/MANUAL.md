@@ -154,6 +154,31 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="bound-query-20261226"></a>
+
+## 按整数主键查一条记录
+
+```sql
+CREATE TABLE parcels (id integer PRIMARY KEY, destination text);
+INSERT INTO parcels VALUES (1, '杭州'), (2, '南京');
+SELECT destination FROM parcels WHERE id = 2::pg_catalog.int4;
+```
+
+结果是 `南京`。应用使用 PostgreSQL 客户端协议传入参数时，同一个查询可以写成 `SELECT destination FROM parcels WHERE id = $1::integer`，把整数 2 作为第一个参数传入。
+
+对于单列有符号整数主键，等号两边可以交换。参数转换的目标类型要与主键一致。可用的组合包括 `smallint` 与 `int2`、`integer` 与 `int4`、`bigint` 与 `int8`。使用类型的实际名称时，写明 `pg_catalog` 可以避免选中其他模式下的同名类型。需要读取旧版本的行时，数据库可能改用扫描来保证结果正确。
+
+### 应用分批取数据时
+
+有些客户端会分开发送查询文本、参数和执行请求。一次绑定会得到一个可以继续读取的查询，协议里称作 portal。
+
+- 在同一事务内，普通单表查询绑定后，即使别的连接更新并提交，稍后执行时仍读取绑定时可见的行。再次绑定可以取得新的结果，具体取决于隔离级别。
+- 回滚到保存点会关闭此后绑定的查询。保存点前就开始读取的查询保留当前位置。
+- 对仍被本连接查询占用的表执行 `TRUNCATE` 等操作，可能收到 `55006`。先关闭相关查询或结束事务。如果事务已经报错，先回滚到有效的保存点或回滚整个事务。
+- 修改表结构后，如果原查询的结果列名、列数、类型或长度发生变化，客户端可能收到 `0A000`。重新准备语句，并按新的列信息读取数据。
+
+[测试用例](test-report.md#bound-query-20261226) · [具体限制](compatibility-contract.md#bound-query-20261226) · [性能对照](performance-report-2026-10-30.md#bound-query-20261226)
+
 <a id="query-fixes-20261226"></a>
 
 ## 在当前连接中筛选任务

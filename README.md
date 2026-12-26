@@ -7,6 +7,15 @@
 ## 最近更新
 
 <details>
+<summary>带类型转换的主键查询也能用索引了 · 2026-12-26</summary>
+
+按整数主键查一条记录时，写成 `id = $1::integer` 也能直接查索引。应用稍后取数据时，普通单表查询仍能读到绑定参数时的值。回滚到保存点也会关闭此后绑定的查询。
+
+[运行示例](docs/MANUAL.md#bound-query-20261226) · [测试结果](docs/test-report.md#bound-query-20261226) · [耗时对照](docs/performance-report-2026-10-30.md#bound-query-20261226)
+
+</details>
+
+<details>
 <summary>临时视图可以和普通视图同名了 · 2026-12-26</summary>
 
 不同连接可以各自创建同名的临时视图，不会覆盖原来的视图。还修复了分页查询在最后一页刚好取满时提前结束的问题。存储函数现在也可以用 `CASE` 选择要执行的语句。
@@ -21,15 +30,6 @@
 现在可以给循环起名，直接跳到下一组任务，或一次结束多层循环。循环变量与参数同名时，也能读到原参数。匿名块中有查询结果却没指定接收变量时，会报错并撤销写入。
 
 [运行示例](docs/MANUAL.md#routine-loop-20261226) · [测试结果](docs/test-report.md#routine-loop-20261226) · [耗时对照](docs/performance-report-2026-10-30.md#routine-loop-20261226)
-
-</details>
-
-<details>
-<summary>可以锁定任务编号，避免两个连接同时处理同一任务 · 2026-12-26</summary>
-
-现在可以在函数里尝试锁定一个任务编号。如果另一个连接正在处理它，可以跳过，也可以设置最长等待时间。还修复了清空表时突然停机，导致数据库无法重启的问题。
-
-[运行示例](docs/MANUAL.md#advisory-functions-20261226) · [测试结果](docs/test-report.md#advisory-functions-20261226) · [耗时对照](docs/performance-report-2026-10-30.md#advisory-functions-20261226)
 
 </details>
 

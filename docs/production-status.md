@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#query-fixes-20261226)使用版本 `ca068a8a`。2,160 个程序全部通过，512 条 SQL 与 PostgreSQL 18.6 对照通过。TLS 超时测试在启用 OpenSSL 的服务器上单独核对。此前暂停的工作已全部恢复，273 项要求中有 22 项完成、173 项部分实现、78 项待验证。
+[本轮测试](test-report.md#bound-query-20261226)使用版本 `bb3e5d64`。2,169 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。此前暂停的事项已全部恢复，273 项要求中有 22 项完成、173 项部分实现、78 项待验证。
+
+## 2026-12-26 · 主键查找和延迟取行
+
+部分带类型转换的整数主键查询可以直接查索引。普通单表查询绑定参数后，其他连接提交的修改不会改变这次查询要读的行。已验证保存点、表被占用时的报错和异常重启。查看[用法](MANUAL.md#bound-query-20261226)、[限制](compatibility-contract.md#bound-query-20261226)和[耗时对照](performance-report-2026-10-30.md#bound-query-20261226)。
 
 ## 2026-12-26 · 查询、临时视图和客户端连接
 

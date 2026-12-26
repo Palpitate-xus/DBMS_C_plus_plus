@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="bound-query-20261226"></a>
+
+## 2026-12-26 · 预备查询何时需要重新检查
+
+[PostgreSQL 的 PREPARE 文档](https://www.postgresql.org/docs/18/sql-prepare.html)说明，变更相关对象或搜索路径可能触发重新分析。[扩展查询协议](https://www.postgresql.org/docs/18/protocol-flow.html)把准备语句、绑定参数和执行分开。18.6 的 [计划缓存](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/cache/plancache.c)会检查结果类型，[PortalStart](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/tcop/pquery.c)为普通查询启动执行器并设置快照。
+
+[SQLite](https://www.sqlite.org/c3ref/prepare.html) 的新版准备接口保留原始 SQL，允许在结构变化后重新编译。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/main/prepared_statement_data.cpp) 会检查参数、搜索路径和目录版本。本库目前在单条协议消息内复用语法树和表定义。下一次绑定重新判断结果兼容性，已绑定的普通单表查询则保留自身的表标识和行可见范围。
+
+`SQL-13`、`PROTO-03`、`PROTO-04`、`TXN-01`、`TXN-02`、`TXN-05` 和 `OPT-06` 等仍为部分实现。[支持范围](compatibility-contract.md#bound-query-20261226) · [测试记录](test-report.md#bound-query-20261226) · [性能报告](performance-report-2026-10-30.md#bound-query-20261226)
+
 <a id="query-fixes-20261226"></a>
 
 ## 2026-12-26 · 预备查询、类型和存储函数

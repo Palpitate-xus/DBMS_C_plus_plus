@@ -1799,6 +1799,8 @@ SET GLOBAL AUTO_VACUUM_THRESHOLD = 1000;
 
 ### PREPARE
 
+下面的 SQL 命令使用 `?` 作为占位符。通过 PostgreSQL 客户端协议绑定 `$1` 等参数时，请参阅[按整数主键查询和分批取数据](MANUAL.md#bound-query-20261226)。
+
 **语法**
 ```sql
 PREPARE statement_name FROM 'sql_template'
