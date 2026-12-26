@@ -6772,6 +6772,18 @@ std::string commandTagFor(const std::string& sql, const std::vector<std::string>
     if (keyword == "truncate") return "TRUNCATE TABLE";
     if (keyword == "lock") return "LOCK TABLE";
     if (keyword == "create" || keyword == "alter" || keyword == "drop") {
+        // USER and GROUP are legacy spellings for roles. USER MAPPING
+        // names a different object and must keep its own command tag.
+        const auto tokens = SQLParser::tokenize(sql);
+        if (tokens.size() >= 2) {
+            const auto object = SQLParser::toLower(tokens[1]);
+            if (object == "user" && tokens.size() >= 3 && SQLParser::toLower(tokens[2]) == "mapping")
+                return keyword == "create" ? "CREATE USER MAPPING" :
+                       keyword == "alter" ? "ALTER USER MAPPING" : "DROP USER MAPPING";
+            if (object == "role" || object == "user" || object == "group")
+                return keyword == "create" ? "CREATE ROLE" :
+                       keyword == "alter" ? "ALTER ROLE" : "DROP ROLE";
+        }
         std::vector<std::string> words = splitProtocolFields(trimText(sql));
         if (words.size() >= 2) {
             std::string tag = words[0] + " " + words[1];
@@ -7680,6 +7692,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
     // multiline diagnostic payloads must not be split into result rows.
     if (executionError || (!lines.empty() && lines.front().rfind("ERROR:", 0) == 0)) {
         result.error = true;
+        bool syntaxError = false;
         if (result.errorMessage.empty()) {
             if (lines.empty()) {
                 result.errorMessage = "query failed";
@@ -7697,6 +7710,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
                     });
                 std::string msg = errorLine == lines.end()
                     ? lines.front() : *errorLine;
+                syntaxError = msg.rfind("SQL syntax error:", 0) == 0;
                 // Strip the CLI's severity prefix so the wire carries the bare
                 // message like PG: "ERROR: x" -> "x", "SQL syntax error: y"
                 // -> "y".  substr(6) used to mangle the latter to "ntax error".
@@ -7839,7 +7853,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
                    std::string::npos) {
             result.sqlState = "54000";
         } else {
-            result.sqlState = "XX000";
+            result.sqlState = syntaxError ? "42601" : "XX000";
         }
         // A status-based failure (including an implicit commit recheck)
         // has now finished rollback. Do not change RETURNING or tag handling.
@@ -8737,6 +8751,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             if (g_engine.rollbackToSavepoint(*recovery) != DBStatus::OK)
                 return false;
             session.searchPathTransaction.rollback(*recovery,session.searchPath);
+            session.restoreAuthorization(*recovery, false);
             session.workMem.rollback(*recovery);
             session.walCompression.rollback(*recovery);
             session.timeouts.rollback(*recovery, g_engine.getLockManager());
@@ -8753,6 +8768,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         }
         if (g_engine.inTransaction()) return false;
         session.searchPathTransaction.finish(session.searchPath,false);
+        session.finishAuthorization(false);
         session.workMem.finish(false);
         session.walCompression.finish(false);
         session.timeouts.finish(false, g_engine.getLockManager());

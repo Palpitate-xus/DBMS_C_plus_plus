@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -209,6 +210,46 @@ struct Session {
     int timezoneOffsetMinutes = 0; // Session timezone offset from UTC (e.g. +480 for Asia/Shanghai)
     std::string currentRole;      // SET ROLE target (empty = use original user)
     std::string originalRole;     // Session user's role (set at login)
+
+    // SET ROLE and SET SESSION AUTHORIZATION change a single effective
+    // identity. Roll them back together, leaving the login identity intact.
+    struct Authorization {
+        std::string username, originalRole, currentRole;
+        int permission;
+        explicit Authorization(const Session& session)
+            : username(session.username), originalRole(session.originalRole),
+              currentRole(session.currentRole), permission(session.permission) {}
+        void restore(Session& session) const {
+            session.username = username;
+            session.originalRole = originalRole;
+            session.currentRole = currentRole;
+            session.permission = permission;
+        }
+    };
+    std::optional<Authorization> initialAuthorization;
+    std::vector<std::pair<std::string, Authorization>> authorizationSavepoints;
+
+    void beginAuthorization() {
+        if (!initialAuthorization) initialAuthorization.emplace(*this);
+    }
+    void finishAuthorization(bool commit) {
+        if (!commit && initialAuthorization) initialAuthorization->restore(*this);
+        initialAuthorization.reset();
+        authorizationSavepoints.clear();
+    }
+    void saveAuthorization(const std::string& name) {
+        beginAuthorization();
+        authorizationSavepoints.emplace_back(name, *this);
+    }
+    void restoreAuthorization(const std::string& name, bool release) {
+        for (auto it = authorizationSavepoints.end(); it != authorizationSavepoints.begin();) {
+            --it;
+            if (it->first != name) continue;
+            if (!release) it->second.restore(*this);
+            authorizationSavepoints.erase(release ? it : it + 1, authorizationSavepoints.end());
+            return;
+        }
+    }
     std::map<std::string, std::string> userVariables; // user-defined variables @var
     std::map<std::string, int64_t> sequenceLastValues; // session-local currval state
     // PostgreSQL identifies sequence session state by relation OID, not by

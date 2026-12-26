@@ -2003,10 +2003,14 @@ public:
     std::vector<std::pair<std::string, std::string>> truncateForeignKeyReferences(
         const std::string& dbname, const std::vector<std::string>& names,
         const std::set<std::string>& targets) const;
+    // Keep column names in statement order for validation, even when a
+    // whole-table grant in the same statement covers the same privilege.
+    using ColumnPrivileges = std::vector<std::pair<TablePrivilege, std::string>>;
     void applyTablePrivileges(const std::string& dbname,
         const std::vector<std::string>& tables, const std::vector<std::string>& grantees,
         const std::set<TablePrivilege>& privileges, const std::string& actor, bool administrator,
-        bool isGrant, bool grantOption, bool cascade);
+        bool isGrant, bool grantOption, bool cascade,
+        const ColumnPrivileges& columns = {});
     void grant(const std::string& dbname, const std::string& tablename,
                const std::string& username, TablePrivilege priv,
                const std::vector<std::string>& columns = {},

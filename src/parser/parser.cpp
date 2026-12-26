@@ -6737,7 +6737,7 @@ ParseResult SQLParser::parseDrop(const std::string& sql) {
         pos++;
         if (match(tokens, pos, "trigger")) pos++;
         r.stmt = parseDropEventTrigger(tokens, pos);
-    } else if (match(tokens, pos, "role")) {
+    } else if (match(tokens, pos, "role") || match(tokens, pos, "group")) {
         pos++;
         r.stmt = parseDropRole(tokens, pos);
     } else if (match(tokens, pos, "user")) {

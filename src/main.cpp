@@ -3044,6 +3044,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
     if (!prepareNotificationTransactionCommit(s)) {
         (void)g_engine.rollbackTransaction();
         s.searchPathTransaction.finish(s.searchPath,false);
+        s.finishAuthorization(false);
         s.workMem.finish(false);
         s.walCompression.finish(false);
         s.timeouts.finish(false, g_engine.getLockManager());
@@ -3056,6 +3057,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
     if (status != DBStatus::OK) {
         if (!g_engine.inTransaction()) {
             s.searchPathTransaction.finish(s.searchPath, false);
+            s.finishAuthorization(false);
             s.workMem.finish(false);
             s.walCompression.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
@@ -3069,6 +3071,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
     }
     s.sqlClock.endTransaction();
     s.searchPathTransaction.finish(s.searchPath,true);
+    s.finishAuthorization(true);
     s.workMem.finish(true);
     s.walCompression.finish(true);
     s.timeouts.finish(true, g_engine.getLockManager());
@@ -3102,6 +3105,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
     if (hadTransaction && !prepareNotificationTransactionCommit(s)) {
         (void)g_engine.rollbackTransaction();
         s.searchPathTransaction.finish(s.searchPath,false);
+        s.finishAuthorization(false);
         s.workMem.finish(false);
         s.walCompression.finish(false);
         s.timeouts.finish(false, g_engine.getLockManager());
@@ -3113,6 +3117,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
     if (res != DBStatus::OK) {
         if (!g_engine.inTransaction()) {
             s.searchPathTransaction.finish(s.searchPath,false);
+            s.finishAuthorization(false);
             s.workMem.finish(false);
             s.walCompression.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
@@ -3125,6 +3130,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
     }
     s.sqlClock.endTransaction();
     s.searchPathTransaction.finish(s.searchPath,true);
+    s.finishAuthorization(true);
     s.workMem.finish(true);
     s.walCompression.finish(true);
     s.timeouts.finish(true, g_engine.getLockManager());
@@ -3196,6 +3202,7 @@ static bool handleRollbackTransaction(const string& sql, Session& s) {
     }
     s.sqlClock.endTransaction();
     s.searchPathTransaction.finish(s.searchPath,false);
+    s.finishAuthorization(false);
     s.workMem.finish(false);
     s.walCompression.finish(false);
     s.timeouts.finish(false, g_engine.getLockManager());
@@ -3279,6 +3286,7 @@ static bool handleSavepoint(const string& sql, Session& s) {
     }
     dbms::advisoryLockManager().savepoint(advisoryOwner(s), name);
     s.searchPathTransaction.save(name,s.searchPath);
+    s.saveAuthorization(name);
     s.workMem.save(name);
     s.walCompression.save(name);
     s.timeouts.save(name);
@@ -3309,6 +3317,7 @@ static bool handleReleaseSavepoint(const string& sql, Session& s) {
     (void)dbms::notificationManager().releaseSavepoint(s.pid, name);
     dbms::advisoryLockManager().releaseSavepoint(advisoryOwner(s), name);
     s.searchPathTransaction.release(name);
+    s.restoreAuthorization(name, true);
     s.workMem.release(name);
     s.walCompression.release(name);
     s.timeouts.release(name);
@@ -3340,6 +3349,7 @@ static bool handleRollbackToSavepoint(const string& sql, Session& s) {
     (void)dbms::notificationManager().rollbackToSavepoint(s.pid, name);
     dbms::advisoryLockManager().rollbackToSavepoint(advisoryOwner(s), name);
     s.searchPathTransaction.rollback(name,s.searchPath);
+    s.restoreAuthorization(name, false);
     s.workMem.rollback(name);
     s.walCompression.rollback(name);
     s.timeouts.rollback(name, g_engine.getLockManager());
@@ -3472,6 +3482,7 @@ static void assignSearchPath(Session& session, const string& value, bool local) 
 static bool handleResetCommand(const string& sql, Session& s) {
     // RESET ROLE
     if (sql == "reset role") {
+        if (g_engine.inTransaction()) s.beginAuthorization();
         s.currentRole = s.originalRole;
         cout << "Role reset to " << s.currentRole << endl;
         return false;
@@ -3479,6 +3490,7 @@ static bool handleResetCommand(const string& sql, Session& s) {
     if (sql == "reset session authorization") {
         string authUser = s.authenticatedUser.empty() ? s.username : s.authenticatedUser;
         int authPerm = s.authenticatedUser.empty() ? s.permission : s.authenticatedPermission;
+        if (g_engine.inTransaction()) s.beginAuthorization();
         s.username = authUser;
         s.permission = authPerm;
         s.originalRole = authUser;
@@ -3510,9 +3522,9 @@ static bool handleResetCommand(const string& sql, Session& s) {
         if (restoreSessionTimeZone(s)) return true;
         string authUser = s.authenticatedUser.empty() ? s.username : s.authenticatedUser;
         int authPerm = s.authenticatedUser.empty() ? s.permission : s.authenticatedPermission;
+        if (g_engine.inTransaction()) s.beginAuthorization();
         s.username = authUser;
         s.permission = authPerm;
-        s.currentRole = s.originalRole;
         s.originalRole = authUser;
         s.currentRole.clear();
         s.applicationName = s.defaultApplicationName;
@@ -3657,6 +3669,7 @@ static bool handleSetCommand(const string& sql, Session& s, const string& rawSql
         }
         string sessionUser = s.authenticatedUser.empty() ? s.username : s.authenticatedUser;
         if (roleName == "none") {
+            if (g_engine.inTransaction()) s.beginAuthorization();
             s.currentRole.clear();
             cout << "Role reset to " << sessionUser << endl;
             return false;
@@ -3665,6 +3678,7 @@ static bool handleSetCommand(const string& sql, Session& s, const string& rawSql
             cout << "permission denied to set role " << roleName << endl;
             return true;
         }
+        if (g_engine.inTransaction()) s.beginAuthorization();
         s.currentRole = roleName;
         cout << "Role set to " << roleName << endl;
         return false;
@@ -5354,12 +5368,14 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
         auto res = g_engine.prepareTransaction(xid, advisoryOwner(s));
         if(res!=DBStatus::OK && !g_engine.inTransaction()) {
             s.searchPathTransaction.finish(s.searchPath,false);
+            s.finishAuthorization(false);
             s.workMem.finish(false);
             s.walCompression.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
         }
         if (res == DBStatus::OK) {
             s.searchPathTransaction.finish(s.searchPath,true);
+            s.finishAuthorization(true);
             s.workMem.finish(true);
             s.walCompression.finish(true);
             s.timeouts.finish(true, g_engine.getLockManager());
@@ -7614,30 +7630,6 @@ static bool executeTablePrivilegeList(Session& session, const string& sql, bool 
         grantOption = true;
     }
     if (!sequence && (pos >= end || !ordinary.count(toLower(tokens[pos])))) return false;
-    if (!sequence && pos + 1 < end && tokens[pos + 1] == "(" &&
-        std::find(tokens.begin() + pos, on, ")") == on - 1) return false;
-    set<Privilege> privileges;
-    if (sequence && take("all")) {
-        take("privileges");
-        privileges = {Privilege::Select, Privilege::Update, Privilege::Usage};
-    } else {
-        do {
-            if (pos >= end || at("on")) throw syntax();
-            if (sequence && take("usage")) privileges.insert(Privilege::Usage);
-            else {
-                const auto privilege = ordinary.find(toLower(tokens[pos++]));
-                if (privilege == ordinary.end() || at("(")) throw unsupported();
-                if (sequence && privilege->second != Privilege::Select && privilege->second != Privilege::Update)
-                    throw dbms::DbError("0LP01", "invalid privilege for sequence");
-                privileges.insert(privilege->second);
-            }
-        } while (take(","));
-    }
-    if (!take("on")) throw syntax();
-    if (sequence) {
-        if (!take("sequence")) throw syntax();
-    } else take("table");
-
     const auto identifierToken = [&]() -> string {
         if (pos >= end || at("to") || at("from") || at("with") || at("cascade") || at("restrict")) throw syntax();
         const string& token = tokens[pos++];
@@ -7649,6 +7641,36 @@ static bool executeTablePrivilegeList(Session& session, const string& sql, bool 
                 static_cast<unsigned char>(token.front()) >= 0x80 || token.front() == '_'))) throw syntax();
         return name.name;
     };
+    dbms::StorageEngine::ColumnPrivileges columns;
+    set<Privilege> privileges;
+    if (sequence && take("all")) {
+        take("privileges");
+        privileges = {Privilege::Select, Privilege::Update, Privilege::Usage};
+    } else {
+        do {
+            if (pos >= end || at("on")) throw syntax();
+            if (sequence && take("usage")) privileges.insert(Privilege::Usage);
+            else {
+                const auto privilege = ordinary.find(toLower(tokens[pos++]));
+                if (privilege == ordinary.end() || (sequence && at("("))) throw unsupported();
+                if (sequence && privilege->second != Privilege::Select && privilege->second != Privilege::Update)
+                    throw dbms::DbError("0LP01", "invalid privilege for sequence");
+                if (take("(")) {
+                    do {
+                        columns.emplace_back(privilege->second, identifierToken());
+                    } while (take(","));
+                    if (!take(")")) throw syntax();
+                } else {
+                    privileges.insert(privilege->second);
+                }
+            }
+        } while (take(","));
+    }
+    if (!take("on")) throw syntax();
+    if (sequence) {
+        if (!take("sequence")) throw syntax();
+    } else take("table");
+
     vector<string> spellings, grantees;
     do {
         string name = dbms::SQLParser::quoteIdentifier(identifierToken());
@@ -7686,7 +7708,7 @@ static bool executeTablePrivilegeList(Session& session, const string& sql, bool 
         tables.push_back(sequence ? resolveSequencePrivilegeName(session, spelling)
                                   : resolvePrivilegeTableName(session, spelling));
     g_engine.applyTablePrivileges(session.currentDB, tables, grantees, privileges, actor,
-                                  sessionIsAdmin(session), isGrant, grantOption, cascade);
+                                  sessionIsAdmin(session), isGrant, grantOption, cascade, columns);
     if (!transaction.commit()) throw dbms::DbError("58030", "could not commit table privileges");
     cout << (isGrant ? "GRANT" : "REVOKE") << endl;
     return true;
@@ -17866,6 +17888,7 @@ static bool setSessionAuthorization(Session& s, const string& targetRaw) {
         cout << "User " << target << " not exist" << endl;
         return true;
     }
+    if (g_engine.inTransaction()) s.beginAuthorization();
     s.username = target;
     s.permission = perm;
     s.originalRole = target;
@@ -35428,15 +35451,18 @@ static bool executeInternal(const string& rawSql, Session& s,
                 return false;
             }
         }
-        // A qualified type name is not a column reference. For restricted
-        // readers, check bound input columns (including filters and ordering)
-        // instead of splitting a cast at the dot in its type name.
+        // Check restricted readers against bound column identities, including
+        // predicates and ordering. Text splitting loses quoted names and can
+        // mistake a qualified type name for a column reference.
         if (queryDb == s.currentDB && originalSelect && originalSelect->fromClause &&
             originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
             originalSelect->locking.empty() && originalSelect->ctes.empty() &&
             originalSelect->setOp == dbms::SetOp::None &&
             any_of(originalSelect->selectList.begin(), originalSelect->selectList.end(),
-                   [](const auto& item) { return arrayCastColumn(item.expr.get()) != nullptr; }) &&
+                   [](const auto& item) {
+                       return dynamic_cast<const dbms::ColumnRefExpr*>(item.expr.get()) ||
+                              arrayCastColumn(item.expr.get());
+                   }) &&
             !isTempTable(s, tnameOrig) && !canReadWholeTable(s, tname) &&
             dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*originalSelect)) {
             auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(queryDb, effectiveRawSql));
@@ -43594,6 +43620,7 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
                 // SET and RESET capture the path lazily when a statement's
                 // implicit transaction first changes it.
                 session.searchPathTransaction.finish(session.searchPath, success);
+                session.finishAuthorization(success);
                 session.workMem.finish(success);
                 session.walCompression.finish(success);
                 session.timeouts.finish(success, g_engine.getLockManager());
