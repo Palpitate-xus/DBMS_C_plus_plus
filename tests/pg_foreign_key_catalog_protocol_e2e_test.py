@@ -80,6 +80,82 @@ def binary_keys(wire, owner):
     assert wire.client.data_row_values(frames) == [[encoded(3, 2), encoded(1, 2)]], frames
 
 
+OPERATORS = ("conpfeqop", "conppeqop", "conffeqop")
+MIXED = ((533, 410, 607, 1120, 1752), (96, 410, 607, 620, 1752), (94, 410, 607, 670, 1752))
+
+
+def check_operators(wire, ready=b"I"):
+    sql = ("SELECT conname,conkey,confkey,conpfeqop,conppeqop,conffeqop,confdelsetcols "
+           "FROM pg_catalog.pg_constraint WHERE conname IN ('mixed_ops','parent_ops') ORDER BY conname")
+    arrays = tuple("{" + ",".join(map(str, values)) + "}" for values in MIXED)
+    fields = [("conname", 19), ("conkey", 1005), ("confkey", 1005)]
+    fields.extend((name, 1028) for name in OPERATORS)
+    fields.append(("confdelsetcols", 1005))
+    for extended in (False, True):
+        mode = Wire(wire.client, wire.sock, extended)
+        mode.query(sql, rows=[("mixed_ops", "{2,3,4,5,6}", "{3,1,2,4,5}", *arrays, "{2,4}"),
+                              ("parent_ops", "{1,2,3,4,5}", None, None, None, None, None)],
+                   fields=fields, tag="SELECT 2", ready=ready)
+        mode.query("SELECT conpfeqop[1] AS a,conppeqop[1] AS b,conffeqop[1] AS c,conpfeqop[6] AS d "
+                   "FROM pg_constraint WHERE conname='mixed_ops'",
+                   rows=[("533", "96", "94", None)], fields=[(name, 26) for name in "abcd"], ready=ready)
+
+
+def binary_operators(wire):
+    sql = ("SELECT conpfeqop,conppeqop,conffeqop FROM pg_catalog.pg_constraint "
+           "WHERE conrelid=$1 AND conname='mixed_ops'")
+    owner = relation_oid(wire, "fk_child.op_child")
+    frames = wire.exchange(wire.parse(sql, oids=(26,)) +
+                           wire.bind(arguments=(struct.pack("!I", int(owner)),), input_formats=(1,), result_format=1) +
+                           wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+    assert b"".join(kind for kind, _ in frames) == b"12TDCZ", frames
+    assert wire.client.row_description_fields(frames) == [
+        (name.encode(), 2606, number, 1028, -1, -1, 1) for number, name in enumerate(OPERATORS, 23)], frames
+
+    def encode(values):
+        header = struct.pack("!IIIII", 1, 0, 26, len(values), 1)
+        return header + b"".join(struct.pack("!II", 4, v) for v in values)
+
+    assert wire.client.data_row_values(frames) == [[encode(values) for values in MIXED]], frames
+
+
+def polymorphic_operators(wire):
+    # Domains resolve to the underlying integer family. Enum and array
+    # operator identities must not depend on the OIDs assigned at CREATE.
+    wire.command("CREATE DOMAIN fk_parent.di_ops AS integer", "CREATE DOMAIN")
+    wire.command("CREATE DOMAIN fk_parent.dn_ops AS fk_parent.di_ops", "CREATE DOMAIN")
+    wire.command("CREATE TYPE fk_parent.color_ops AS ENUM ('red','blue')", "CREATE TYPE")
+    wire.command("CREATE TABLE fk_parent.extra_p(a fk_parent.dn_ops,b fk_parent.color_ops,c text[],"
+                 "d varchar(10),e uuid,PRIMARY KEY(a,b,c,d,e))", "CREATE TABLE")
+    wire.command("CREATE TABLE fk_child.extra_c(a bigint,b fk_parent.color_ops,c text[],d name,e uuid,"
+                 "CONSTRAINT type_ops FOREIGN KEY(a,b,c,d,e) REFERENCES fk_parent.extra_p)", "CREATE TABLE")
+    wire.query("SELECT conpfeqop,conppeqop,conffeqop FROM pg_constraint WHERE conname='type_ops'",
+               rows=[("{15,3516,1070,260,2972}", "{96,3516,1070,98,2972}", "{410,3516,1070,93,2972}")],
+               fields=[(name, 1028) for name in OPERATORS])
+    wire.query("SELECT conpfeqop[2:4] AS s,conffeqop[4] AS v,cardinality(conppeqop) AS n "
+               "FROM pg_constraint WHERE conname='type_ops'", rows=[("{3516,1070,260}", "93", "5")],
+               fields=[("s", 1028), ("v", 26), ("n", 23)])
+
+
+def operator_lifecycle(wire):
+    wire.command("CREATE TABLE fk_parent.op_parent(a bigint,b oid,c integer,d real,e numeric,"
+                 "CONSTRAINT parent_ops PRIMARY KEY(a,b,c,d,e))", "CREATE TABLE")
+    wire.command("CREATE TABLE fk_child.op_child(id int,x smallint,y bigint,z integer,u double precision,v int,"
+                 "CONSTRAINT mixed_ops FOREIGN KEY(x,y,z,u,v) REFERENCES fk_parent.op_parent(c,a,b,d,e) "
+                 "ON DELETE SET NULL (x,z))", "CREATE TABLE")
+    check_operators(wire)
+    binary_operators(wire)
+    wire.command("BEGIN", "BEGIN", b"T")
+    wire.command("ALTER TABLE fk_child.op_child DROP CONSTRAINT mixed_ops", "ALTER TABLE", b"T")
+    wire.command("ALTER TABLE fk_child.op_child ADD CONSTRAINT mixed_ops FOREIGN KEY (y,z,x,u,v) "
+                 "REFERENCES fk_parent.op_parent(c,b,a,d,e) NOT VALID", "ALTER TABLE", b"T")
+    wire.query("SELECT conpfeqop,conppeqop,conffeqop FROM pg_constraint WHERE conname='mixed_ops'",
+               rows=[("{15,607,1868,1120,1752}", "{96,607,410,620,1752}", "{410,607,94,670,1752}")],
+               fields=[(name, 1028) for name in OPERATORS], ready=b"T")
+    wire.command("ROLLBACK", "ROLLBACK")
+    check_operators(wire)
+
+
 def assert_definition(wire, oid, expected, ready=b"I"):
     for pretty in ("", ", false", ", true"):
         wire.query(f"SELECT pg_catalog.pg_get_constraintdef('{oid}'::oid{pretty}) AS v",
@@ -151,6 +227,14 @@ def main():
     wire = Wire(review.client, review.sock)
     try:
         setup(wire)
+        operator_lifecycle(wire)
+        polymorphic_operators(wire)
+        if review.server:
+            review.runner.restart_ours_after_crash(review.server, review.client)
+            review.sock = review.server["sock"]
+            wire = Wire(review.client, review.sock)
+            check_operators(wire)
+            binary_operators(wire)
         wire.command(EXTRA, "ALTER TABLE")
         namespace = value(wire, "SELECT oid FROM pg_catalog.pg_namespace WHERE nspname='fk_child'")
         owner = relation_oid(wire, "fk_child.payments")

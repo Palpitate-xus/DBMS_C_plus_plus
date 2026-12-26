@@ -6312,7 +6312,7 @@ bool constraintColumnValuesEqual(const Column& column,
 // PostgreSQL resolves an integer FK against an oid parent using the oid
 // equality operator. Cast only the lookup/lock key, never the stored child.
 static bool integerOidReference(const Column& local, const Column& parent) {
-    if (parent.dataType != "oid" || parent.isArray || local.isArray || local.isUnsigned)
+    if (!fixedObjectNumber(parent) || local.isArray || local.isUnsigned)
         return false;
     const auto& type = local.dataType;
     return type == "smallint" || type == "int2" || type == "int" || type == "integer" ||
@@ -6342,7 +6342,7 @@ static bool normalizeForeignKeyValues(const TableSchema& child, const std::vecto
         const TableSchema& parent, const std::vector<size_t>& referenced, std::vector<std::string>& values) {
     for (size_t i = 0; i < referenced.size(); ++i) {
         const auto& target = parent.cols[referenced[i]];
-        if (target.dataType != "oid") continue;
+        if (!fixedObjectNumber(target)) continue;
         const auto local = std::find_if(child.cols.begin(), child.cols.end(),
             [&](const Column& col) { return col.dataName == names[i]; });
         if (local == child.cols.end() || !normalizeForeignKeyValue(*local, target, values[i])) return false;
@@ -6351,6 +6351,11 @@ static bool normalizeForeignKeyValues(const TableSchema& child, const std::vecto
 }
 
 static bool unsupportedOidCascade(const Column& local, const Column& parent) {
+    if (!fixedObjectNumber(parent)) return false;
+    // Both regclass and regtype use oid equality, but there is no
+    // assignment cast directly from one reg* type to the other.
+    if (fixedObjectNumber(local))
+        return local.dataType != parent.dataType && local.dataType != "oid" && parent.dataType != "oid";
     return integerOidReference(local, parent) && (local.dataType == "smallint" || local.dataType == "int2");
 }
 
@@ -25104,8 +25109,13 @@ bool foreignKeyColumnTypesCompatible(const Column& local,
     };
     const std::string localType = baseType(local);
     const std::string referencedType = baseType(referenced);
-    if (localType == referencedType || integerOidReference(local, referenced)) return true;
+    if (localType == referencedType) return true;
     if (local.isArray) return false;
+    if (fixedObjectNumber(referenced) &&
+        (fixedObjectNumber(local) || integerOidReference(local, referenced))) return true;
+    // bpchar_ops has no name equality or implicit cast from name.
+    if (source != ForeignKeySource::Stored && referencedType == "character" && localType == "name")
+        return false;
 
     const TypeEntry* localEntry =
         TypeRegistry::instance().findType(localType);
@@ -30529,7 +30539,7 @@ std::optional<DBStatus> probeReferencedParent(StorageEngine& engine, const std::
         parent.rowLevelSecurity || engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE)
         return {};
 
-    if (referenced.size() == 1 && parent.cols[referenced.front()].dataType == "oid") {
+    if (referenced.size() == 1 && fixedObjectNumber(parent.cols[referenced.front()])) {
         // A stale index entry must never prove a reference. Both helpers
         // recheck visibility and the stored key; a miss still falls back.
         const auto ordinal = referenced.front();
@@ -37960,17 +37970,25 @@ DBStatus StorageEngine::insertInternal(
             referencedColumns.push_back(referencedColumn);
         }
         std::vector<std::string> converted;
-        if (std::any_of(referencedColumns.begin(), referencedColumns.end(),
-                [&](size_t i) { return refTbl.cols[i].dataType == "oid"; })) {
-            converted.reserve(fk.colNames.size());
-            for (const auto& name : fk.colNames) converted.push_back(actualValues.at(name));
-            if (!normalizeForeignKeyValues(tbl, fk.colNames, refTbl, referencedColumns, converted)) {
+        for (size_t i = 0; i < referencedColumns.size(); ++i) {
+            const auto& target = refTbl.cols[referencedColumns[i]];
+            if (!fixedObjectNumber(target)) continue;
+            const auto local = std::find_if(tbl.cols.begin(), tbl.cols.end(),
+                [&](const Column& col) { return col.dataName == fk.colNames[i]; });
+            if (local == tbl.cols.end()) {
+                unlockTable();
+                return DBStatus::CORRUPTED_DATA;
+            }
+            if (!integerOidReference(*local, target)) continue;
+            if (converted.empty()) converted.resize(fk.colNames.size());
+            converted[i] = actualValues.at(fk.colNames[i]);
+            if (!normalizeForeignKeyValue(*local, target, converted[i])) {
                 unlockTable();
                 throw DbError("22003", "OID out of range");
             }
         }
         const auto referenceValue = [&](size_t i) -> const std::string& {
-            return converted.empty() ? actualValues.at(fk.colNames[i]) : converted[i];
+            return converted.empty() || converted[i].empty() ? actualValues.at(fk.colNames[i]) : converted[i];
         };
         std::optional<ReadView> referenceView;
         // Immediate references also need to survive until commit. Otherwise
@@ -45612,7 +45630,8 @@ DBStatus StorageEngine::updateInternal(
                         tbl.cols[localColumnIndex].dataName;
                     if (unsupportedOidCascade(tbl.cols[localColumnIndex], tbl.cols[referencedColumnIndex])) {
                         lockManager_.unlock(tablename);
-                        throw DbError("42804", "cannot assign oid to smallint column " + localColumnName);
+                        throw DbError("42804", "cannot assign " + tbl.cols[referencedColumnIndex].dataType +
+                            " to " + tbl.cols[localColumnIndex].dataType + " column " + localColumnName);
                     }
                     if (pendingColumnIsNull(referencedColumnIndex)) {
                         selfReferentialAssignments[localColumnName] =
@@ -46071,7 +46090,7 @@ DBStatus StorageEngine::updateInternal(
                     // PostgreSQL compares existing keys before queuing an UPDATE.
                     // For a tuple created by this transaction, only its final
                     // version needs checking. Consult the undo log only on error.
-                    if (target.dataType == "oid" && wideOidSource(source) &&
+                    if (fixedObjectNumber(target) && wideOidSource(source) &&
                         (!oidInRange(oldValue) || !oidInRange(localValues[valueIndex]))) {
                         if (std::none_of(context.txnLog.rbegin(), context.txnLog.rend(), [&](const auto& entry) {
                                 return entry.rowIdx == rid && entry.tableName == tablename &&
@@ -46696,14 +46715,15 @@ DBStatus StorageEngine::updateInternal(
                         }
 
                         // PostgreSQL plans the assignment even if no child matches.
-                        // oid has no assignment cast to smallint.
+                        // Comparison and assignment can use different casts.
                         if (fk.onUpdate == "cascade") {
                             for (size_t i = 0; i < fkColIndices.size(); ++i) {
                                 const auto& local = otherTbl.cols[fkColIndices[i]];
                                 if (unsupportedOidCascade(local, tbl.cols[referencedColumnIndices[i]])) {
                                     for (const auto& acquired : acquiredTables) lockManager_.unlock(acquired);
                                     lockManager_.unlock(tablename);
-                                    throw DbError("42804", "cannot assign oid to smallint column " + local.dataName);
+                                    throw DbError("42804", "cannot assign " + tbl.cols[referencedColumnIndices[i]].dataType +
+                                        " to " + local.dataType + " column " + local.dataName);
                                 }
                             }
                         }

@@ -45,6 +45,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1823,6 +1824,76 @@ ReferentialAction referentialAction(std::string_view stored) {
 
 namespace {
 
+// PostgreSQL 18.6 pg_opclass / pg_amop, default B-tree strategy 3.
+// Resolve domains before looking up the operator. Arrays, records and
+// enums use polymorphic operators, independent of the database's OIDs.
+Oid equalityInput(const DatumType& type) {
+    if (type.kind == DatumKind::Array) return 2277;
+    if (type.kind == DatumKind::Record) return 2249;
+    if (type.enumType) return 3500;
+    switch (type.codecOid) {
+        case 1043: return 25; // varchar uses text_ops
+        case 650: return 869; // cidr uses inet_ops
+        case 24: case 2205: case 2206: case 4089: case 4096: return 26;
+        case 3904: case 3906: case 3908: case 3910: case 3912: case 3926: return 3831;
+        default: return type.codecOid;
+    }
+}
+
+Oid equalityOperator(Oid left, Oid right) {
+    for (const auto& op : index_predicate::operators)
+        if (op.left == left && op.right == right) return op.ids[0].op;
+    struct Entry { Oid left, right, op; };
+    static constexpr Entry operators[] = {
+        {17,17,1955}, {18,18,92}, {19,19,93}, {19,25,254}, {25,19,260}, {25,25,98},
+        {26,26,607}, {27,27,387}, {30,30,649},
+        {700,700,620}, {700,701,1120}, {701,700,1130}, {701,701,670},
+        {774,774,3362}, {790,790,900}, {829,829,1220}, {869,869,1201}, {1042,1042,1054},
+        {1082,1082,1093}, {1082,1114,2347}, {1082,1184,2360}, {1083,1083,1108},
+        {1114,1082,2373}, {1114,1114,2060}, {1114,1184,2536},
+        {1184,1082,2386}, {1184,1114,2542}, {1184,1184,1320}, {1186,1186,1330},
+        {1266,1266,1550}, {1560,1560,1784}, {1562,1562,1804}, {1700,1700,1752},
+        {2249,2249,2988}, {2277,2277,1070}, {2950,2950,2972}, {3220,3220,3222},
+        {3500,3500,3516}, {3614,3614,3629}, {3615,3615,3676}, {3802,3802,3240},
+        {3831,3831,3882}, {4537,4537,2860}, {5069,5069,5068},
+    };
+    for (const auto& op : operators)
+        if (op.left == left && op.right == right) return op.op;
+    return INVALID_OID;
+}
+
+struct ComparisonTypes {
+    std::vector<Oid> child, parent;
+};
+
+struct ComparisonOperators {
+    std::vector<Oid> parentChild, parentParent, childChild;
+};
+
+ComparisonOperators comparisonOperators(DatumMetadataFactory& factory, const ComparisonTypes& types) {
+    ComparisonOperators result;
+    for (size_t i = 0; i < types.parent.size(); ++i) {
+        const auto parent = factory.type(types.parent[i]);
+        const auto child = factory.type(types.child[i]);
+        if (!parent || !child || !parent->codecOid || !child->codecOid)
+            throw DbError("XX001", "foreign key column type is missing");
+        const auto input = equalityInput(*parent);
+        const auto pp = equalityOperator(input, input);
+        if (!pp) return {}; // No PostgreSQL operator for a local extension.
+        // The right operand is the child's actual base type. For example,
+        // name = varchar uses name equality, while name = text has its own
+        // operator. With no cross-type operator PostgreSQL coerces both
+        // operands to the parent index input, including for FK = FK.
+        const auto right = parent->codecOid == child->codecOid ? input : child->codecOid;
+        const auto pf = equalityOperator(input, right);
+        const auto ff = pf ? equalityOperator(right, right) : pp;
+        result.parentChild.push_back(pf ? pf : pp);
+        result.parentParent.push_back(pp);
+        result.childChild.push_back(ff);
+    }
+    return result;
+}
+
 struct StoredDefinition {
     const ForeignKey& key;
     Oid ownerNamespace;
@@ -1847,17 +1918,32 @@ struct PrimaryDefinition {
 // projecting its fields or reconstructing SQL. The caller holds the read fence.
 class DefinitionReader {
 public:
-    DefinitionReader(const StorageEngine& engine, const std::string& database)
-        : engine_(engine), database_(database), metadata_(engine.catalogService().metadataSnapshot(database, false)) {
-        for (const auto& row : metadata_.relations) relations_.emplace(row.oid, &row);
-        for (const auto& space : metadata_.namespaces) namespaces_.emplace(space.oid, space.nspname);
-        for (const auto& field : metadata_.attributes)
-            if (field.attnum > 0 && !field.attisdropped) attributes_[field.attrelid].push_back(&field);
+    DefinitionReader(const StorageEngine& engine, const std::string& database,
+                     const CatalogManager::ConstraintIdentities& keys)
+        : engine_(engine), database_(database), metadata_(engine.catalogService().declarationSnapshot(database)) {
+        // Keep the current immutable declaration generation alive. Only
+        // group attributes belonging to the selected tables and indexes.
+        for (const auto& [owner, identity] : keys.primary) {
+            attributes_.try_emplace(owner);
+            attributes_.try_emplace(identity.index);
+        }
+        for (const auto& [key, identity] : keys.foreign) {
+            attributes_.try_emplace(key.first);
+            attributes_.try_emplace(identity.referenced);
+        }
+        for (const auto& entry : keys.referencedPrimaryIndexes) attributes_.try_emplace(entry.second);
+        for (const auto& space : metadata_->namespaces) namespaces_.emplace(space.oid, space.nspname);
+        for (const auto& field : metadata_->attributes) {
+            if (field.attnum <= 0 || field.attisdropped) continue;
+            const auto found = attributes_.find(field.attrelid);
+            if (found != attributes_.end()) found->second.push_back(&field);
+        }
     }
 
-    const CatalogManager::MetadataSnapshot& metadata() const { return metadata_; }
+    const CatalogManager::MetadataSnapshot& metadata() const { return *metadata_; }
 
-    StoredDefinition read(const CatalogManager::ForeignKeyIdentities::value_type& entry) {
+    StoredDefinition read(const CatalogManager::ForeignKeyIdentities::value_type& entry,
+                          ComparisonTypes* types = nullptr) {
         checkForQueryInterrupt();
         const auto& [owner, name] = entry.first;
         const auto& child = relation(owner);
@@ -1871,8 +1957,9 @@ public:
         if ((fk->refTable != target && (namespaces_.at(parent.relnamespace) != "public" || fk->refTable != "public__" + target)) ||
             fk->colNames.empty() || fk->colNames.size() != fk->refCols.size())
             throw DbError("XX001", "foreign key identity differs from its stored definition");
-        return {*fk, child.relnamespace, columnNumbers(owner, fk->colNames),
-            columnNumbers(parent.oid, fk->refCols), columnNumbers(owner, fk->deleteSetColumns),
+        return {*fk, child.relnamespace, columnNumbers(owner, fk->colNames, types ? &types->child : nullptr),
+            columnNumbers(parent.oid, fk->refCols, types ? &types->parent : nullptr),
+            columnNumbers(owner, fk->deleteSetColumns),
             flag(name, "deferrable"),
             flag(name, "initially_deferred"), flag(name, "validated", !flag(name, "not_valid"))};
     }
@@ -1899,8 +1986,7 @@ public:
 private:
     const StorageEngine& engine_;
     const std::string& database_;
-    const CatalogManager::MetadataSnapshot metadata_;
-    std::map<Oid, const PgClassRow*> relations_;
+    const CatalogManager::Declarations metadata_;
     std::map<Oid, std::string_view> namespaces_;
     std::unordered_map<Oid, std::vector<const PgAttributeRow*>> attributes_;
     Oid current_ = INVALID_OID;
@@ -1908,9 +1994,9 @@ private:
     std::map<std::string, std::string> params_;
 
     const PgClassRow& relation(Oid oid) const {
-        const auto found = relations_.find(oid);
-        if (found == relations_.end()) throw DbError("XX001", "constraint catalog relation is missing");
-        return *found->second;
+        const auto& positions = metadata_->relationPositions(oid);
+        if (positions.size() != 1) throw DbError("XX001", "missing or ambiguous constraint catalog relation");
+        return metadata_->relations[positions.front()];
     }
 
     std::string physical(const PgClassRow& row) const {
@@ -1953,7 +2039,8 @@ private:
         return columns;
     }
 
-    std::vector<int16_t> columnNumbers(Oid relation, const std::vector<std::string>& columns) const {
+    std::vector<int16_t> columnNumbers(Oid relation, const std::vector<std::string>& columns,
+                                       std::vector<Oid>* types = nullptr) const {
         const auto found = attributes_.find(relation);
         if (found == attributes_.end()) throw DbError("XX001", "constraint catalog fields are missing");
         const auto& fields = found->second;
@@ -1965,6 +2052,7 @@ private:
             });
             if (field == fields.end()) throw DbError("XX001", "constraint catalog field is missing");
             numbers.push_back((*field)->attnum);
+            if (types) types->push_back((*field)->atttypid);
         }
         return numbers;
     }
@@ -1988,15 +2076,23 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
         throw DbError("55P03", "constraint catalog read conflicts with an active database writer");
     const auto keys = engine.catalogService().constraintIdentities(database, ownerFilter, referencedFilter, constraintFilter);
     if (keys.foreign.empty() && keys.primary.empty()) return {};
-    DefinitionReader reader(engine, database);
-    const auto keyType = DatumMetadataFactory(reader.metadata()).type(1005);
+    DefinitionReader reader(engine, database, keys);
+    DatumMetadataFactory factory(reader.metadata());
+    const auto keyType = factory.type(1005);
+    const auto opType = factory.type(1028);
+    if (!opType || opType->kind != DatumKind::Array || !opType->arrayElement ||
+        opType->arrayElement->actualOid != 26)
+        throw DbError("XX001", "constraint operators have no oid array type");
     if (!keyType || keyType->kind != DatumKind::Array || !keyType->arrayElement ||
         keyType->arrayElement->actualOid != 21)
         throw DbError("XX001", "constraint column numbers have no smallint array type");
-    const auto array = [&](const std::vector<int16_t>& columns) {
+    const auto array = [&](const auto& columns) {
+        constexpr bool operators = std::is_same_v<typename std::decay_t<decltype(columns)>::value_type, Oid>;
+        const char* type = operators ? "oid[]" : "smallint[]";
+        if (columns.empty()) return ExprValue(type, "", true);
         std::string text = "{";
         auto value = std::make_shared<CompoundDatum>();
-        value->type = keyType;
+        value->type = operators ? opType : keyType;
         value->dimensions.push_back({static_cast<int32_t>(columns.size()), 1});
         value->arrayElements.emplace();
         value->arrayElements->reserve(columns.size());
@@ -2005,9 +2101,9 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
             if (text.size() > 1) text += ',';
             const auto element = std::to_string(number);
             text += element;
-            value->arrayElements->emplace_back("smallint", element);
+            value->arrayElements->emplace_back(operators ? "oid" : "smallint", element);
         }
-        ExprValue result("smallint[]", text + '}');
+        ExprValue result(type, text + '}');
         result.compound = std::move(value);
         return result;
     };
@@ -2024,12 +2120,15 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
             boolean(row.deferrable), boolean(row.initiallyDeferred), boolean(true), boolean(true),
             oid(owner), oid(0), oid(identity.index), oid(0), oid(0), code(' '), code(' '), code(' '),
             boolean(true), ExprValue("smallint", "0"), boolean(true), boolean(false), array(row.numbers),
-            ExprValue("smallint[]", "", true), ExprValue("smallint[]", "", true)});
+            ExprValue("smallint[]", "", true), ExprValue("oid[]", "", true), ExprValue("oid[]", "", true),
+            ExprValue("oid[]", "", true), ExprValue("smallint[]", "", true)});
     }
     for (const auto& entry : keys.foreign) {
         const auto& [owner, name] = entry.first;
         const auto& identity = entry.second;
-        const auto row = reader.read(entry);
+        ComparisonTypes types;
+        const auto row = reader.read(entry, &types);
+        const auto ops = comparisonOperators(factory, types);
         auto supporting = ExprValue("oid", "", true);
         const auto index = keys.referencedPrimaryIndexes.find(identity.referenced);
         if (index != keys.referencedPrimaryIndexes.end() && reader.referencesPrimaryIndex(index->second, row.key.refCols))
@@ -2040,7 +2139,7 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
             code(referentialAction(row.key.onUpdate).code), code(referentialAction(row.key.onDelete).code),
             code(row.key.matchFull ? 'f' : 's'),
             boolean(true), ExprValue("smallint", "0"), boolean(true), boolean(false), array(row.localColumns), array(row.referencedColumns),
-            row.deleteSetColumns.empty() ? ExprValue("smallint[]", "", true) : array(row.deleteSetColumns)});
+            array(ops.parentChild), array(ops.parentParent), array(ops.childChild), array(row.deleteSetColumns)});
     }
     return result;
 }
@@ -2053,7 +2152,7 @@ std::optional<std::string> definition(const StorageEngine& engine, const std::st
         throw DbError("55P03", "constraint definition read conflicts with an active database writer");
     const auto keys = engine.catalogService().constraintIdentities(database, {}, {}, constraint);
     if (keys.foreign.empty() && keys.primary.empty()) return {};
-    DefinitionReader reader(engine, database);
+    DefinitionReader reader(engine, database, keys);
     if (!keys.primary.empty()) {
         const auto& [owner, identity] = *keys.primary.begin();
         const auto row = reader.readPrimary(owner, identity.index);

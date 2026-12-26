@@ -173,6 +173,48 @@ def oid_keys(test, query, restart, parent, child):
     query(f"DROP TABLE {parent}")
 
 
+def object_keys(query, restart, parent, child):
+    # Object aliases share oid comparisons. Assignment to another alias
+    # during a cascade is stricter than the initial comparison.
+    for target in ("regclass", "regtype", "oid"):
+        query(f"CREATE TABLE {parent}(k {target} PRIMARY KEY)")
+        for local in ("regtype", "regclass", "oid", "integer", "smallint", "bigint"):
+            query(f"CREATE TABLE {child}(v {local} CONSTRAINT obj_fk REFERENCES {parent}(k) "
+                  "ON UPDATE CASCADE ON DELETE CASCADE)")
+            query(f"INSERT INTO {parent} VALUES ('4294967295')")
+            original = "-1" if local in ("integer", "smallint") else "4294967295"
+            query(f"INSERT INTO {child} VALUES ('{original}')")
+            query(f"INSERT INTO {child} VALUES ('0')", "23503")
+            assert query("SELECT conpfeqop,conppeqop,conffeqop FROM pg_constraint "
+                         "WHERE conname='obj_fk'") == [["{607}", "{607}", "{607}"]]
+            if target == "regtype" and local == "integer":
+                restart()
+            incompatible = local == "smallint" or {target, local} == {"regclass", "regtype"}
+            query(f"UPDATE {parent} SET k='4294967294'", "42804" if incompatible else None)
+            expected = original if incompatible else "-2" if local == "integer" else "4294967294"
+            assert query(f"SELECT v FROM {child}") == [[expected]]
+            query(f"DELETE FROM {parent}")
+            assert query(f"SELECT v FROM {child}") == []
+            query(f"DROP TABLE {child}")
+        query(f"DROP TABLE {parent}")
+
+    # Resolve a real type name once. Both sides must compare by oid.
+    query(f"CREATE TABLE {parent}(k regtype PRIMARY KEY)")
+    query(f"INSERT INTO {parent} VALUES ('integer')")
+    query(f"CREATE TABLE {child}(v oid REFERENCES {parent}(k) DEFERRABLE INITIALLY DEFERRED)")
+    query(f"INSERT INTO {child} VALUES (23)")
+    query(f"DELETE FROM {parent}", "23503")
+    query(f"INSERT INTO {child} VALUES (20)", "23503")
+    query(f"DROP TABLE {child}")
+    query(f"DROP TABLE {parent}")
+    query(f"CREATE TABLE {parent}(k char(10) PRIMARY KEY)")
+    query(f"CREATE TABLE {child}(v name REFERENCES {parent})", "42804")
+    query(f"CREATE TABLE {child}(v name)")
+    query(f"ALTER TABLE {child} ADD FOREIGN KEY(v) REFERENCES {parent} NOT VALID", "42804")
+    query(f"DROP TABLE {child}")
+    query(f"DROP TABLE {parent}")
+
+
 def main():
     test = Review('foreign_key_definition')
     token = uuid.uuid4().hex[:10]
@@ -264,6 +306,7 @@ def main():
         absent()
         numeric_keys(query, absent, parent, child)
         oid_keys(test, query, restart, parent, child)
+        object_keys(query, restart, parent, child)
         print('FOREIGN_KEY_DEFINITION_COMPLETE')
     finally:
         if not test.server:

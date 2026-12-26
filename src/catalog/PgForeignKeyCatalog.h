@@ -32,10 +32,12 @@ inline const QueryRowDescriptor& descriptor() {
         auto result = system_catalog::ownedDescriptor(fields,
             {"oid", "conname", "connamespace", "contype", "condeferrable", "condeferred", "conenforced",
              "convalidated", "conrelid", "contypid", "conindid", "conparentid", "confrelid", "confupdtype", "confdeltype",
-             "confmatchtype", "conislocal", "coninhcount", "connoinherit", "conperiod", "conkey", "confkey", "confdelsetcols"});
+             "confmatchtype", "conislocal", "coninhcount", "connoinherit", "conperiod", "conkey", "confkey",
+             "conpfeqop", "conppeqop", "conffeqop", "confdelsetcols"});
         for (auto& column : result) {
             column.physicalRelationOid = relationOid;
             if (column.typeOid == 1005) column.type = "smallint[]";
+            if (column.typeOid == 1028) column.type = "oid[]";
         }
         return result;
     }();
