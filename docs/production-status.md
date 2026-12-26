@@ -6,7 +6,13 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#fk-count-20261226)使用版本 `0d2623a9`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#constraint-names-20261226)使用版本 `802f6a8e`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 按名称管理唯一约束
+
+新版会保存列级唯一约束的显式名称，也会为建表或改表时声明的复合唯一键生成名称。已验证重命名、外键引用、重启和删除。旧表已经丢失的名称无法自动恢复。按名称改变检查时间时，同一事务可复用表结构，首次仍要检查所在模式的表。
+
+[用法和限制](MANUAL.md#constraint-names-20261226) · [测试结果](test-report.md#constraint-names-20261226) · [性能报告](performance-report-2026-10-30.md#constraint-names-20261226)
 
 ## 2026-12-26 · 在一张表上使用更多约束
 

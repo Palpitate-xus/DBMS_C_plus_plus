@@ -6,6 +6,7 @@
 
 - [支持的功能和限制](compatibility-contract.md)和[项目现状](production-status.md#当前状态与验证范围)
 - [与 PostgreSQL 18.6 的对比](postgresql-comparison.md)、[逐项功能清单](postgresql-18-gap-audit.md)及其 [JSON 版本](gap-progress.json)
+- [按名字管理唯一约束](MANUAL.md#constraint-names-20261226)、[重启后检查关联记录](test-report.md#constraint-names-20261226)及[读写耗时](performance-report-2026-10-30.md#constraint-names-20261226)
 - [为一张表添加多个外键](MANUAL.md#fk-count-20261226)、[升级与恢复测试](test-report.md#fk-count-20261226)及[读写耗时](performance-report-2026-10-30.md#fk-count-20261226)
 - [查看外键如何比较两张表的列](MANUAL.md#fk-operators-20261226)、[协议和恢复测试](test-report.md#fk-operators-20261226)及[查询耗时](performance-report-2026-10-30.md#fk-operators-20261226)
 - [用整数引用对象编号](MANUAL.md#fk-oid-20261226)、[边界值和事务测试](test-report.md#fk-oid-20261226)及[主键和唯一键查找耗时](performance-report-2026-10-30.md#fk-oid-20261226)

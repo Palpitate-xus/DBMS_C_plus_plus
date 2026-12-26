@@ -8,6 +8,18 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="constraint-names-20261226"></a>
+
+## 2026-12-26 · 按名称查找约束和验证单列外键
+
+[PostgreSQL 18 的具名约束规则](https://www.postgresql.org/docs/18/sql-set-constraints.html)要求在搜索路径中选择首个命中模式，处理其中全部同名约束。[18.6 的实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/trigger.c#L5848-L5917)按模式和名称查目录。外键检查还会[查找可复用的执行计划](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L324-L347)。[SQLite](https://github.com/sqlite/sqlite/blob/master/src/fkey.c#L1099-L1122)为新旧记录分别生成父键查找操作。[DuckDB 1.4](https://github.com/duckdb/duckdb/blob/v1.4.0/src/storage/data_table.cpp#L496-L545)按一批记录检查外键，并区分已提交与事务内的数据。
+
+本库利用已有的事务表结构快照查找名称，仍按当前搜索路径检查各张表。单列主键查找直接生成索引键，保留父记录的锁、可见性和实际列值检查。遇到多个可能匹配的索引项时，还需核对候选行。
+
+具名检查命令与 PostgreSQL 一致的由 17/26 增至 23/26。六张表的约束目录查询仍有差异。`CONS-01`、`CONS-02` 和 `CAT-03` 均保持部分实现。
+
+[范围和限制](compatibility-contract.md#constraint-names-20261226) · [测试](test-report.md#constraint-names-20261226) · [耗时](performance-report-2026-10-30.md#constraint-names-20261226)
+
 <a id="fk-count-20261226"></a>
 
 ## 2026-12-26 · 约束个数与复合键列数

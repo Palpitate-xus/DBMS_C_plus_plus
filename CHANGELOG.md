@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>可以按名称管理更多唯一约束 · 2026-12-26</summary>
+
+给商品编号加上 `CONSTRAINT sku_code UNIQUE` 后，数据库会记住 `sku_code`，重启后也能按这个名字修改或删除约束。如果在同一笔事务里反复切换约束的检查时间，数据库会复用已经读取的表结构。
+
+[使用示例](docs/MANUAL.md#constraint-names-20261226) · [测试结果](docs/test-report.md#constraint-names-20261226) · [读写耗时](docs/performance-report-2026-10-30.md#constraint-names-20261226)
+
+</details>
+
+<details>
 <summary>一张表可以有超过 30 个外键 · 2026-12-26</summary>
 
 导入有很多关联关系的表时，第 31 个外键和第 31 个唯一约束都可以正常创建。复合主键、唯一键和外键最多可以包含 32 列。不同模式有同名外键时，指定模式就能单独改变它的检查时间。
@@ -15,15 +24,6 @@
 现在可以查询外键每一对列使用的比较运算符。如果父表用 `regclass` 或 `regtype` 保存表或类型的编号，子表也能用整数引用它。另修复了恢复备份时管理员偶尔无法查看任务状态的问题。
 
 [使用示例](docs/MANUAL.md#fk-operators-20261226) · [测试结果](docs/test-report.md#fk-operators-20261226) · [查询耗时](docs/performance-report-2026-10-30.md#fk-operators-20261226)
-
-</details>
-
-<details>
-<summary>整数外键可以引用对象编号 · 2026-12-26</summary>
-
-导入 PostgreSQL 表时，如果父表用 `oid` 保存对象编号，子表可以用三种整数类型引用它。手册说明了负数的含义，以及父表编号改变时子表会怎样更新。
-
-[使用示例](docs/MANUAL.md#fk-oid-20261226) · [测试结果](docs/test-report.md#fk-oid-20261226) · [检查耗时](docs/performance-report-2026-10-30.md#fk-oid-20261226)
 
 </details>
 

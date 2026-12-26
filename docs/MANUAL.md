@@ -154,6 +154,34 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="constraint-names-20261226"></a>
+
+## 按名称管理唯一约束
+
+商品编号不能重复，同一区域里的门店编号也不能重复。可以在列后直接给第一个规则取名，另一个规则由数据库自动命名。
+
+```sql
+CREATE SCHEMA key_names;
+CREATE TABLE key_names.products(
+    sku int CONSTRAINT sku_code UNIQUE,
+    region int, store int, v int,
+    UNIQUE(region,store)
+);
+ALTER TABLE key_names.products ADD UNIQUE(store,v);
+INSERT INTO key_names.products VALUES (1,2,3,4);
+BEGIN;
+SET CONSTRAINTS key_names.sku_code, key_names.products_region_store_key,
+                key_names.products_store_v_key IMMEDIATE;
+COMMIT;
+ALTER TABLE key_names.products RENAME CONSTRAINT sku_code TO sku_renamed;
+```
+
+三条规则的名字分别是 `sku_code`、`products_region_store_key` 和 `products_store_v_key`。最后一条命令把 `sku_code` 改成了 `sku_renamed`。此后插入 `VALUES (1,5,6,7)` 仍会因为商品编号重复而报 `23505`。
+
+`SET CONSTRAINTS` 中的 `key_names` 是模式名。上面的规则没有声明 `DEFERRABLE`，因此不能切换到延迟检查。如果其他表用外键引用商品编号，改名后仍会检查这些引用。
+
+[限制和升级说明](compatibility-contract.md#constraint-names-20261226) · [测试结果](test-report.md#constraint-names-20261226)
+
 <a id="fk-count-20261226"></a>
 
 ## 在一张表上使用多个外键
