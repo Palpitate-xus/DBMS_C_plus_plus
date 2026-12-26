@@ -154,6 +154,32 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="mixed-grants-20261226"></a>
+
+## 允许写入整张表，只能读取指定列
+
+下面的例子让录入员添加订单，只允许查看订单编号。先以表的所有者或管理员身份执行。
+
+```sql
+CREATE ROLE order_clerk;
+CREATE TABLE order_intake (id int, amount int);
+GRANT INSERT, SELECT(id) ON order_intake TO order_clerk;
+```
+
+以有权切换角色的账号执行 `SET ROLE order_clerk;` 后，可以插入金额、查询编号。最后一条查询读取了未获授权的金额列，会收到 `42501`。请逐条执行。
+
+```sql
+INSERT INTO order_intake VALUES (1, 80);
+SELECT id FROM order_intake;
+SELECT amount FROM order_intake;
+```
+
+执行 `RESET ROLE;` 切回授权人后，用 `REVOKE INSERT, SELECT(id) ON order_intake FROM order_clerk;` 可同时收回这两项权限。若角色已有整表 `SELECT`，单独撤销列权限不会阻止它查看该列。授予写入权限也不等于只能修改自己写入的行。
+
+`SELECT`、`INSERT`、`UPDATE` 后都可以跟列名列表。可以同时列出多张表和多个角色。每张表都要有指定的列。列名区分大小写时，授权和查询要使用相同的双引号写法，如 `SELECT("Code")`。需要转授权时，先查看[现有权限文件的限制](compatibility-contract.md#mixed-grants-20261226)。
+
+在事务中执行 `SET ROLE` 后，`COMMIT` 会保留新角色，`ROLLBACK` 会恢复原角色。回滚到保存点时恢复建立该保存点时的身份。
+
 <a id="xact-tail-20261226"></a>
 
 ## 提交和回滚时怎样读取事务状态
@@ -5654,7 +5680,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM alice;
 <a id="manage-table-privilege-lists"></a>
 ### 一次授权或撤销多张表的权限
 
-示例把两张表的读写权限交给两个角色，然后只撤销修改权限。两人仍可以查看数据。
+示例把两张表的读写权限交给两个角色，然后只撤销修改权限。两人仍可以查看数据。若只允许查看某些列，参见[按列授权](#mixed-grants-20261226)。
 
 ```sql
 CREATE TABLE order_review (id int);

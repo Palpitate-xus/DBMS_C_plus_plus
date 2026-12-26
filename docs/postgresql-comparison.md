@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="mixed-grants-20261226"></a>
+
+## 2026-12-26 · 整表与列权限
+
+[PostgreSQL 的授权语法](https://www.postgresql.org/docs/18/sql-grant.html)允许同一条命令列出多项权限。[18.6 的实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/aclchk.c)检查列权限时也会考虑原有的整表权限。已有整表授权时，只[撤销一列](https://www.postgresql.org/docs/18/sql-revoke.html)无法阻止读取该列。[角色切换](https://www.postgresql.org/docs/18/sql-set-role.html)和其他 [SET 命令](https://www.postgresql.org/docs/18/sql-set.html)一样，回滚时恢复原来的设置。
+
+[SQLite 不提供 GRANT 和 REVOKE](https://www.sqlite.org/omitted.html)，应用可以使用[语句编译时的授权回调](https://www.sqlite.org/c3ref/set_authorizer.html)。[DuckDB 的安全说明](https://duckdb.org/docs/current/operations_manual/securing_duckdb/overview)强调隔离不受信任的 SQL。本库由服务器管理多个用户的授权关系，`c4f6a455` 按目标表和列选择有权授予权限的角色，在同一事务中记录修改。
+
+在四张表、两个角色的测试中，新版一条混合授权用时 8.5579 毫秒，PostgreSQL 18.6 用时 0.8544 毫秒。只有单列权限时，读取一行分别用时 2.7423 和 0.4072 毫秒。权限文件仍不能完整保存每列不同的转授权资格。[具体限制](compatibility-contract.md#mixed-grants-20261226) · [性能报告](performance-report-2026-10-30.md#mixed-grants-20261226)
+
 <a id="xact-tail-20261226"></a>
 
 ## 2026-12-26 · 提交和回滚时读取事务状态
