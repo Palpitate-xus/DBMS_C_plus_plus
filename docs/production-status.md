@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[最近一次全量测试](test-report.md#advisory-functions-20261226)（`46800ecc`）通过 2126/2150 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+[最近一次全量测试](test-report.md#routine-loop-20261226)（数据库 `5be08b45`，测试 `bcfaf881`）通过 2127/2151 个程序，仍有 24 个失败。另有 512 条 SQL 与 PostgreSQL 18.6 对照通过。[按名称查一张或多张表](performance-report-2026-10-30.md#class-text-20261225)列出了显式类型转换、IN 查询和主键查询的实测耗时。[此前的读写测试](performance-report-2026-10-30.md#catalog-sharing-20261225)还覆盖更新和插入。
+
+## 2026-12-26 · 在循环中跳过或结束一组任务
+
+整数循环变量与函数参数同名时，参数仍可通过函数名或位置读取。修复了匿名块遗漏接收变量时仍提交插入的问题。已验证内层循环向外层跳转、空值条件、变量恢复、出错回滚和重启。查询计划跳过了无用的排序分析，重复调用函数的开销仍值得关注。[运行示例](MANUAL.md#routine-loop-20261226) · [恢复和协议测试](test-report.md#routine-loop-20261226) · [性能](performance-report-2026-10-30.md#routine-loop-20261226)
 
 ## 2026-12-26 · 让多个连接协调任务
 

@@ -154,6 +154,52 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="routine-loop-20261226"></a>
+
+## 在嵌套循环里跳到下一组
+
+假设每组有三个任务。第 2 组暂时不能处理，遇到它时要跳过这一整组。给外层循环起名 `batch`，在内层用 `CONTINUE batch` 就能跳到下一组。
+
+```sql
+CREATE FUNCTION task_list(n integer) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE picked text := '';
+BEGIN
+    <<batch>>
+    FOR i IN 1..n LOOP
+        FOR j IN 1..3 LOOP
+            CONTINUE batch WHEN i = 2;
+            picked := picked || i || '-' || j || ' ';
+        END LOOP;
+    END LOOP batch;
+    RETURN picked || 'done';
+END $$;
+
+SELECT task_list(3);
+-- 1-1 1-2 1-3 3-1 3-2 3-3 done
+```
+
+- `CONTINUE` 跳到下一轮，`EXIT` 结束循环。不写标签时只影响最内层的循环。`WHEN` 后面的条件为真才跳转。
+- `EXIT` 还可以退出带标签的 `BEGIN … END` 块。`CONTINUE` 的目标必须是循环。
+- 整数 `FOR` 会创建自己的循环变量。即使变量和参数同名，也可以用 `$1` 或 `函数名.参数名` 读取原参数。内外层变量同名时，可写 `batch.i` 读取外层的值。
+- `FOR` 结束时，`FOUND` 表示循环是否至少执行过一次。循环体内执行 `PERFORM` 会单独更新 `FOUND`。若定义了同名局部变量，可用 `函数名.found` 查看内置状态。
+
+### 在匿名块中处理查询结果
+
+不需要保留结果时，用 `PERFORM`。需要把结果交给后面的语句时，写明接收变量。下面的代码运行一次，客户端会看到一条提示和 `DO` 完成消息。
+
+```sql
+DO $$
+DECLARE answer integer;
+BEGIN
+    SELECT 6 * 7 INTO answer;
+    RAISE NOTICE 'answer = %', answer;
+END $$;
+```
+
+如果插入时写了 `RETURNING id`，可以在后面加 `INTO answer` 接收编号。遗漏接收变量会报 `42601`，本次匿名块里的数据写入会撤销。
+
+[验证用例](test-report.md#routine-loop-20261226) · [循环耗时](performance-report-2026-10-30.md#routine-loop-20261226)
+
 <a id="advisory-functions-20261226"></a>
 
 ## 避免两个连接同时处理同一任务

@@ -1,5 +1,17 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="routine-loop-20261226"></a>
+
+## 2026-12-26 · 循环变量、带标签的跳转和查询排序
+
+[PostgreSQL 的块结构](https://www.postgresql.org/docs/18/plpgsql-structure.html)把参数和 `FOUND` 放在函数的外层作用域。[循环规则](https://www.postgresql.org/docs/18/plpgsql-control-structures.html)规定整数 `FOR` 声明独立的计数变量。根据 [18.6 的语法](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_gram.y)和[循环执行逻辑](https://github.com/postgres/postgres/blob/REL_18_6/src/pl/plpgsql/src/pl_exec.c)，本库在解析时确定 `EXIT` 和 `CONTINUE` 所指向的块或循环。每次调用分别保存变量值和跳转状态，内层循环不能改写外层参数。详见[使用示例](MANUAL.md#routine-loop-20261226)。
+
+[PostgreSQL](https://www.postgresql.org/docs/18/plpgsql-implementation.html) 可以复用函数中的语句分析结果。[SQLite](https://www.sqlite.org/c3ref/reset.html) 重置语句后保留绑定值，[DuckDB](https://duckdb.org/docs/2.0/clients/c/prepared.html) 允许绑定新参数后再次执行。循环中必须区分可复用的语句结构和每次都可能变化的输入。本库沿用原有的语句复用机制，每次执行仍重新取值。此次减少的是构造查询计划时与排序有关的工作。没有 `ORDER BY` 时不再为输出表达式逐一生成用于匹配排序项的标识。没有排序键时不再为了决定哪些列要在排序前计算而重复查找函数。`DISTINCT ON` 生成的隐式排序键仍会参与判断。
+
+[PostgreSQL 的匿名块](https://www.postgresql.org/docs/18/sql-do.html)按一次性的无参函数执行。现在本库把整个块交给 PL/pgSQL 解释器，统一处理变量、诊断和[结果接收](https://www.postgresql.org/docs/18/plpgsql-statements.html)。这修复了遗漏接收变量时错误提交写入的问题。插入操作报告重复键等错误时，也保留对应的错误码。
+
+`FUNC-06` 仍为部分实现。此次验证的是整数循环、条件循环、普通循环以及带标签的块，不涵盖查询结果循环、游标、完整异常处理等其他语法。[测试](test-report.md#routine-loop-20261226) · [性能](performance-report-2026-10-30.md#routine-loop-20261226)
+
 <a id="advisory-functions-20261226"></a>
 
 ## 2026-12-26 · 在函数、匿名代码块和触发器里加锁

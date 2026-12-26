@@ -1115,22 +1115,38 @@ UPDATE users SET status = 0 WHERE status IS NULL;
 
 ### CREATE FUNCTION
 
-**语法**
+用带类型的参数定义标量函数。下面的 SQL 函数接收整数，返回它的两倍。
+
 ```sql
-CREATE FUNCTION function_name(parameter_name) RETURNS return_type AS expression
+CREATE FUNCTION double_value(x integer) RETURNS integer
+LANGUAGE SQL AS $$ SELECT x * 2 $$;
+
+SELECT double_value(21) AS result;  -- 42
 ```
 
-**参数**
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `parameter_name` | `STRING` | 函数参数名 |
-| `return_type` | `STRING` | 返回类型 |
-| `expression` | `EXPR` | 函数体表达式 |
+PL/pgSQL 函数可以使用变量和循环，参见[按组处理任务](MANUAL.md#routine-loop-20261226)。
 
-**示例**
+---
+
+### DO
+
+只执行一次的代码可以写在匿名块里。下面的循环跳过编号 2，取得编号 4 的锁后立即结束。执行 `PERFORM` 时不会向客户端返回查询结果。
+
 ```sql
-CREATE FUNCTION double_value(x) RETURNS INT AS x * 2;
+DO $$
+BEGIN
+    <<tasks>>
+    FOR i IN 1..5 LOOP
+        CONTINUE tasks WHEN i = 2;
+        PERFORM pg_advisory_xact_lock(i);
+        EXIT tasks WHEN i = 4;
+    END LOOP tasks;
+END $$;
 ```
+
+匿名块中要保留查询结果时，可以用 [`SELECT … INTO`](MANUAL.md#routine-loop-20261226) 存入变量。
+
+在自动提交模式下，块结束时这些[事务锁](#advisory-lock-functions)也会释放。
 
 ---
 
