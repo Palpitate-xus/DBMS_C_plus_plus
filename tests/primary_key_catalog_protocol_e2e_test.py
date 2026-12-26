@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify primary and unique constraint identities over the PostgreSQL wire."""
 
+import json
 import struct
 
 from compat.numeric_type_review import Review
@@ -114,6 +115,45 @@ def unique_constraints(review):
     wire.command("DROP SCHEMA uq_catalog", "DROP SCHEMA")
 
 
+def sorted_constraints(review, wire):
+    # Include uppercase, prefixes and multibyte identifiers. A short name
+    # may sort before its extension regardless of the database locale.
+    keys = ["a", "aa", "Z", "z", "A", "门店", "ä", "β"] + [f"field_{i}" for i in range(64)]
+    statement = "CREATE TABLE key_order(" + ",".join(
+        f'v{i} int CONSTRAINT "{key}" UNIQUE' for i, key in enumerate(keys)) + ")"
+    wire.command(statement, "CREATE TABLE")
+    owner = relation_oid(wire, "key_order")
+    ordered = sorted(enumerate(keys, 1), key=lambda pair: pair[1].encode())
+    fields = [("conname", 19), ("conkey", 1005), ("condeferrable", 16)]
+    expected = [(key, "{" + str(i) + "}", "f") for i, key in ordered]
+    source = ("SELECT conname,conkey,condeferrable FROM pg_constraint "
+              "WHERE conrelid='key_order'::regclass::oid AND contype='u'")
+    for budget, method in (("64kB", "external merge"), ("16MB", "memory")):
+        wire.command(f"SET work_mem='{budget}'", "SET")
+        sql = source + " ORDER BY conname"
+        for mode in (wire, Wire(wire.client, wire.sock, extended=True)):
+            mode.query(sql, fields=fields, rows=expected, tag=f"SELECT {len(keys)}")
+            mode.query(source + ' ORDER BY conname COLLATE "C" DESC LIMIT 5 OFFSET 3', fields=fields,
+                       rows=expected[::-1][3:8], tag="SELECT 5")
+        binary = sql.replace("'key_order'::regclass::oid", "$1")
+        frames = wire.exchange(wire.parse(binary, oids=(26,)) + wire.bind(arguments=(owner.encode(),), result_format=1)
+                               + wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        assert b"".join(kind for kind, _ in frames) == b"12T" + b"D" * len(keys) + b"CZ", frames
+        assert wire.client.data_row_values(frames) == [
+            [key.encode(), struct.pack("!IIIIIIh", 1, 0, 21, 1, 1, 2, i), bytes(1)] for i, key in ordered]
+        if review.server:
+            frames = wire.send_statements("EXPLAIN (FORMAT JSON, ANALYZE TRUE, TIMING FALSE) " + sql)
+            plan = json.loads("\n".join(row[0].decode() for row in wire.client.data_row_values(frames)))
+            def sorts(node):
+                if "sortMethod" in node:
+                    yield node["sortMethod"]
+                for subplan in node.get("children", []):
+                    yield from sorts(subplan)
+            assert list(sorts(plan["plan"])) == [method], plan
+    wire.command("RESET work_mem", "RESET")
+    wire.command("DROP TABLE key_order", "DROP TABLE")
+
+
 def main():
     review = Review("PRIMARY_KEY_CATALOG")
     wire = Wire(review.client, review.sock)
@@ -168,6 +208,7 @@ def main():
 
         wire.command(f"DROP TABLE {moved}", "DROP TABLE")
         wire.query(PRIMARY_SQL.format(key=rebuilt), fields=PRIMARY_FIELDS, tag="SELECT 0")
+        sorted_constraints(review, wire)
         unique_constraints(review)
         print("PRIMARY_KEY_CATALOG_COMPLETE", flush=True)
     finally:

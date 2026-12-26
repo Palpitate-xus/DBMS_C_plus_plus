@@ -3528,6 +3528,21 @@ ExprValue ExprEvaluator::comparePrepared(const QueryComparisonBinding& binding,
             throw DbError("42804", "record array comparison lost its declared element type");
         return comparisonResult(binding.op, compareArrayValuesImpl(left, right, isEqualityComparison(binding.op)));
     }
+    // Native OID and internal "char" inputs need no coercion or locale
+    // lookup. Use the same datum decoders as the generic comparison path.
+    if ((left.typeName == "oid" || left.typeName == "\"char\"") &&
+        left.typeName == right.typeName && left.typeName == binding.leftType &&
+        right.typeName == binding.rightType && binding.strict && !binding.enumTypeOid &&
+        binding.identity.rfind("builtin-comparison:", 0) == 0 &&
+        !left.recordFields && !right.recordFields && !left.compound && !right.compound) {
+        if (left.isNull || right.isNull) return ExprValue("boolean", "", true);
+        const auto number = [](const ExprValue& value) -> Oid {
+            if (value.typeName == "\"char\"") return parseInternalCharByte(value.value);
+            return value.objectOid ? *value.objectOid : regtype_detail::numericOid(value.value);
+        };
+        const auto a = number(left), b = number(right);
+        return comparisonResult(binding.op, (a > b) - (a < b));
+    }
     const auto signedInteger = [](std::string_view type) {
         return type == "smallint" || type == "integer" || type == "bigint";
     };

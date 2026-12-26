@@ -696,6 +696,9 @@ struct PreparedSelectState {
     RowContext context(Operator& source, const std::string& raw) const {
         RowContext row;
         if (source.supportsPreparedContexts() && source.lastPreparedContext(row)) {
+            // Rebinding changes only the parameter frame. Do not copy a
+            // complete owned source row to replace an empty frame with itself.
+            if (!row.parameterCount() && execution->query().parameters.empty()) return row;
             return execution->context(row);
         }
         if (sourceContexts) throw DbError("XX000", "logical source lost its bound row context");
@@ -1177,8 +1180,14 @@ public:
         storedTextPredicate_ = bindStoredTextPredicate();
         return true;
     }
-    bool next(std::string& row) override {
+    bool next(std::string& row) override { return nextFiltered(row, nullptr); }
+
+    // A structured row already had its types and column bindings checked
+    // while testing WHERE. Let the immediate consumer take that very row.
+    // Physical scans and generated columns retain their normal read path.
+    bool nextFiltered(std::string& row, std::optional<RowContext>* accepted) {
         NextInstrument instrumentation(this);
+        if (accepted) accepted->reset();
         if (empty_) return false;
         std::vector<bool> nulls;
         while (child_->next(row)) {
@@ -1194,9 +1203,15 @@ public:
                 instrumentation.emitted = true;
                 return true;
             }
-            const auto value = evaluatePreparedWhere(*state_,state_->select().whereClause.get(),
-                state_->context(*child_, row));
-            if (!value.isNull && value.asBool()) { instrumentation.emitted = true; return true; }
+            auto context = state_->context(*child_, row);
+            const auto value = evaluatePreparedWhere(*state_, state_->select().whereClause.get(), context);
+            if (!value.isNull && value.asBool()) {
+                if (accepted && !context.hasAttachedInputs() &&
+                    (child_->supportsPreparedContexts() || typeid(*child_) == typeid(PreparedSourceRowsOp)))
+                    accepted->emplace(std::move(context));
+                instrumentation.emitted = true;
+                return true;
+            }
         }
         if (child_->hasError()) return propagateChildError(child_.get(), "prepared filter child failed");
         return false;
@@ -2806,6 +2821,11 @@ public:
             if(evaluator.comparePrepared(*enumeration,b,a).asBool())return 1;
             return 0;
         }
+        // NAME defaults to the C collation, even in a localized database.
+        // Keep explicit collation and compound comparisons on the bound path.
+        if (a.typeName == "name" && b.typeName == "name" && a.collation.empty() && b.collation.empty() &&
+            !a.recordFields && !b.recordFields && !a.compound && !b.compound)
+            return a.value.compare(b.value);
         // Strip neither the field values nor their declarations. The sort-run
         // codec owns both, so in-memory comparisons and merge passes agree.
         if (a.recordFields && b.recordFields) return record_order::compare(a, b);
@@ -2888,7 +2908,7 @@ class PreparedSortOp final : public Operator {
     std::vector<size_t> physicalKeyOrdinals_;
     size_t position_=0;
     bool budgeted_=false,opened_=false,available_=false;
-    bool presortedInput_ = false, spilled_ = false;
+    bool presortedInput_ = false, spilled_ = false, sortCompleted_ = false;
     bool deferredPhysicalRows_ = false;
     Row current_;
     std::vector<ExprValue> previousDistinct_;
@@ -3038,7 +3058,7 @@ public:
     bool open() override {
         OpenInstrument startup(this);clearError();rows_.clear();runs_.reset();position_=0;available_=false;current_=Row{};
         previousDistinct_.clear();
-        presortedInput_ = spilled_ = deferredPhysicalRows_ = false;
+        presortedInput_ = spilled_ = sortCompleted_ = deferredPhysicalRows_ = false;
         const auto& select=state_->select();
         // Grouped output also consists of owning typed contexts. Keep its
         // existing comparison rules while bounding the final ORDER BY.
@@ -3057,7 +3077,10 @@ public:
             const auto projection = scan ? scan->bindProjection(state_->schema, physicalKeyColumns_) : nullptr;
             std::vector<std::string> keyCells;
             std::vector<bool> keyNulls;
+            auto* filter = budgeted_ ? dynamic_cast<PreparedFilterOp*>(child_.get()) : nullptr;
+            std::optional<RowContext> accepted;
             const auto pull = [&] {
+                if (filter) return filter->nextFiltered(raw, &accepted);
                 return projection ? scan->nextForProjection(raw, *projection, keyCells, keyNulls) : child_->next(raw);
             };
             // A logical table source may open its physical scan lazily at
@@ -3086,6 +3109,8 @@ public:
                         value.collation = field.collation;
                         row.context.setBoundColumn(state_->sourceOrdinal, column, std::move(value));
                     }
+                } else if (accepted) {
+                    row.context = std::move(*accepted);
                 } else if (!budgeted_ && !state_->physicalProjection && !state_->sourceContexts && !child_->supportsPreparedContexts()) {
                     row.cells=state_->cells(*child_,raw);row.context=state_->context(row.cells);
                 } else {
@@ -3137,6 +3162,7 @@ public:
             if (budgeted_) {
                 runs_->finish();
                 spilled_ = runs_->spilled();
+                sortCompleted_ = true;
             }
             else interruptibleStableSort(rows_.begin(),rows_.end(),[&](const Row& a,const Row& b){return less(a,b);});
             return true;
@@ -3202,6 +3228,13 @@ public:
     }
     bool supportsPreparedContexts() const override {return true;}
     bool lastPreparedContext(RowContext& row) const override {if(!available_)return false;row=current().context;return true;}
+    // Only the direct Project parent can borrow this context until the
+    // next pull. Parameter frames that need rebinding still go through context().
+    const RowContext* projectionContext() const {
+        if (!available_ || current().context.parameterCount() || !state_->execution->query().parameters.empty())
+            return nullptr;
+        return &current().context;
+    }
     bool supportsStructuredRows() const override {return true;}
     bool lastStructuredValues(std::vector<ExprValue>& values) const override {
         if(!available_ || state_->sourceContexts)return false;
@@ -3233,7 +3266,8 @@ public:
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         if (state_->distinctOnKeys) return {{"distinctOnKeys", std::to_string(state_->distinctOnKeys)},
             {"sortMethod", spilled_ ? "external merge" : "memory"}};
-        if (!state_->groupSets.empty() && spilled_) return {{"sortMethod", "external merge"}};
+        if (sortCompleted_ && !presortedInput_)
+            return {{"sortMethod", spilled_ ? "external merge" : "memory"}};
         if (!presortedInput_) return {};
         return {{"presortedInput", "true"}, {"spilled", spilled_ ? "true" : "false"}};
     }
@@ -3315,7 +3349,9 @@ private:
     bool project(std::string* row) {
         NextInstrument instrumentation(this);
         std::string raw;
-        if (!child_->next(raw)) {
+        std::optional<RowContext> accepted;
+        auto* filter = dynamic_cast<PreparedFilterOp*>(child_.get());
+        if (!(filter ? filter->nextFiltered(raw, &accepted) : child_->next(raw))) {
             if (child_->hasError()) return propagateChildError(child_.get(), "prepared projection child failed");
             return false;
         }
@@ -3337,8 +3373,10 @@ private:
             instrumentation.emitted = true;
             return true;
         }
-        const auto context = state_->context(*child_, raw);
         const auto* sorted = dynamic_cast<const PreparedSortOp*>(child_.get());
+        const auto* borrowed = sorted ? sorted->projectionContext() : nullptr;
+        if (!borrowed && !accepted) accepted.emplace(state_->context(*child_, raw));
+        const auto& context = borrowed ? *borrowed : *accepted;
         for (size_t i = 0; i < state_->targets.size(); ++i) {
             const auto owner=state_->targetOwners[i];
             values_.push_back(state_->select().existsTargetPrunable
