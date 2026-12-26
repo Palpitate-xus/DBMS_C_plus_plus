@@ -220,7 +220,8 @@ public:
                                         const std::string& name, const std::vector<std::string>& localCols,
                                         const std::string& refTable, const std::vector<std::string>& refCols,
                                         const std::string& onDelete, const std::string& onUpdate,
-                                        bool validateExisting);
+                                        bool validateExisting,
+                                        const std::vector<std::string>& deleteSetColumns = {});
     // Historical validation is distinct from enforcement on subsequent writes.
     DBStatus validateTableConstraint(const std::string& dbname, const std::string& tablename,
                                      const std::string& name);

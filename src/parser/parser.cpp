@@ -9114,10 +9114,18 @@ static bool parseReferentialActions(
             ? constraint.onDelete : constraint.onUpdate;
         if (!destination.empty() || action == "invalid") return false;
         if ((action == "setnull" || action == "setdefault") && pos < tokens.size() && tokens[pos] == "(") {
-            // Never silently replace every column when only a subset was requested.
-            throw DbError("0A000", event == "update"
-                ? "a column list for a foreign key action is only supported for ON DELETE"
-                : "column lists in ON DELETE actions are not implemented");
+            ++pos;
+            for (;;) {
+                if (pos >= tokens.size() || !identifierToken(tokens[pos])) return false;
+                auto column = parseRoutineIdentifier(tokens[pos++]);
+                if (column.empty() || pos >= tokens.size()) return false;
+                constraint.deleteSetColumns.push_back(std::move(column));
+                const auto& separator = tokens[pos++];
+                if (separator == ")") break;
+                if (separator != ",") return false;
+            }
+            if (event == "update")
+                throw DbError("0A000", "a column list for a foreign key action is only supported for ON DELETE");
         }
         destination = action;
     }

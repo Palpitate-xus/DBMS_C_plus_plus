@@ -133,6 +133,9 @@ struct ForeignKey {
     std::string onUpdate = "restrict";     // restrict | cascade | setnull
     std::string name;                      // constraint name
 
+    // Empty means all local columns. Explicit columns keep declaration order.
+    std::vector<std::string> deleteSetColumns;
+
     // Back-compat helpers
     bool isSingleColumn() const { return colNames.size() <= 1; }
     std::string singleColName() const { return colNames.empty() ? "" : colNames[0]; }

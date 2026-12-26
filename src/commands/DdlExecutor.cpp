@@ -1646,6 +1646,28 @@ static void synchronizeForeignKeys(const std::string& database, const std::strin
     if (!catalog.persistAll()) throw DbError("58030", "could not persist foreign key identities");
 }
 
+static std::string foreignKeyName(const std::string& table, const std::vector<std::string>& columns,
+                                  size_t suffix = 0) {
+    std::string names;
+    for (const auto& column : columns) {
+        if (!names.empty()) names += '_';
+        names += column;
+    }
+    std::string ending = "_fkey";
+    if (suffix) ending += std::to_string(suffix);
+    // Keep the distinguishing suffix and clip the longer component first.
+    size_t left = table.size(), right = names.size();
+    while (left + 1 + right + ending.size() >= MAX_TABLE_NAME_LEN) {
+        if (left > right) --left;
+        else --right;
+    }
+    const auto prefix = [](const std::string& value, size_t count) {
+        while (count && count < value.size() && (value[count] & 0xc0) == 0x80) --count;
+        return value.substr(0, count);
+    };
+    return prefix(table, left) + "_" + prefix(names, right) + ending;
+}
+
 static std::string availablePrimaryKeyName(const CatalogManager& catalog, Oid schema, const std::string& table) {
     const auto base = table + "_pkey";
     std::string name = base;
@@ -4661,7 +4683,8 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                             ? availablePrimaryKeyName(catalog, space->oid, logical.name) : tableName + "_pkey";
                     }
                     else if (type == "unique") constraintName = tableName + "_" + suffix + "_key";
-                    else if (type == "foreign key") constraintName = tableName + "_" + suffix + "_fkey";
+                    else if (type == "foreign key")
+                        constraintName = foreignKeyName(CatalogService::logicalName(tableName).name, tc.columns);
                     else if (type == "check") constraintName = tableName + "_check";
                     else if (type == "exclude") constraintName = tableName + "_excl";
                     else {
@@ -4751,7 +4774,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                         s.currentDB, tableName, constraintName, tc.columns,
                         resolveTableName(s, tc.refTable),
                         tc.refColumns, tc.onDelete.empty() ? "noaction" : tc.onDelete,
-                        tc.onUpdate.empty() ? "noaction" : tc.onUpdate, !tc.notValid);
+                        tc.onUpdate.empty() ? "noaction" : tc.onUpdate, !tc.notValid, tc.deleteSetColumns);
                 } else {
                     std::cout << "ALTER TABLE constraint type is unsupported" << std::endl;
                     return true;
@@ -6995,6 +7018,7 @@ ForeignKey DdlExecutor::tableConstraintToForeignKey(const TableConstraint& tc) {
     fk.colNames = tc.columns;
     fk.refTable = tc.refTable;
     fk.refCols = tc.refColumns;
+    fk.deleteSetColumns = tc.deleteSetColumns;
     fk.onDelete = tc.onDelete.empty() ? "noaction" : toLower(tc.onDelete);
     fk.onUpdate = tc.onUpdate.empty() ? "noaction" : toLower(tc.onUpdate);
     return fk;
@@ -8453,15 +8477,10 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
             // can bind to an unrelated relation after search_path changes.
             fk.refTable = resolveTableName(s, fk.refTable);
             if (fk.name.empty()) {
-                const std::string base = targetName.name + "_" +
-                    (tc.columns.empty() ? "key" : tc.columns.front()) +
-                    "_fkey";
-                fk.name = base;
-                for (size_t suffix = 1;
-                     !usedConstraintNames.insert(fk.name).second;
-                     ++suffix) {
-                    fk.name = base + std::to_string(suffix);
-                }
+                size_t suffix = 0;
+                do {
+                    fk.name = foreignKeyName(targetName.name, tc.columns, suffix++);
+                } while (!usedConstraintNames.insert(fk.name).second);
                 unnamedForeignKeys.emplace(fk.name, &tc);
             }
             tbl.appendFK(fk);

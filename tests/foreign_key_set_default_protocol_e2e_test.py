@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Exercise SET DEFAULT through the wire protocol and after abrupt restarts."""
+import struct
+from pathlib import Path
+
 from compat.numeric_type_review import Review
 from incoming_foreign_key_lock_protocol_e2e_test import peer_socket, wait_then
 from session_setting_functions_protocol_e2e_test import Wire, runner
@@ -65,6 +68,121 @@ def composite(w):
     w.query("SELECT id,f,g FROM cc ORDER BY id",
             rows=[("1", "2", "3"), ("2", "2", "3"), ("3", None, "1"), ("4", "1", None)], tag="SELECT 4")
     rejected(w, "DELETE FROM cp WHERE a=2")
+
+
+def target_catalog(w):
+    w.query("SELECT conname,confdelsetcols,pg_get_constraintdef(oid) AS def FROM pg_constraint "
+            "WHERE conname IN ('n_fk','orders_tenant_Owner_fkey','reverse_fk_x_y_fkey') ORDER BY conname",
+            fields=[("conname", 19), ("confdelsetcols", 1005), ("def", 25)], tag="SELECT 3",
+            rows=[("n_fk", "{2}", "FOREIGN KEY (t, author) REFERENCES tenants(t, k) ON DELETE SET NULL (author)"),
+                  ("orders_tenant_Owner_fkey", "{3}", 'FOREIGN KEY (tenant, "Owner") REFERENCES tenants(t, k) '
+                   'ON UPDATE SET DEFAULT ON DELETE SET DEFAULT ("Owner")'),
+                  ("reverse_fk_x_y_fkey", "{2,1}", "FOREIGN KEY (x, y) REFERENCES tenants(t, k) ON DELETE SET NULL (y, x)")])
+    sql = "SELECT confdelsetcols FROM pg_constraint WHERE conname IN ('c_f','reverse_fk_x_y_fkey') ORDER BY conname"
+    frames = w.exchange(w.parse(sql) + w.bind(result_format=1) + w.describe_portal() + w.execute() + w.packet(b"S"))
+    assert b"".join(kind for kind, _ in frames) == b"12TDDCZ", frames
+    assert w.client.row_description_fields(frames) == [(b"confdelsetcols", 2606, 26, 1005, -1, -1, 1)], frames
+    array = struct.pack("!IIIIIIhIh", 1, 0, 21, 2, 1, 2, 2, 2, 1)
+    assert w.client.data_row_values(frames) == [[None], [array]], frames
+
+
+def target_rows(w, ready=b"I", deleted=False):
+    w.query('SELECT id,tenant,"Owner" FROM orders ORDER BY id', tag="SELECT 4", ready=ready,
+            rows=[("1", "1", "0"), ("2", "2", "0" if deleted else "5"), ("3", "9", "0"), ("4", "1", None)])
+    w.query("SELECT t,author,extra FROM notes ORDER BY extra", tag="SELECT 3", ready=ready,
+            rows=[("1", None, "1"), ("2", None if deleted else "5", "2"), (None, "5", "3")])
+
+
+def delete_targets(w):
+    w.command("CREATE TABLE tenants(t int,k int,PRIMARY KEY(t,k))", "CREATE TABLE")
+    invalid = "CREATE TABLE bad_target(x int,y int,z int,FOREIGN KEY(x,y) REFERENCES tenants(t,k) "
+    for clause, state in (("ON DELETE SET NULL (z)", "42P10"), ("ON DELETE SET DEFAULT (absent)", "42703"),
+                          ("ON UPDATE SET NULL (x)", "0A000"), ("ON DELETE SET DEFAULT ()", "42601"),
+                          ("ON DELETE SET NULL (x,)", "42601")):
+        rejected(w, invalid + clause + ")", state)
+    w.command('CREATE TABLE orders(id int PRIMARY KEY,tenant int NOT NULL DEFAULT 9,"Owner" int DEFAULT 0,'
+              'FOREIGN KEY(tenant,"Owner") REFERENCES tenants(t,k) ON DELETE SET DEFAULT ("Owner","Owner") '
+              'ON UPDATE SET DEFAULT)', "CREATE TABLE")
+    w.command("CREATE TABLE notes(t int, who int, extra int)", "CREATE TABLE")
+    alter = "ALTER TABLE notes ADD CONSTRAINT n_fk FOREIGN KEY(t,who) REFERENCES tenants ON DELETE SET NULL "
+    rejected(w, alter + "(extra)", "42P10")
+    rejected(w, alter + "(missing)", "42703")
+    w.command(alter + "(who) NOT VALID", "ALTER TABLE")
+    w.command("ALTER TABLE notes VALIDATE CONSTRAINT n_fk", "ALTER TABLE")
+    w.command("ALTER TABLE notes RENAME COLUMN who TO author", "ALTER TABLE")
+    w.command("CREATE TABLE reverse_fk(x int,y int,FOREIGN KEY(x,y) REFERENCES tenants ON DELETE SET NULL (y,x))",
+              "CREATE TABLE")
+    target_catalog(w)
+    w.command("INSERT INTO tenants VALUES(1,0),(1,5),(2,5),(3,5),(9,0)", "INSERT 0 5")
+    w.command("INSERT INTO orders VALUES(1,1,5),(2,2,5),(3,3,5),(4,1,NULL)", "INSERT 0 4")
+    w.command("INSERT INTO notes VALUES(1,5,1),(2,5,2),(NULL,5,3)", "INSERT 0 3")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SAVEPOINT before_change", "SAVEPOINT", b"T")
+    rejected(w, "DELETE FROM tenants WHERE t=2", ready=b"E")
+    w.command("ROLLBACK TO before_change", "ROLLBACK", b"T")
+    w.command("DELETE FROM tenants WHERE t=1 AND k=5", "DELETE 1", b"T")
+    # The list applies to DELETE only. UPDATE must reset both fields to (9,0).
+    w.command("UPDATE tenants SET k=7 WHERE t=3", "UPDATE 1", b"T")
+    target_rows(w, b"T")
+    w.command("COMMIT", "COMMIT")
+    w.command("INSERT INTO tenants VALUES(2,0)", "INSERT 0 1")
+
+
+def damaged_targets(w, root):
+    path = Path(root) / "info" / "orders.stc"
+    original = path.read_bytes()
+    # The extension follows both ten-byte action names. This FK assigns
+    # only the second field, stored as count=1 and zero-based position=1.
+    actions = b"setdefaultsetdefault"
+    offset = original.index(actions) + len(actions)
+    assert original[offset:offset + 2] == bytes([1, 1])
+    scratch = path.with_suffix(".replacement")
+    try:
+        for broken in (bytes([0, 1]), bytes([1, 2]), bytes([2, 1, 1])):
+            scratch.write_bytes(original[:offset] + broken + original[offset + 2:])
+            scratch.replace(path)
+            rejected(w, "DELETE FROM tenants WHERE t=2 AND k=5", "XX001")
+    finally:
+        scratch.write_bytes(original)
+        scratch.replace(path)
+    target_rows(w)
+
+
+def target_defaults(w):
+    w.command("CREATE SEQUENCE keep_tenant START 7", "CREATE SEQUENCE")
+    w.command("CREATE TABLE links(t int DEFAULT nextval('keep_tenant'),k int DEFAULT 0, "
+              "FOREIGN KEY(t,k) REFERENCES tenants ON DELETE SET DEFAULT (k))", "CREATE TABLE")
+    w.command("INSERT INTO tenants VALUES(4,0),(4,5),(4,6)", "INSERT 0 3")
+    w.command("INSERT INTO links VALUES(4,5),(4,6),(NULL,5),(4,NULL)", "INSERT 0 4")
+    w.command("DELETE FROM tenants WHERE t=4 AND k>0", "DELETE 2")
+    w.query("SELECT t,k FROM links ORDER BY t,k", tag="SELECT 4",
+            rows=[("4", "0"), ("4", "0"), ("4", None), (None, "5")])
+    w.query("SELECT nextval('keep_tenant') AS n", rows=[("7",)])
+    w.command("CREATE TABLE one_target(v int NOT NULL REFERENCES p(k) ON DELETE SET NULL (v))", "CREATE TABLE")
+    w.command("INSERT INTO p VALUES(88)", "INSERT 0 1")
+    w.command("INSERT INTO one_target VALUES(88)", "INSERT 0 1")
+    rejected(w, "DELETE FROM p WHERE k=88", "23502")
+    w.command("DELETE FROM one_target", "DELETE 1")
+    w.command("DELETE FROM p WHERE k=88", "DELETE 1")
+
+
+def text_targets(w, peer):
+    w.command("CREATE TABLE pt(a text,b text, PRIMARY KEY(a,b))", "CREATE TABLE")
+    w.command("CREATE TABLE ct(tmp int,x text,y text DEFAULT 'none')", "CREATE TABLE")
+    w.command("ALTER TABLE ct DROP COLUMN tmp", "ALTER TABLE")
+    w.command("ALTER TABLE ct ADD FOREIGN KEY(x,y) REFERENCES pt(a,b) ON DELETE SET DEFAULT (y)", "ALTER TABLE")
+    w.command('ALTER TABLE ct RENAME COLUMN y TO "Field"', "ALTER TABLE")
+    # Column numbers must retain the hole left by tmp.
+    w.query("SELECT conkey,confdelsetcols,pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='ct_x_y_fkey'",
+            rows=[("{2,3}", "{3}", 'FOREIGN KEY (x, "Field") REFERENCES pt(a, b) ON DELETE SET DEFAULT ("Field")')])
+    w.command("INSERT INTO pt VALUES('','b'),('','none'),('a','b')", "INSERT 0 3")
+    w.command("INSERT INTO ct VALUES('a','b'),('a',NULL)", "INSERT 0 2")
+    peer.command("SET lock_timeout='5s'", "SET")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO ct VALUES('','b')", "INSERT 0 1", b"T")
+    wait_then(w, peer, "DELETE FROM pt WHERE a='' AND b='b'", "COMMIT", tag="DELETE 1")
+    w.query('SELECT x,"Field" FROM ct ORDER BY x,"Field"', tag="SELECT 3",
+            rows=[("", "none"), ("a", "b"), ("a", None)])
 
 
 def per_row(w):
@@ -165,32 +283,40 @@ def main():
         w = Wire(review.client, review.sock)
         replacements(w)
         composite(w)
-        if review.server:
-            # PostgreSQL permits this subset. Refuse it here until the column
-            # list can be stored and replayed without changing unrelated keys.
-            rejected(w, "CREATE TABLE subset_fk(x int,y int, FOREIGN KEY(x,y) REFERENCES cp(a,b) "
-                     "ON DELETE SET DEFAULT (y))", "0A000")
+        delete_targets(w)
+        target_defaults(Wire(review.client, review.sock, extended=True))
         per_row(w)
         expressions(Wire(review.client, review.sock, extended=True))
         self_reference(w)
         deferred(w)
         with peer_socket(review) as sock:
-            concurrency(w, Wire(review.client, sock))
+            peer = Wire(review.client, sock)
+            text_targets(w, peer)
+            concurrency(w, peer)
         if review.server:
             runner.restart_ours_after_crash(review.server, review.client)
             w = Wire(review.client, review.server["sock"])
+        target_catalog(w)
+        if review.server:
+            damaged_targets(w, review.server["dir"])
+        target_rows(w)
         catalog(w)
         check_child(w, [2, 2, 2, 2, None])
         w.command("ALTER TABLE c ALTER COLUMN v DROP DEFAULT", "ALTER TABLE")
         w.command("BEGIN", "BEGIN", b"T")
         w.command("DELETE FROM p WHERE k=2", "DELETE 1", b"T")
         check_child(w, [None] * 5, b"T")
+        w.command("DELETE FROM tenants WHERE t=2 AND k=5", "DELETE 1", b"T")
+        target_rows(w, b"T", deleted=True)
         if review.server:
             runner.restart_ours_after_crash(review.server, review.client)
             w = Wire(review.client, review.server["sock"])
         else:
             w.command("ROLLBACK", "ROLLBACK")
         check_child(w, [2, 2, 2, 2, None])
+        target_rows(w)
+        w.command("DELETE FROM tenants WHERE t=2 AND k=5", "DELETE 1")
+        target_rows(w, deleted=True)
         w.query("SELECT k FROM p", rows=[("2",)])
         w.command("DELETE FROM p WHERE k=2", "DELETE 1")
         check_child(w, [None] * 5)

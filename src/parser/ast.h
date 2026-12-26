@@ -1149,6 +1149,7 @@ struct TableConstraint {
     std::vector<std::string> refColumns;
     std::string onDelete;
     std::string onUpdate;
+    std::vector<std::string> deleteSetColumns;
     ExprPtr checkExpr;
     bool deferrable = false;
     bool initiallyDeferred = false;

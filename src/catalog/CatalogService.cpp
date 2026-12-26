@@ -1828,6 +1828,7 @@ struct StoredDefinition {
     Oid ownerNamespace;
     std::vector<int16_t> localColumns;
     std::vector<int16_t> referencedColumns;
+    std::vector<int16_t> deleteSetColumns;
     bool deferrable;
     bool initiallyDeferred;
     bool validated;
@@ -1871,7 +1872,8 @@ public:
             fk->colNames.empty() || fk->colNames.size() != fk->refCols.size())
             throw DbError("XX001", "foreign key identity differs from its stored definition");
         return {*fk, child.relnamespace, columnNumbers(owner, fk->colNames),
-            columnNumbers(parent.oid, fk->refCols), flag(name, "deferrable"),
+            columnNumbers(parent.oid, fk->refCols), columnNumbers(owner, fk->deleteSetColumns),
+            flag(name, "deferrable"),
             flag(name, "initially_deferred"), flag(name, "validated", !flag(name, "not_valid"))};
     }
 
@@ -2019,7 +2021,8 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
         result.push_back({oid(identity.oid), ExprValue("name", row.name), oid(row.ownerNamespace), code('p'),
             boolean(row.deferrable), boolean(row.initiallyDeferred), boolean(true), boolean(true),
             oid(owner), oid(0), oid(identity.index), oid(0), oid(0), code(' '), code(' '),
-            boolean(true), ExprValue("smallint", "0"), boolean(false), array(row.numbers), ExprValue("smallint[]", "", true)});
+            boolean(true), ExprValue("smallint", "0"), boolean(false), array(row.numbers),
+            ExprValue("smallint[]", "", true), ExprValue("smallint[]", "", true)});
     }
     for (const auto& entry : keys.foreign) {
         const auto& [owner, name] = entry.first;
@@ -2033,7 +2036,8 @@ std::vector<std::vector<ExprValue>> rows(const StorageEngine& engine, const std:
             boolean(row.deferrable), boolean(row.initiallyDeferred), boolean(true), boolean(row.validated),
             oid(owner), oid(0), std::move(supporting), oid(0), oid(identity.referenced),
             code(referentialAction(row.key.onUpdate).code), code(referentialAction(row.key.onDelete).code),
-            boolean(true), ExprValue("smallint", "0"), boolean(false), array(row.localColumns), array(row.referencedColumns)});
+            boolean(true), ExprValue("smallint", "0"), boolean(false), array(row.localColumns), array(row.referencedColumns),
+            row.deleteSetColumns.empty() ? ExprValue("smallint[]", "", true) : array(row.deleteSetColumns)});
     }
     return result;
 }
@@ -2061,6 +2065,7 @@ std::optional<std::string> definition(const StorageEngine& engine, const std::st
         regclass_detail::output(entry.second.referenced, reader.metadata(), session) + '(' + quotedColumns(row.key.refCols) + ')';
     if (const auto update = referentialAction(row.key.onUpdate).sql) sql += std::string(" ON UPDATE ") + update;
     if (const auto deletion = referentialAction(row.key.onDelete).sql) sql += std::string(" ON DELETE ") + deletion;
+    if (!row.key.deleteSetColumns.empty()) sql += " (" + quotedColumns(row.key.deleteSetColumns) + ')';
     if (row.deferrable) sql += " DEFERRABLE";
     if (row.initiallyDeferred) sql += " INITIALLY DEFERRED";
     if (!row.validated) sql += " NOT VALID";
