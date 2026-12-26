@@ -78,6 +78,20 @@ void checkCompositeParentProbe(dbms::DdlExecutor& ddl, Session& session) {
     assert(g_engine.insert(database, "pair_child", {{"id", "2"}, {"x", "7"}, {"y", "3"}}) ==
            DBStatus::FOREIGN_KEY_VIOLATION);
     assert(g_engine.rollbackTransaction() == DBStatus::OK);
+    // Changing an existing reference must check the entire new key as well.
+    // The index still has the wrong RID for (3,7) and no RID for (1,7).
+    assert(g_engine.beginTransaction(database) == DBStatus::OK);
+    assert(g_engine.beginSqlCommand());
+    assert(g_engine.update(database, "pair_child", {{"y", "3"}}, {"=id 1"}) ==
+           DBStatus::FOREIGN_KEY_VIOLATION);
+    assert(g_engine.rollbackTransaction() == DBStatus::OK);
+    assert(g_engine.beginTransaction(database) == DBStatus::OK);
+    assert(g_engine.beginSqlCommand());
+    assert(g_engine.update(database, "pair_child", {{"y", "2"}}, {"=id 1"}) == DBStatus::OK);
+    assert(g_engine.finishSqlCommand() && g_engine.beginSqlCommand());
+    assert(g_engine.update(database, "pair_child", {{"y", "1"}}, {"=id 1"}) == DBStatus::OK);
+    assert(g_engine.rollbackTransaction() == DBStatus::OK);
+
     index = tree();
     assert(index && index->removeMulti(wrong, second.front()));
     assert(index->insertMulti(key, first.front()));

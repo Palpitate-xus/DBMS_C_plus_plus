@@ -4,6 +4,55 @@ import uuid
 from compat.numeric_type_review import Review
 
 
+def numeric_keys(query, absent, parent, child):
+    # Rows are parent types. Each set lists the child types accepted by PG 18.
+    ints = ("smallint", "integer", "bigint")
+    decimal = ints + ("numeric",)
+    numbers = decimal + ("real", "double precision")
+    types = numbers + ("money",)
+    accepted = (ints, ints, ints, decimal, numbers, numbers, ("money",))
+    for target, sources in zip(types, accepted):
+        query(f"CREATE TABLE {parent}(k {target} PRIMARY KEY)")
+        for source in types:
+            ddl = f"CREATE TABLE {child}(v {source} REFERENCES {parent}(k))"
+            if source in sources:
+                query(ddl)
+                query(f"INSERT INTO {parent} VALUES ('-1'),('2')")
+                query(f"INSERT INTO {child} VALUES ('-1')")
+                query(f"UPDATE {child} SET v='2'")
+                query(f"UPDATE {child} SET v='3'", "23503")
+                query(f"INSERT INTO {child} VALUES ('4')", "23503")
+                query(f"DELETE FROM {parent} WHERE k='2'", "23503")
+                assert query(f"SELECT count(*) FROM {child}") == [["1"]]
+                query(f"DROP TABLE {child}")
+                query(f"DELETE FROM {parent}")
+            else:
+                query(ddl, "42804")
+                absent()
+                query(f"CREATE TABLE {child}(v {source})")
+                query(f"ALTER TABLE {child} ADD CONSTRAINT {child}_fk FOREIGN KEY(v) "
+                      f"REFERENCES {parent}(k) NOT VALID", "42804")
+                assert query(f"SELECT conname FROM pg_constraint WHERE conname='{child}_fk'") == []
+                query(f"DROP TABLE {child}")
+        query(f"DROP TABLE {parent}")
+
+    # The entire definition must fail even if only the last field is incompatible.
+    query(f"CREATE TABLE {parent}(a int2,b int8,PRIMARY KEY(a,b))")
+    query("BEGIN", ready=b"T")
+    query("SAVEPOINT guard_types", ready=b"T")
+    query(f"CREATE TABLE {child}(x int8,y decimal(8,2),FOREIGN KEY(x,y) "
+          f"REFERENCES {parent}(a,b))", "42804", b"E")
+    query("ROLLBACK TO guard_types", ready=b"T")
+    query(f"CREATE TABLE {child}(x int8,y int2,FOREIGN KEY(x,y) REFERENCES {parent}(a,b))", ready=b"T")
+    query("COMMIT")
+    query(f"INSERT INTO {parent} VALUES (-32768,32767)")
+    query(f"INSERT INTO {child} VALUES(-32768,32767)")
+    query(f"UPDATE {child} SET x=32768", "23503")
+    assert query(f"SELECT x,y FROM {child}") == [["-32768", "32767"]]
+    query(f"DROP TABLE {child}")
+    query(f"DROP TABLE {parent}")
+
+
 def main():
     test = Review('foreign_key_definition')
     token = uuid.uuid4().hex[:10]
@@ -93,6 +142,7 @@ def main():
             query(f'DROP TABLE {child}')
         query(f'DROP TABLE {parent}')
         absent()
+        numeric_keys(query, absent, parent, child)
         print('FOREIGN_KEY_DEFINITION_COMPLETE')
     finally:
         if not test.server:

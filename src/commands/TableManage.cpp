@@ -16798,6 +16798,13 @@ DBStatus editQueuedChecks(Context& context, Match matches, Change change) {
     return DBStatus::OK;
 }
 
+// No result requests the general SQL comparison path. An index miss alone
+// must never produce a foreign key violation for a composite or secondary key.
+template<class ValueAt>
+std::optional<DBStatus> probeReferencedParent(StorageEngine& engine, const std::string& database,
+        const TableSchema& parent, const std::vector<size_t>& referenced,
+        const ValueAt& valueAt, const StorageEngine::ReadView& view);
+
 // A compound index hit is only a candidate: physical keys can collide,
 // old trees can be incomplete, and the caller may see an older heap version.
 // A failed probe always leaves the existing snapshot scan in charge.
@@ -17408,8 +17415,14 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc, DBStatus& failure)
         }
 
         auto& engine = *const_cast<StorageEngine*>(this);
-        if (view && indexedCompositeParentExists(engine, dc.dbname, refTbl, referencedColumns,
-                [&](size_t i) -> const std::string& { return payloadValues[i]; }, *view)) return true;
+        if (view) {
+            const auto status = probeReferencedParent(engine, dc.dbname, refTbl, referencedColumns,
+                [&](size_t i) -> const std::string& { return payloadValues[i]; }, *view);
+            if (status) {
+                if (*status != DBStatus::FOREIGN_KEY_VIOLATION) failure = *status;
+                return *status == DBStatus::OK;
+            }
+        }
         if (view && referencedColumns.size() == 1 &&
             indexedUniqueForeignKeyExists(engine, dc.dbname, refTbl, referencedColumns.front(),
                 payloadValues.front(), *view)) {
@@ -24982,8 +24995,29 @@ bool sameColumnSet(std::vector<size_t> left, std::vector<size_t> right) {
     return left == right;
 }
 
+enum class ForeignKeySource { Stored, NewDefinition };
+
+// PostgreSQL has cross-width equality operators within the integer and
+// floating-point families. Otherwise the child must coerce implicitly to
+// the parent's index type. Money has no such conversion to other numbers.
+bool numericForeignKeyTypesCompatible(std::string_view local, std::string_view referenced) {
+    const auto integer = [](std::string_view type) {
+        return type == "smallint" || type == "integer" || type == "bigint" ||
+               type == "smallserial" || type == "serial" || type == "bigserial";
+    };
+    const auto floating = [](std::string_view type) {
+        return type == "real" || type == "double precision";
+    };
+    if (local == referenced) return true;
+    if (local == "money" || referenced == "money") return false;
+    if (integer(referenced)) return integer(local);
+    if (referenced == "numeric") return integer(local);
+    if (floating(referenced)) return integer(local) || local == "numeric" || floating(local);
+    return true; // Preserve legacy numeric extensions outside these SQL types.
+}
+
 bool foreignKeyColumnTypesCompatible(const Column& local,
-                                     const Column& referenced) {
+                                     const Column& referenced, ForeignKeySource source) {
     if (local.isArray != referenced.isArray) return false;
     // A domain's declared identity/constraints remain on the column, but FK
     // equality resolves against its already-resolved physical base type.
@@ -25020,8 +25054,13 @@ bool foreignKeyColumnTypesCompatible(const Column& local,
         TypeRegistry::instance().findType(referencedType);
     if (!localEntry || !referencedEntry) return false;
     if (localEntry->category != referencedEntry->category) return false;
-    return localEntry->category == TypeCategory::Numeric ||
-           localEntry->category == TypeCategory::String ||
+    // Old releases admitted all numeric pairs. Keep enforcing persisted
+    // constraints on those databases instead of reporting corrupt metadata.
+    if (localEntry->category == TypeCategory::Numeric) {
+        return source == ForeignKeySource::Stored || local.isUnsigned || referenced.isUnsigned ||
+               numericForeignKeyTypesCompatible(localType, referencedType);
+    }
+    return localEntry->category == TypeCategory::String ||
            localEntry->category == TypeCategory::Binary;
 }
 
@@ -25031,7 +25070,8 @@ DBStatus validateForeignKeyDefinition(
     const std::vector<std::string>& requestedReferencedColumnNames,
     ValidatedForeignKeyDefinition& result, std::string* error = nullptr,
     ForeignKeyDefinitionDiagnostic* diagnostic = nullptr,
-    const std::vector<std::string>& deleteSetColumns = {}) {
+    const std::vector<std::string>& deleteSetColumns = {},
+    ForeignKeySource source = ForeignKeySource::Stored) {
     if (diagnostic) *diagnostic = {};
     const auto reject = [&](const std::string& message, const std::string& state = "42830") {
         if (error) *error = message;
@@ -25143,7 +25183,7 @@ DBStatus validateForeignKeyDefinition(
         if (!foreignKeyColumnTypesCompatible(
                 localTable.cols[result.localColumnIndices[columnIndex]],
                 referencedTable.cols[
-                    result.referencedColumnIndices[columnIndex]])) {
+                    result.referencedColumnIndices[columnIndex]], source)) {
             return reject("foreign key column types are incompatible", "42804");
         }
     }
@@ -25330,7 +25370,7 @@ DBStatus StorageEngine::createTable(const std::string& dbname, const TableSchema
         const DBStatus validationStatus = validateForeignKeyDefinition(
             tblWithVersion, *referencedTable, foreignKey.colNames,
             foreignKey.refCols, definition, error, sqlState ? &diagnostic : nullptr,
-            foreignKey.deleteSetColumns);
+            foreignKey.deleteSetColumns, ForeignKeySource::NewDefinition);
         if (validationStatus != DBStatus::OK) {
             if (sqlState) *sqlState = std::move(diagnostic.sqlState);
             return validationStatus;
@@ -30292,9 +30332,9 @@ std::optional<StoredIntegerField> incomingIntegerField(const TableSchema& table,
     return storedSignedIntegerField(table, ordinal, ExprHelper::canonicalResultTypeName(column.dataType));
 }
 
-// A single old key needs only one visible witness for NO ACTION or RESTRICT.
-// Unlike a cascading action, it can stop after the first match. The caller
-// has locked the key and captured the view used by both the index and heap.
+// Both a parent lookup and a single-key NO ACTION or RESTRICT check
+// can stop after the first visible match. The caller has locked the key
+// and captured the view used by both the index and heap.
 struct IntegerReferenceProbe {
     struct Part {
         size_t column;
@@ -30411,6 +30451,41 @@ struct IntegerReferenceProbe {
         return scanned && valid;
     }
 };
+
+std::optional<int64_t> integerReferenceIndexHit(StorageEngine& storage, const std::string& database,
+        const TableSchema& child, size_t ordinal, int64_t key, const StorageEngine::ReadView& view,
+        bool allowSecondary);
+
+template<class ValueAt>
+std::optional<DBStatus> probeReferencedParent(StorageEngine& engine, const std::string& database,
+        const TableSchema& parent, const std::vector<size_t>& referenced,
+        const ValueAt& valueAt, const StorageEngine::ReadView& view) {
+    if (referenced.empty() || parent.partitionType != TableSchema::PartitionType::None ||
+        parent.rowLevelSecurity || engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE)
+        return {};
+
+    IntegerReferenceProbe probe;
+    probe.parts.reserve(referenced.size());
+    for (size_t i = 0; i < referenced.size(); ++i) {
+        const auto column = referenced[i];
+        const auto field = incomingIntegerField(parent, column);
+        const auto expected = field ? parseStoredInteger(valueAt(i)) : std::nullopt;
+        if (!expected) {
+            // Preserve the existing composite primary key lookup for mixed
+            // types, collations and values requiring SQL conversion.
+            if (indexedCompositeParentExists(engine, database, parent, referenced, valueAt, view))
+                return DBStatus::OK;
+            return {};
+        }
+        probe.add(column, *field, *expected);
+    }
+
+    if (probe.parts.size() == 1 && integerReferenceIndexHit(engine, database, parent,
+            referenced.front(), probe.parts.front().expected, view, true)) return DBStatus::OK;
+    std::optional<int64_t> hit;
+    if (!probe.find(engine, database, parent, view, hit)) return DBStatus::IO_ERROR;
+    return hit ? DBStatus::OK : DBStatus::FOREIGN_KEY_VIOLATION;
+}
 
 } // namespace
 
@@ -30982,7 +31057,8 @@ DBStatus StorageEngine::alterTableAddFKConstraint(const std::string& database,
         if (check.name == name) return DBStatus::TABLE_ALREADY_EXISTS;
     ValidatedForeignKeyDefinition definition;
     ForeignKeyDefinitionDiagnostic diagnostic;
-    const auto status = validateForeignKeyDefinition(table, parent, localColumns, parentColumns, definition, nullptr, &diagnostic, deleteSetColumns);
+    const auto status = validateForeignKeyDefinition(table, parent, localColumns, parentColumns,
+        definition, nullptr, &diagnostic, deleteSetColumns, ForeignKeySource::NewDefinition);
     if (status != DBStatus::OK) {
         if (!diagnostic.sqlState.empty()) throw DbError(diagnostic.sqlState, diagnostic.message);
         return status;
@@ -37849,9 +37925,16 @@ DBStatus StorageEngine::insertInternal(
                 return status;
             }
         } else {
-            if (referenceView && indexedCompositeParentExists(*this, dbname, refTbl, referencedColumns,
+            if (referenceView) {
+                const auto status = probeReferencedParent(*this, dbname, refTbl, referencedColumns,
                     [&](size_t i) -> const std::string& { return actualValues.at(fk.colNames[i]); },
-                    *referenceView)) continue;
+                    *referenceView);
+                if (status == DBStatus::OK) continue;
+                if (status) {
+                    unlockTable();
+                    return *status;
+                }
+            }
             // Non-PK and unproven composite references compare the declared columns.
             bool found = false;
             if (!forEachRow(dbname, fk.refTable, [&](uint32_t pageId, uint16_t slotId, const char* data, size_t len) {
@@ -41896,9 +41979,9 @@ std::optional<IncomingIntegerKeys> incomingIntegerKeys(const TableSchema& parent
 // Probe only for a positive witness under the post-lock snapshot. A
 // primary key identifies at most one child. One secondary hit can prove a
 // violation but cannot identify all rows that need a referential action.
-std::optional<int64_t> incomingIndexHit(StorageEngine& storage, const std::string& database,
+std::optional<int64_t> integerReferenceIndexHit(StorageEngine& storage, const std::string& database,
         const TableSchema& child, size_t ordinal, int64_t key, const StorageEngine::ReadView& view,
-        const std::string& action) {
+        bool allowSecondary) {
     if (!child.physicalRelationId || child.partitionType != TableSchema::PartitionType::None ||
         child.rowLevelSecurity || storage.getIsolationLevel() == IsolationLevel::SERIALIZABLE)
         return {};
@@ -41906,7 +41989,7 @@ std::optional<int64_t> incomingIndexHit(StorageEngine& storage, const std::strin
     const auto& column = child.cols[ordinal].dataName;
     const bool primary = signedIntegerPrimaryKeyColumn(child) == ordinal;
     if (!primary) {
-        if (action != "restrict" && action != "noaction") return {};
+        if (!allowSecondary) return {};
         const auto indexes = storage.getIndexMetadata(database, name);
         if (std::none_of(indexes.begin(), indexes.end(), [&](const auto& index) {
                 return index.name == column && !index.isExpression && index.whereCondition.empty();
@@ -41946,12 +42029,13 @@ bool scanIncomingReferences(StorageEngine& storage, const std::string& database,
         std::sort(keys.begin(), keys.end());
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
         if (!self && explicitView && keys.size() == 1) {
-            if (const auto rid = incomingIndexHit(storage, database, child, integers->ordinal,
-                                                 keys.front(), *explicitView, action)) {
+            const bool existenceOnly = action == "restrict" || action == "noaction";
+            if (const auto rid = integerReferenceIndexHit(storage, database, child, integers->ordinal,
+                                                          keys.front(), *explicitView, existenceOnly)) {
                 accept(*rid);
                 return true;
             }
-            if ((action == "restrict" || action == "noaction") &&
+            if (existenceOnly &&
                 child.partitionType == TableSchema::PartitionType::None &&
                 !child.rowLevelSecurity && storage.getIsolationLevel() != IsolationLevel::SERIALIZABLE) {
                 IntegerReferenceProbe probe;
@@ -45916,9 +46000,15 @@ DBStatus StorageEngine::updateInternal(
                     }
                 }
 
-                if (!found && referenceView)
-                    found = indexedCompositeParentExists(*this, dbname, referenced, referencedColumns,
+                if (!found && referenceView) {
+                    const auto status = probeReferencedParent(*this, dbname, referenced, referencedColumns,
                         [&](size_t i) -> const std::string& { return localValues[i]; }, *referenceView);
+                    if (status == DBStatus::OK) continue;
+                    if (status) {
+                        lockManager_.unlock(tablename);
+                        return *status;
+                    }
+                }
                 const bool scanOk = found || forEachRow(
                     dbname, foreignKey.refTable,
                     [&](uint32_t pageId, uint16_t slotId, const char* data, size_t length) {

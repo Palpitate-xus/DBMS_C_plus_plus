@@ -3,6 +3,7 @@
 from compat.numeric_type_review import Review
 from copy_protocol_e2e_test import begin_copy, finish_simple_copy
 from incoming_foreign_key_lock_protocol_e2e_test import peer_socket, wait_then
+from integer_parameter_cast_index_protocol_e2e_test import assert_probe, scan_counts
 from session_setting_functions_protocol_e2e_test import Wire, runner
 
 
@@ -210,6 +211,61 @@ def concurrent(w, peer):
     reject(w, "INSERT INTO reversed_pair VALUES(2,4)")
 
 
+def parent_lookup(w, local):
+    w.command("CREATE TABLE target(k int PRIMARY KEY, u bigint UNIQUE, a smallint, b bigint, "
+              "UNIQUE(a,b))", "CREATE TABLE")
+    w.command("CREATE INDEX reverse_target ON target(b,a)", "CREATE INDEX")
+    w.command("INSERT INTO target VALUES(1,NULL,NULL,0),(2,-5,-1,7),(3,9,1,7)", "INSERT 0 3")
+    w.command("CREATE TABLE source_fk(id int PRIMARY KEY, t int REFERENCES target(k), "
+              "u bigint REFERENCES target(u), x bigint, y smallint, "
+              "CONSTRAINT pair_ref FOREIGN KEY(x,y) REFERENCES target(b,a) DEFERRABLE)", "CREATE TABLE")
+
+    def hit(sql, tag):
+        before = scan_counts(w, "target") if local else None
+        w.command(sql, tag)
+        if local:
+            assert_probe(w, "target", before, True, sql)
+
+    reject(w, "INSERT INTO source_fk(id,u) VALUES(1,0)")
+    reject(w, "INSERT INTO source_fk(id,x,y) VALUES(1,0,0)")
+    hit("INSERT INTO source_fk(id,x,y) VALUES(1,7,-1)", "INSERT 0 1")
+    hit("UPDATE source_fk SET t=3 WHERE id=1", "UPDATE 1")
+    hit("UPDATE source_fk SET y=1 WHERE id=1", "UPDATE 1")
+    w.command("CREATE INDEX by_u ON target(u)", "CREATE INDEX")
+    hit("UPDATE source_fk SET u=-5 WHERE id=1", "UPDATE 1")
+    reject(w, "UPDATE source_fk SET u=0 WHERE id=1")
+    reject(w, "UPDATE source_fk SET t=-1 WHERE id=1")
+    reject(w, "UPDATE source_fk SET y=2 WHERE id=1")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS pair_ref DEFERRED", "SET CONSTRAINTS", b"T")
+    w.command("UPDATE source_fk SET y=2 WHERE id=1", "UPDATE 1", b"T")
+    w.command("INSERT INTO target VALUES(4,0,2,7)", "INSERT 0 1", b"T")
+    w.command("SET CONSTRAINTS pair_ref IMMEDIATE", "SET CONSTRAINTS", b"T")
+    w.command("COMMIT", "COMMIT")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET CONSTRAINTS pair_ref DEFERRED", "SET CONSTRAINTS", b"T")
+    w.command("UPDATE source_fk SET x=8 WHERE id=1", "UPDATE 1", b"T")
+    reject(w, "COMMIT")
+    check_target(w)
+
+
+def check_target(w):
+    w.query("SELECT t,u,x,y FROM source_fk WHERE id=1", rows=[("3", "-5", "7", "2")],
+            fields=[("t", 23), ("u", 20), ("x", 20), ("y", 21)])
+    reject(w, "INSERT INTO source_fk(id,x,y) VALUES(3,7,4)")
+
+
+def wait_for_parent(w, peer):
+    peer.command("SET lock_timeout='5s'", "SET")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("UPDATE target SET b=8 WHERE k=2", "UPDATE 1", b"T")
+    wait_then(w, peer, "INSERT INTO source_fk(id,x,y) VALUES(2,7,-1)", "ROLLBACK", tag="INSERT 0 1")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("DELETE FROM target WHERE k=1", "DELETE 1", b"T")
+    wait_then(w, peer, "UPDATE source_fk SET t=1 WHERE id=2", "COMMIT", state="23503")
+    w.query("SELECT t,x,y FROM source_fk WHERE id=2", rows=[(None, "7", "-1")])
+
+
 def main():
     review = Review("foreign_key_match")
     try:
@@ -223,12 +279,15 @@ def main():
         nullable_parent(w)
         partial_action(w)
         self_and_text(w)
+        parent_lookup(w, bool(review.server))
         with peer_socket(review) as sock:
             concurrent(w, Wire(review.client, sock))
+            wait_for_parent(w, Wire(review.client, sock))
         if review.server:
             runner.restart_ours_after_crash(review.server, review.client)
             w = Wire(review.client, review.server["sock"])
         describe_modes(w)
+        check_target(w)
         child_rows(w)
         reject(w, "DELETE FROM pairs WHERE a=1")
         reject(w, "INSERT INTO history VALUES(5,NULL,2,0)")
