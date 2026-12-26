@@ -3,6 +3,7 @@
 #include "transaction/LockManager.h"
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <sys/wait.h>
@@ -30,6 +31,32 @@ int main() {
     auto check = [&](const std::string& label, bool valid) {
         ++controls; if (!valid) { ++failures; std::cerr << "FAIL " << label << '\n'; }
     };
+    {
+        // Opening a lock must not recreate a dropped database or replace
+        // a non-directory entry. Retrying after repair must succeed.
+        const auto database = root / "cold";
+        const auto locks = database / ".lockmgr";
+        Manager manager;
+        manager.setResourceNamespace(database.string());
+        manager.setLockTimeout(20);
+        auto exercise = [&](bool expected) {
+            check("table lock open", manager.lockExclusive("t") == expected);
+            check("row lock open", manager.rowLockExclusiveNoWait("t", 5) == expected);
+            check("page lock open", manager.pageLockShared(database.string(), "t", 1) == expected);
+            check("gap lock open", manager.lockGap("t", "a", "z") == expected);
+            manager.unlockAll();
+        };
+        exercise(false);
+        check("missing database stays absent", !fs::exists(database));
+        fs::create_directory(database);
+        std::ofstream(locks) << "keep";
+        exercise(false);
+        check("obstructing file unchanged", fs::is_regular_file(locks) && fs::file_size(locks) == 4);
+        fs::remove(locks);
+        exercise(true);
+        check("first lock creates directory", fs::is_directory(locks));
+        exercise(true);
+    }
     {
         Manager manager; manager.setResourceNamespace(first); manager.setLockTimeout(20);
         for (const size_t length : {3,119,120,121,122,123,124,125,126,127,128,255,1024}) {

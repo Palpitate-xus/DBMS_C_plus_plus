@@ -400,6 +400,20 @@ static pg_table_lock::Tokens tableModeTokens(uint8_t mask) {
     }
     return result;
 }
+
+static int openProcessLockFile(const std::string& path) {
+    constexpr int flags = O_RDWR | O_CREAT | O_CLOEXEC;
+    int fd = ::open(path.c_str(), flags, 0644);
+    if (fd >= 0 || errno != ENOENT) return fd;
+
+    // Only create the lock directory, never a missing database. Concurrent
+    // first users may create it between open and create_directory.
+    std::error_code ec;
+    std::filesystem::create_directory(std::filesystem::path(path).parent_path(), ec);
+    if (ec) return -1;
+    return ::open(path.c_str(), flags, 0644);
+}
+
 LockManager::ProcessLockResult LockManager::publishTableModes(
     LockState& state, const std::string& database, const std::string& table, uint8_t mask) {
     if (database.empty()) return ProcessLockResult::Acquired;
@@ -408,13 +422,7 @@ LockManager::ProcessLockResult LockManager::publishTableModes(
     const bool opening = state.processLockFd < 0;
     int fd = state.processLockFd;
     if (opening) {
-        const auto path = std::filesystem::path(processLockPath(database,"table",table));
-        std::error_code ec;
-        if (!std::filesystem::is_directory(path.parent_path().parent_path(),ec) || ec)
-            return ProcessLockResult::Error;
-        std::filesystem::create_directories(path.parent_path(),ec);
-        if (ec) return ProcessLockResult::Error;
-        fd = ::open(path.c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0644);
+        fd = openProcessLockFile(processLockPath(database, "table", table));
         if (fd < 0) return ProcessLockResult::Error;
     }
     if (!pg_table_lock::change(fd,tableModeTokens(state.tableModeMask),tableModeTokens(mask))) {
@@ -494,15 +502,7 @@ LockManager::ProcessLockResult LockManager::tryAcquireProcessLock(
         ? processLockPath(resourceNamespace, "foreign-key", std::string(address->relation))
         : processLockPath(resourceNamespace, kind, resource);
     if (path.empty()) return ProcessLockResult::Acquired;
-    std::error_code ec;
-    const auto databasePath = std::filesystem::path(path).parent_path().parent_path();
-    if (!std::filesystem::is_directory(databasePath, ec) || ec) {
-        return ProcessLockResult::Error;
-    }
-    ec.clear();
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    if (ec) return ProcessLockResult::Error;
-    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    const int fd = openProcessLockFile(path);
     if (fd < 0) return ProcessLockResult::Error;
     const int operation = exclusive ? LOCK_EX : LOCK_SH;
     if (setProcessLock(fd, operation, offset) != 0) {
@@ -552,13 +552,7 @@ bool LockManager::tryAcquireGapProcessLock(const std::string& resourceNamespace,
     const std::string key = resourceKeyForNamespace(resourceNamespace, table);
     if (preparedGapLocks_.find(key) != preparedGapLocks_.end()) return false;
     if (gapProcessLockFds_.find(key) != gapProcessLockFds_.end()) return true;
-    std::error_code ec;
-    const auto databasePath = std::filesystem::path(path).parent_path().parent_path();
-    if (!std::filesystem::is_directory(databasePath, ec) || ec) return false;
-    ec.clear();
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    if (ec) return false;
-    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    const int fd = openProcessLockFile(path);
     if (fd < 0) return false;
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
         ::close(fd);
