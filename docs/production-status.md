@@ -6,11 +6,15 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#insert-errors-20261226)使用版本 `8ea41189`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+[本轮测试](test-report.md#write-errors-20261226)使用版本 `3082394b`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、173 项部分实现、78 项待验证，没有暂停项。
+
+## 2026-12-26 · 更新、导入和提交时识别重复键
+
+普通表中，更新和客户端导入发生唯一键冲突时，错误响应能标出表名和约束名。延迟检查按写入角色判断能否返回具体的值。已对照普通与扩展查询、二进制导入、权限变化、锁等待和异常重启。[支持范围](compatibility-contract.md#write-errors-20261226) · [性能对照](performance-report-2026-10-30.md#write-errors-20261226)
 
 ## 2026-12-26 · 插入失败时区分重复的键
 
-应用可以按模式、表和约束定位普通表插入时的即时重复键错误。已核对权限变化、临时表、约束改名和重启。更新、批量导入和推迟检查的错误字段仍需分别补齐。[支持范围](compatibility-contract.md#insert-errors-20261226) · [性能测试](performance-report-2026-10-30.md#insert-errors-20261226)
+应用可以按模式、表和约束定位普通表插入时的即时重复键错误。已核对权限变化、临时表、约束改名和重启。[支持范围](compatibility-contract.md#insert-errors-20261226) · [性能测试](performance-report-2026-10-30.md#insert-errors-20261226)
 
 ## 2026-12-26 · 同时检查多个唯一键
 

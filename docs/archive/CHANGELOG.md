@@ -2,6 +2,12 @@
 
 [查看最近更新](../../CHANGELOG.md)
 
+## 2026-12-26 · 查看查询排序时是否用了磁盘
+
+运行 `EXPLAIN ANALYZE` 后，可以在更多排序步骤中看出数据是在内存中排好，还是写入了临时文件。查询约束列表时，数据库也减少了重复复制记录的次数。
+
+[查询示例](../MANUAL.md#catalog-sort-20261226) · [测试结果](../test-report.md#catalog-sort-20261226) · [性能对照](../performance-report-2026-10-30.md#catalog-sort-20261226)
+
 ## 2026-12-26 · 可以查询表上的唯一约束
 
 查询 `pg_constraint` 可以看到普通表上的唯一约束、列顺序和检查时间。用 `pg_get_constraintdef` 可以读出定义，例如 `UNIQUE (region, store)`。

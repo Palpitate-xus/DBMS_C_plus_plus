@@ -154,6 +154,37 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="write-errors-20261226"></a>
+
+## 更新或导入时查看重复的键
+
+以下语句逐条执行。两个订单各有一个订单号。第二条更新尝试使用已经分配给另一笔订单的号码。
+
+```sql
+CREATE TABLE orders_demo (
+    id integer PRIMARY KEY,
+    code integer CONSTRAINT order_code UNIQUE
+);
+INSERT INTO orders_demo VALUES (1, 9), (2, 8);
+UPDATE orders_demo SET code = 10 WHERE id = 2;
+UPDATE orders_demo SET code = 9 WHERE id = 2;
+SELECT * FROM orders_demo ORDER BY id;
+```
+
+最后一条更新失败，错误码为 `23505`，约束名为 `order_code`。有读取权限时，详情为 `Key (code)=(9) already exists.`。最后查询仍返回 `(1,9)` 和 `(2,10)`。
+
+用 `COPY FROM STDIN` 导入文件时，如果某一行的键重复，本次导入的其他行也会回滚。检查推迟到提交时，应用还需要检查 `COMMIT` 是否成功。下面的插入会成功，提交时才会报告 `slot_no` 冲突，最终表中没有记录。
+
+```sql
+CREATE TABLE slots_demo (k integer CONSTRAINT slot_no UNIQUE DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO slots_demo VALUES (7), (7);
+COMMIT;
+SELECT k FROM slots_demo;
+```
+
+即使在写入之后切换角色，延迟检查仍按原来写入的角色核对读取权限。[字段和权限](compatibility-contract.md#write-errors-20261226) · [测试结果](test-report.md#write-errors-20261226)
+
 <a id="insert-errors-20261226"></a>
 
 ## 查看插入时哪个值重复了

@@ -2,11 +2,23 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="write-errors-20261226"></a>
+
+## 2026-12-26 · 更新、导入和提交失败时的错误详情
+
+`3082394b` 在上次缺少对象信息的三组操作中都能告诉客户端哪个约束冲突。提交时检查的唯一键沿用写入角色，不能通过在提交前切回表主获得额外详情。48 组角色与权限对照均与 PostgreSQL 18.6 一致。
+
+本机单连接测试中，普通列更新耗时为 3.5010 毫秒，PostgreSQL 为 0.6242 毫秒。文本导入 32 行分别为 10.8394 和 0.5514 毫秒，前者约为后者的 19.7 倍。延迟检查在提交时发现冲突分别用时 1.2026 和 0.2455 毫秒。这三项的中位耗时都比本库上版高。追加的双实例对照中，导入的耗时变化方向反转，普通更新仍有 7 轮更慢。数据目录位于内存文件系统，以上结果仅适用于本次负载。
+
+[PostgreSQL 的延迟唯一键检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/constraint.c)会重新读取候选行，[B 树发现重复后生成详情](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/access/nbtree/nbtinsert.c#L645-L674)。[SQLite 的更新路径](https://github.com/sqlite/sqlite/blob/master/src/update.c#L998-L1034)在检查约束前处理触发器和生成列，[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/execution/operator/persistent/physical_update.cpp#L226-L244) 的部分更新会执行删除和追加。本库在实际判定冲突时记录候选键，保留原有的锁释放和回滚流程。
+
+[字段和恢复测试](test-report.md#write-errors-20261226) · [计时及复测方法](performance-report-2026-10-30.md#write-errors-20261226)
+
 <a id="insert-errors-20261226"></a>
 
 ## 2026-12-26 · 应用能从报错中读到哪些信息
 
-上次比较中缺少对象信息的 14 次插入报错，在 `8ea41189` 上复测时，错误码、消息、模式、表、约束和详情均与 PostgreSQL 18.6 一致。权限不足时，应用仍能知道哪条规则冲突，但收不到具体的键值。`UPDATE`、`COPY` 和延迟到提交时才报错的情况仍需单独处理。
+上次比较中缺少对象信息的 14 次插入报错，在 `8ea41189` 上复测时，错误码、消息、模式、表、约束和详情均与 PostgreSQL 18.6 一致。权限不足时，应用仍能知道哪条规则冲突，但收不到具体的键值。[后续版本](#write-errors-20261226)也已对照更新、导入和提交失败的样例。
 
 只有一个整数唯一键时，简单查询拒绝重复插入的耗时从 1.9806 增至 2.1980 毫秒，PostgreSQL 为 0.4666 毫秒，本库约为它的 4.7 倍。在 128 个唯一键的表上正常插入一行，本库用 9.0382 毫秒，PostgreSQL 用 1.2730 毫秒，约相差 7.1 倍。
 
