@@ -1,6 +1,7 @@
 // Current schema format is single-versioned and must fail closed on corruption.
 
 #include "commands/TableManage.h"
+#include "common/DbError.h"
 
 #include <cassert>
 #include <chrono>
@@ -12,6 +13,92 @@
 #include <iterator>
 
 using namespace dbms;
+
+// Keep this independent of the column limit. Read the first, 31st and last
+// names from disk and reject malformed counts before trusting the records.
+static void checkConstraintCounts(StorageEngine& engine, const std::string& database) {
+    TableSchema child;
+    child.tablename = "many_refs";
+    child.append(makeIntColumn("parent_id", true, 0));
+    constexpr int32_t uniqueCount = 32;
+    for (int32_t i = 0; i < uniqueCount; ++i) {
+        child.append(makeIntColumn("u" + std::to_string(i), true, 0));
+        child.uniqueConstraints.push_back({0, static_cast<size_t>(i + 1)});
+        child.uniqueConstraintNames.push_back("named_unique_" + std::to_string(i));
+    }
+    constexpr int32_t count = 257;
+    for (int32_t i = 0; i < count; ++i) {
+        ForeignKey key;
+        key.name = "named_reference_" + std::to_string(i);
+        key.colNames = {"parent_id"};
+        key.refTable = "t";
+        key.refCols = {"id"};
+        child.appendFK(std::move(key));
+    }
+    assert(engine.createTable(database, child) == DBStatus::OK);
+    const auto validate = [&] {
+        const auto schema = engine.readPersistedSchemaForCatalog(database, child.tablename);
+        assert(schema && schema->fkLen() == count);
+        assert(schema->uniqueConstraints == child.uniqueConstraints);
+        assert(schema->uniqueConstraintNames == child.uniqueConstraintNames);
+        for (int32_t i = 0; i < count; ++i) {
+            const auto& fk = schema->fks[i];
+            assert(fk.name == child.fks[i].name && fk.refTable == "t");
+            assert(fk.colNames == child.fks[i].colNames && fk.refCols == child.fks[i].refCols);
+        }
+    };
+    validate();
+    const auto path = std::filesystem::path(database) / "many_refs.stc";
+    std::ifstream input(path, std::ios::binary);
+    const std::string image{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    input.close();
+    const auto field = [](int32_t value) {
+        return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    const auto records = image.find(field(count) + field(1) + "parent_id");
+    const auto names = image.find(field(count) + field(0) + child.fks.front().name);
+    assert(records != std::string::npos && names != std::string::npos && records < names);
+    const auto unique = image.find(field(uniqueCount) + field(2) + field(0) + field(1), records);
+    const auto uniqueNames = image.find(field(uniqueCount) + child.uniqueConstraintNames.front());
+    assert(records < unique && unique < uniqueNames && uniqueNames < names);
+    const auto last = image.find(child.fks.back().name, names);
+    assert(last != std::string::npos);
+    int version = 0;
+    const auto write = [&](const std::string& bytes) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), bytes.size());
+        out.close();
+        assert(out);
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() +
+            std::chrono::seconds(++version));
+    };
+    const auto reject = [&](size_t offset, int32_t value) {
+        auto bytes = image;
+        bytes.replace(offset, sizeof(value), field(value));
+        write(bytes);
+        bool corrupt = false;
+        try { (void)engine.readPersistedSchemaForCatalog(database, child.tablename); }
+        catch (const DbError& error) { corrupt = error.sqlState() == "XX001"; }
+        assert(corrupt);
+    };
+    reject(records, -1);
+    reject(records, INT32_MAX);
+    reject(records + 4, 33);
+    reject(unique, -1);
+    reject(unique, INT32_MAX);
+    reject(unique + 4, 33);
+    reject(unique + 8, -1);
+    reject(unique + 12, 0);
+    reject(uniqueNames, uniqueCount + 1);
+    reject(names, -1);
+    reject(names, count + 1);
+    reject(names + 4, count);
+    reject(last - 4, -1);
+    reject(last - 4, 0);
+    reject(last, 0);
+    write(image);
+    validate();
+}
 
 int main() {
     const std::string dbname = "__t_schema_format";
@@ -27,6 +114,7 @@ int main() {
         tbl.append(makeIntColumn("id", false, 0, true));
         assert(engine.createTable(dbname, tbl) == DBStatus::OK);
         assert(engine.getTableSchema(dbname, "t").len() == 1);
+        checkConstraintCounts(engine, dbname);
     }
 
     const auto schemaPath = std::filesystem::path(dbname) / "t.stc";

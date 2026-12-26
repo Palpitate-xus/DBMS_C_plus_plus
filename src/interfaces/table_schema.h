@@ -11,7 +11,8 @@
 namespace dbms {
 
 constexpr size_t MAX_COLUMNS = 1600;
-constexpr size_t MAX_TABLE_FOREIGN_KEYS = 30;
+// The schema stores a signed 32-bit count, independent of the width of a key.
+constexpr size_t MAX_TABLE_FOREIGN_KEYS = std::numeric_limits<int32_t>::max();
 // PostgreSQL stores at most NAMEDATALEN-1 bytes for identifiers.  The
 // current format reserves the full 64-byte field (including the terminator)
 // so logical names are never silently truncated at the old 15-byte limit.

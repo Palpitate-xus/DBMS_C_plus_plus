@@ -6,8 +6,6 @@ The optional --reference18 mode requires an explicitly identified private
 PostgreSQL 18.6 endpoint. The 1600-column int4 rows fit in one 8 KiB page;
 this test does not claim arbitrary oversized rows fit in that page.
 """
-import sys
-
 from compat.regtype_projection_protocol import run
 
 
@@ -92,19 +90,78 @@ def steps(prefix):
     add('reuse-insert', 'INSERT INTO ' + retry + ' VALUES (7)', setup=True)
     add('reuse-select', 'SELECT id FROM ' + retry, [['7']], [23], ['id'])
     add('duplicate-definition', 'CREATE TABLE ' + duplicate + '(a integer,a integer)', state='42701')
-    # This engine still deliberately limits foreign keys per table to 30.
-    # PostgreSQL accepts this different limit, so it is a project-only guard:
-    # reject the 31st FK before publishing any table, never silently drop it.
-    if '--reference18' not in sys.argv:
-        add('fk-parent', 'CREATE TABLE ' + fk_parent + '(id integer PRIMARY KEY)', setup=True)
-        constraints = ','.join('CONSTRAINT fk%02d FOREIGN KEY (x) REFERENCES '%i + fk_parent + '(id)'
-                               for i in range(31))
-        add('fk-too-many', 'CREATE TABLE ' + fk_child + '(x integer,' + constraints + ')', state='54000')
-        add('fk-not-published', 'SELECT * FROM ' + fk_child, state='42P01')
-        add('fk-reuse', 'CREATE TABLE ' + fk_child + '(x integer)', setup=True)
-        add('fk-reuse-insert', 'INSERT INTO ' + fk_child + ' VALUES (9)', setup=True)
-        add('fk-reuse-select', 'SELECT x FROM ' + fk_child, [['9']], [23], ['x'])
+    # A single column can participate in more than 30 distinct constraints.
+    # Check every catalog row and make only the last FK fail during DML.
+    add('fk-parent', f'CREATE TABLE {fk_parent}(id integer PRIMARY KEY)', setup=True)
+    add('fk-seed', f'INSERT INTO {fk_parent} VALUES (7)', setup=True)
+    constraints = ','.join(f'CONSTRAINT fk{i:02} FOREIGN KEY (x) REFERENCES {fk_parent}(id)'
+                           for i in range(31))
+    add('fk-invalid-last', f'CREATE TABLE {fk_child}(x int, {constraints}, '
+        f'FOREIGN KEY (x) REFERENCES {fk_parent}(absent))', state='42703')
+    add('fk-not-published', f'SELECT * FROM {fk_child}', state='42P01')
+    add('fk-create-31', f'CREATE TABLE {fk_child}(x int,y int,{constraints})', setup=True)
+    add('fk-add-32', f'ALTER TABLE {fk_child} ADD CONSTRAINT fk31 FOREIGN KEY (y) '
+        f'REFERENCES {fk_parent}(id) DEFERRABLE INITIALLY DEFERRED', kind='ALTER TABLE')
+    catalog_sql = ("SELECT conname,conkey,confkey,condeferrable,condeferred FROM pg_constraint "
+                   f"WHERE conrelid='{fk_child}'::regclass::oid ORDER BY conname")
+    expected = [[f'fk{i:02}', '{1}', '{1}', 'f', 'f'] for i in range(31)]
+    expected.append(['fk31', '{2}', '{1}', 't', 't'])
+    add('fk-32-catalog', catalog_sql, expected, [19,1005,1005,16,16])
+    add('fk-invalid-y', f'INSERT INTO {fk_child} VALUES (7,8)', state='23503')
+    add('fk-valid', f'INSERT INTO {fk_child} VALUES (7,7)', setup=True)
+    add('fk-parent-blocked', f'DELETE FROM {fk_parent}', state='23503')
+
+    # Key width is a separate limit. Check the last position, both when
+    # comparing rows and when reading the stored catalog after restart.
+    wide_parent, wide_child = prefix + '_wide_parent', prefix + '_wide_child'
+    keys = ','.join(column(i) for i in range(1,33))
+    values = ','.join(str(i) for i in range(1,33))
+    add('key-33', f'CREATE TABLE {wide_parent}({declaration(33)},PRIMARY KEY({keys},c0033))',
+        state='54011')
+    add('key-32', f'CREATE TABLE {wide_parent}({declaration(32)},PRIMARY KEY({keys}))', setup=True)
+    add('key-seed', f'INSERT INTO {wide_parent} VALUES({values})', setup=True)
+    add('key-child', f'CREATE TABLE {wide_child}({declaration(32)},CONSTRAINT fk_wide '
+        f'FOREIGN KEY ({keys}) REFERENCES {wide_parent}({keys}) MATCH FULL)', setup=True)
+    add('key-too-wide', f'ALTER TABLE {wide_child} ADD CONSTRAINT too_wide FOREIGN KEY '
+        f'({keys},c0001) REFERENCES {wide_parent}({keys},c0001)', state='54011')
+    add('key-match', f'INSERT INTO {wide_child} VALUES({values})', setup=True)
+    add('key-last-null', f'UPDATE {wide_child} SET c0032=NULL', state='23503')
+    add('key-last-wrong', f'UPDATE {wide_child} SET c0032=42', state='23503')
+
+    # CREATE, ALTER and the on-disk reader must agree on both limits.
+    many, alt = prefix + '_many_unique', prefix + '_alter_key'
+    unique = ','.join(f'CONSTRAINT {prefix}_uk{i} UNIQUE ({column(i)})' for i in range(1,32))
+    add('unique-create', f'CREATE TABLE {many}({declaration(32)},{unique})', setup=True)
+    add('unique-seed', f'INSERT INTO {many}(c0031,c0032) VALUES(31,32)', setup=True)
+    add('unique-last', f'INSERT INTO {many}(c0031) VALUES(31)', state='23505')
+    add('unique-add', f'ALTER TABLE {many} ADD CONSTRAINT {prefix}_uk32 UNIQUE (c0032)',
+        kind='ALTER TABLE')
+    add('unique-added', f'INSERT INTO {many}(c0032) VALUES(32)', state='23505')
+    add('alter-key-create', f'CREATE TABLE {alt}({declaration(33)})', setup=True)
+    add('alter-key-seed', f'INSERT INTO {alt} VALUES({values},33)', setup=True)
+    for label, kind in [('pk','PRIMARY KEY'), ('uk','UNIQUE')]:
+        add('alter-too-wide-' + label, f'ALTER TABLE {alt} ADD CONSTRAINT {prefix}_{label} '
+            f'{kind}({keys},c0033)', state='54011')
+    add('alter-key-add', f'ALTER TABLE {alt} ADD CONSTRAINT {prefix}_pk PRIMARY KEY({keys})',
+        kind='ALTER TABLE')
+    add('alter-key-duplicate', f'INSERT INTO {alt} VALUES({values},34)', state='23505')
     commands.append({'restart': True})
+    add('cold-unique-last', f'INSERT INTO {many}(c0031) VALUES(31)', state='23505')
+    add('cold-unique-added', f'INSERT INTO {many}(c0032) VALUES(32)', state='23505')
+    add('cold-unique-count', f'SELECT c0031,c0032 FROM {many}', [['31','32']], [23,23])
+    add('cold-alter-key-row', f'SELECT c0032,c0033 FROM {alt}', [['32','33']], [23,23])
+    add('cold-alter-key-duplicate', f'INSERT INTO {alt} VALUES({values},35)', state='23505')
+    add('cold-fk-32', catalog_sql, expected, [19,1005,1005,16,16])
+    add('cold-fk-invalid-y', f'UPDATE {fk_child} SET y=8', state='23503')
+    add('cold-fk-row', f'SELECT x,y FROM {fk_child}', [['7','7']], [23,23])
+    add('cold-fk-drop', f'ALTER TABLE {fk_child} DROP CONSTRAINT fk31', kind='ALTER TABLE')
+    add('cold-fk-update', f'UPDATE {fk_child} SET y=8')
+    add('cold-fk-31', catalog_sql, expected[:-1], [19,1005,1005,16,16])
+    add('cold-wide-key', "SELECT conkey,confkey,conpfeqop[32] FROM pg_constraint "
+        f"WHERE conrelid='{wide_child}'::regclass::oid",
+        [['{' + values + '}', '{' + values + '}', '96']], [1005,1005,26])
+    add('cold-wide-delete', f'DELETE FROM {wide_parent}', state='23503')
+    add('cold-wide-row', f'SELECT c0001,c0032 FROM {wide_child}', [['1','32']], [23,23])
     add('cold-legacy', 'SELECT c0001,c0029,c0030 FROM ' + legacy,
         [['1','29',None]], [23,23,23], ['c0001','c0029','c0030'])
     add('cold-31', 'SELECT c0001,c0030,c0031 FROM ' + thirty_one,
@@ -119,12 +176,13 @@ def steps(prefix):
         [['1','63',None,'65','1599',None], ['2','63','64','65','1599','1600']], [23]*6,
         ['c0001','c0063','c0064','c0065','c1599','c1600'])
     add('cold-reuse', 'SELECT id FROM ' + retry, [['7']], [23], ['id'])
-    return commands, [legacy, thirty_one, sixty_five, alter64, max_table, retry, duplicate, fk_parent, fk_child], []
+    return commands, [legacy, thirty_one, sixty_five, alter64, max_table, retry, duplicate, fk_parent, fk_child,
+                      wide_parent, wide_child, many, alt], []
 
 
 def main():
     run(steps, entry_file=__file__, cohort='wide_table',
-        expected_checks=41 if '--reference18' in sys.argv else 47)
+        expected_checks=84)
 
 
 if __name__ == '__main__':

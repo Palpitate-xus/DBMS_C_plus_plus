@@ -2928,8 +2928,10 @@ static bool normalizeForeignKeyAction(const std::string& action,
     return false;
 }
 
-constexpr size_t MAX_SCHEMA_KEY_COLUMNS = 30;
-constexpr size_t MAX_SCHEMA_UNIQUE_CONSTRAINTS = 30;
+// PostgreSQL's default INDEX_MAX_KEYS applies to one key, not to the
+// number of foreign keys referencing the same parent.
+constexpr size_t MAX_SCHEMA_KEY_COLUMNS = 32;
+constexpr size_t MAX_SCHEMA_UNIQUE_CONSTRAINTS = std::numeric_limits<int32_t>::max();
 constexpr size_t MAX_SCHEMA_PARTITIONS = 30;
 constexpr size_t MAX_COMPOSITE_FIELDS = 30;
 
@@ -16752,6 +16754,14 @@ std::optional<bool> declaredConstraintTiming(const TableSchema& table, const std
     return initial != table.storageParams.end() && initial->second == "1";
 }
 
+// DML already has the owning table's declaration. Re-reading it for each
+// key copies every FK and its storage parameters once per constraint.
+// SET CONSTRAINTS remains a live transaction lookup, never a cached flag.
+bool deferredInSchema(const StorageEngine& engine, const TableSchema& table, const std::string& name) {
+    const auto timing = declaredConstraintTiming(table, name);
+    return timing && engine.isConstraintDeferred(name, *timing);
+}
+
 bool canDeferForeignKey(const TableSchema& table, const ForeignKey& key) {
     if (key.name.empty() || (key.onUpdate != "noaction" && key.onDelete != "noaction"))
         return false;
@@ -17286,8 +17296,7 @@ bool StorageEngine::isConstraintCurrentlyDeferred(const std::string& dbname,
                                                  const std::string& tablename,
                                                  const std::string& constraintName) const {
     if (constraintName.empty()) return false;
-    const auto timing = declaredConstraintTiming(getTableSchema(dbname, tablename), constraintName);
-    return timing && isConstraintDeferred(constraintName, *timing);
+    return deferredInSchema(*this, getTableSchema(dbname, tablename), constraintName);
 }
 
 DBStatus StorageEngine::validateDeferredChecks(const std::vector<DeferredCheck>& checks,
@@ -22977,7 +22986,12 @@ static bool isValidColumnStorageCodec(const Column& column) {
 }
 
 void StorageEngine::writeSchema(std::ostream& out, const TableSchema& tbl) {
-    if (tbl.len() > MAX_COLUMNS) {
+    if (tbl.len() > MAX_COLUMNS || tbl.fkLen() > MAX_TABLE_FOREIGN_KEYS ||
+        tbl.uniqueConstraints.size() > MAX_SCHEMA_UNIQUE_CONSTRAINTS ||
+        tbl.uniqueConstraintNames.size() > tbl.uniqueConstraints.size() ||
+        tbl.pkColIndices.size() > MAX_SCHEMA_KEY_COLUMNS ||
+        std::any_of(tbl.uniqueConstraints.begin(), tbl.uniqueConstraints.end(),
+            [](const auto& key) { return key.empty() || key.size() > MAX_SCHEMA_KEY_COLUMNS; })) {
         out.setstate(std::ios::failbit);
         return;
     }
@@ -23029,7 +23043,9 @@ void StorageEngine::writeSchema(std::ostream& out, const TableSchema& tbl) {
     }
     bool longReferences = hasIdentitySequences;
     for (size_t i = 0; i < tbl.fkLen(); ++i) {
-        if (!validStoredRelationName(tbl.fks[i].refTable)) {
+        const auto& key = tbl.fks[i];
+        if (!validStoredRelationName(key.refTable) || key.colNames.empty() ||
+            key.colNames.size() > MAX_SCHEMA_KEY_COLUMNS || key.colNames.size() != key.refCols.size()) {
             out.setstate(std::ios::failbit); return;
         }
         longReferences = longReferences || tbl.fks[i].refTable.size() >= MAX_TABLE_NAME_LEN;
@@ -23498,81 +23514,70 @@ TableSchema StorageEngine::readSchema(std::istream& in, const std::string& table
     // Read foreign keys
     int32_t fkLen = 0;
     in.read(reinterpret_cast<char*>(&fkLen), 4);
-    if (!in || fkLen < 0 || fkLen > static_cast<int32_t>(MAX_TABLE_FOREIGN_KEYS)) return {};
-    if (fkLen > 0) {
-        tbl.fks.resize(static_cast<size_t>(fkLen));
-        for (size_t i = 0; i < tbl.fkLen(); ++i) {
-            int32_t numCols = 0;
-            in.read(reinterpret_cast<char*>(&numCols), 4);
-            tbl.fks[i].matchFull = numCols == SCHEMA_FK_MATCH_FULL;
-            if (tbl.fks[i].matchFull) in.read(reinterpret_cast<char*>(&numCols), 4);
-            const bool hasTargets = numCols == SCHEMA_FK_DELETE_COLUMNS;
-            if (hasTargets) in.read(reinterpret_cast<char*>(&numCols), 4);
-            if (!in || numCols <= 0 || numCols > static_cast<int32_t>(MAX_SCHEMA_KEY_COLUMNS)) return {};
-            tbl.fks[i].colNames.reserve(numCols);
-            tbl.fks[i].refCols.reserve(numCols);
-            for (int32_t ci = 0; ci < numCols; ++ci) {
-                tbl.fks[i].colNames.push_back(readFixedString(in, MAX_COL_NAME_LEN));
-                tbl.fks[i].refCols.push_back(readFixedString(in, MAX_COL_NAME_LEN));
-            }
-            tbl.fks[i].refTable = readFixedString(in, (firstInt == SCHEMA_LONG_RELATION_FORMAT_VERSION || firstInt == SCHEMA_IDENTITY_SEQUENCE_FORMAT_VERSION)
-                ? relation_name_codec::storageWidth : MAX_TABLE_NAME_LEN);
-            if (!in || !validStoredRelationName(tbl.fks[i].refTable)) return {};
-            tbl.fks[i].onDelete = readFixedString(in, 10);
-            tbl.fks[i].onUpdate = readFixedString(in, 10);
-            if (hasTargets) {
-                auto& fk = tbl.fks[i];
-                const int count = in.get();
-                if (count < 1 || count > numCols ||
-                    (fk.onDelete != "setnull" && fk.onDelete != "setdefault")) return {};
-                auto& targets = fk.deleteSetColumns;
-                for (int j = 0; j < count; ++j) {
-                    const int pos = in.get();
-                    if (pos < 0 || pos >= numCols) return {};
-                    const auto& name = fk.colNames[pos];
-                    if (std::find(targets.begin(), targets.end(), name) != targets.end() ||
-                        std::none_of(tbl.cols.begin(), tbl.cols.end(),
-                            [&](const auto& column) { return column.dataName == name; })) return {};
-                    targets.push_back(name);
-                }
+    if (!in || fkLen < 0) return {};
+    // A corrupt count must never determine an allocation. Grow only when
+    // the next record is present and has a valid, bounded column count.
+    for (int32_t i = 0; i < fkLen; ++i) {
+        int32_t numCols = 0;
+        in.read(reinterpret_cast<char*>(&numCols), 4);
+        const bool matchFull = numCols == SCHEMA_FK_MATCH_FULL;
+        if (matchFull) in.read(reinterpret_cast<char*>(&numCols), 4);
+        const bool hasTargets = numCols == SCHEMA_FK_DELETE_COLUMNS;
+        if (hasTargets) in.read(reinterpret_cast<char*>(&numCols), 4);
+        if (!in || numCols <= 0 || numCols > static_cast<int32_t>(MAX_SCHEMA_KEY_COLUMNS)) return {};
+        auto& key = tbl.fks.emplace_back();
+        key.matchFull = matchFull;
+        key.colNames.reserve(numCols);
+        key.refCols.reserve(numCols);
+        for (int32_t ci = 0; ci < numCols; ++ci) {
+            key.colNames.push_back(readFixedString(in, MAX_COL_NAME_LEN));
+            key.refCols.push_back(readFixedString(in, MAX_COL_NAME_LEN));
+        }
+        key.refTable = readFixedString(in, (firstInt == SCHEMA_LONG_RELATION_FORMAT_VERSION || firstInt == SCHEMA_IDENTITY_SEQUENCE_FORMAT_VERSION)
+            ? relation_name_codec::storageWidth : MAX_TABLE_NAME_LEN);
+        if (!in || !validStoredRelationName(key.refTable)) return {};
+        key.onDelete = readFixedString(in, 10);
+        key.onUpdate = readFixedString(in, 10);
+        if (hasTargets) {
+            const int count = in.get();
+            if (count < 1 || count > numCols ||
+                (key.onDelete != "setnull" && key.onDelete != "setdefault")) return {};
+            auto& targets = key.deleteSetColumns;
+            for (int j = 0; j < count; ++j) {
+                const int pos = in.get();
+                if (pos < 0 || pos >= numCols) return {};
+                const auto& name = key.colNames[pos];
+                if (std::find(targets.begin(), targets.end(), name) != targets.end() ||
+                    std::none_of(tbl.cols.begin(), tbl.cols.end(),
+                        [&](const auto& column) { return column.dataName == name; })) return {};
+                targets.push_back(name);
             }
         }
     }
-    // Read composite primary key column indices.
-    int32_t pkCount = 0;
-    in.read(reinterpret_cast<char*>(&pkCount), 4);
-    if (!in || pkCount < 0 || pkCount > static_cast<int32_t>(MAX_SCHEMA_KEY_COLUMNS)) return {};
-    if (pkCount > 0) {
-        tbl.pkColIndices.reserve(pkCount);
-        for (int32_t i = 0; i < pkCount; ++i) {
-            int32_t cidx = 0;
-            in.read(reinterpret_cast<char*>(&cidx), 4);
-            if (in && cidx >= 0 && cidx < static_cast<int32_t>(tbl.len())) {
-                tbl.pkColIndices.push_back(static_cast<size_t>(cidx));
-            }
+    // Key positions must all exist and be distinct. Dropping invalid
+    // positions silently changes which tuples a unique constraint accepts.
+    const auto readKey = [&](std::vector<size_t>& columns, bool allowEmpty) {
+        int32_t width = 0;
+        in.read(reinterpret_cast<char*>(&width), 4);
+        if (!in || width < (allowEmpty ? 0 : 1) ||
+            static_cast<size_t>(width) > std::min(tbl.len(), MAX_SCHEMA_KEY_COLUMNS)) return false;
+        columns.reserve(width);
+        for (int32_t j = 0; j < width; ++j) {
+            int32_t index = 0;
+            in.read(reinterpret_cast<char*>(&index), 4);
+            if (!in || index < 0 || static_cast<size_t>(index) >= tbl.len() ||
+                std::find(columns.begin(), columns.end(), static_cast<size_t>(index)) != columns.end())
+                return false;
+            columns.push_back(static_cast<size_t>(index));
         }
-    }
-    // Read composite UNIQUE constraints.
+        return true;
+    };
+    if (!readKey(tbl.pkColIndices, true)) return {};
     int32_t ucCount = 0;
     in.read(reinterpret_cast<char*>(&ucCount), 4);
-    if (!in || ucCount < 0 || ucCount > static_cast<int32_t>(MAX_SCHEMA_UNIQUE_CONSTRAINTS)) return {};
-    if (ucCount > 0) {
-        tbl.uniqueConstraints.reserve(ucCount);
-        for (int32_t i = 0; i < ucCount; ++i) {
-            int32_t cc = 0;
-            in.read(reinterpret_cast<char*>(&cc), 4);
-            if (!in || cc <= 0 || cc > static_cast<int32_t>(MAX_SCHEMA_KEY_COLUMNS)) break;
-            std::vector<size_t> constraint;
-            constraint.reserve(cc);
-            for (int32_t j = 0; j < cc; ++j) {
-                int32_t cidx = 0;
-                in.read(reinterpret_cast<char*>(&cidx), 4);
-                if (in && cidx >= 0 && cidx < static_cast<int32_t>(tbl.len())) {
-                    constraint.push_back(static_cast<size_t>(cidx));
-                }
-            }
-            if (!constraint.empty()) tbl.uniqueConstraints.push_back(std::move(constraint));
-        }
+    if (!in || ucCount < 0) return {};
+    for (int32_t i = 0; i < ucCount; ++i) {
+        if (!readKey(tbl.uniqueConstraints.emplace_back(), false)) return {};
     }
     // Read partitioning info.
     int32_t ptype = 0;
@@ -23659,28 +23664,25 @@ TableSchema StorageEngine::readSchema(std::istream& in, const std::string& table
     // Read named UNIQUE constraints.
     int32_t namedUniqueCount = 0;
     in.read(reinterpret_cast<char*>(&namedUniqueCount), 4);
-    if (!in || namedUniqueCount < 0 || namedUniqueCount > static_cast<int32_t>(MAX_SCHEMA_UNIQUE_CONSTRAINTS)) return {};
-    {
-        tbl.uniqueConstraintNames.reserve(namedUniqueCount);
-        for (int32_t i = 0; i < namedUniqueCount; ++i) {
-            tbl.uniqueConstraintNames.push_back(readFixedString(in, MAX_TABLE_NAME_LEN));
-        }
+    if (!in || namedUniqueCount < 0 || namedUniqueCount > ucCount) return {};
+    tbl.uniqueConstraintNames.reserve(namedUniqueCount);
+    for (int32_t i = 0; i < namedUniqueCount; ++i) {
+        tbl.uniqueConstraintNames.push_back(readFixedString(in, MAX_TABLE_NAME_LEN));
+        if (!in) return {};
     }
 
     // Read named FK constraints.
     int32_t namedFkCount = 0;
     in.read(reinterpret_cast<char*>(&namedFkCount), 4);
-    if (!in || namedFkCount < 0 || namedFkCount > static_cast<int32_t>(MAX_TABLE_FOREIGN_KEYS)) return {};
-    if (namedFkCount > 0) {
-        for (int32_t i = 0; i < namedFkCount; ++i) {
-            int32_t fidx = 0;
-            in.read(reinterpret_cast<char*>(&fidx), 4);
-            if (in && fidx >= 0 && fidx < static_cast<int32_t>(tbl.fkLen())) {
-                tbl.fks[fidx].name = readFixedString(in, MAX_TABLE_NAME_LEN);
-            } else if (in) {
-                readFixedString(in, MAX_TABLE_NAME_LEN); // skip
-            }
-        }
+    if (!in || namedFkCount < 0 || namedFkCount > fkLen) return {};
+    for (int32_t i = 0; i < namedFkCount; ++i) {
+        int32_t fidx = 0;
+        in.read(reinterpret_cast<char*>(&fidx), 4);
+        if (!in || fidx < 0 || fidx >= fkLen) return {};
+        auto& name = tbl.fks[fidx].name;
+        if (!name.empty()) return {}; // duplicate ordinal
+        name = readFixedString(in, MAX_TABLE_NAME_LEN);
+        if (!in || name.empty()) return {};
     }
     // UNLOGGED flag.
     uint8_t unloggedFlag = 0;
@@ -25147,7 +25149,10 @@ DBStatus validateForeignKeyDefinition(
         if (diagnostic) *diagnostic = {state, message};
         return DBStatus::INVALID_VALUE;
     };
-    if (localColumnNames.empty() || localColumnNames.size() > MAX_SCHEMA_KEY_COLUMNS) {
+    if (localColumnNames.size() > MAX_SCHEMA_KEY_COLUMNS ||
+        requestedReferencedColumnNames.size() > MAX_SCHEMA_KEY_COLUMNS)
+        return reject("cannot have more than 32 keys in a foreign key", "54011");
+    if (localColumnNames.empty()) {
         return reject("foreign key requires at least one local column");
     }
 
@@ -25274,6 +25279,13 @@ DBStatus StorageEngine::createTable(const std::string& dbname, const TableSchema
     if (!databaseExists(dbname)) {
         if (error) *error = "database not found";
         return DBStatus::DATABASE_NOT_FOUND;
+    }
+    if (tbl.pkColIndices.size() > MAX_SCHEMA_KEY_COLUMNS ||
+        std::any_of(tbl.uniqueConstraints.begin(), tbl.uniqueConstraints.end(),
+            [](const auto& key) { return key.size() > MAX_SCHEMA_KEY_COLUMNS; })) {
+        if (error) *error = "cannot use more than 32 columns in an index";
+        if (sqlState) *sqlState = "54011";
+        return DBStatus::INVALID_ARGUMENT;
     }
     if (!validateTableSchemaIdentifiers(tbl, error)) {
         return DBStatus::INVALID_ARGUMENT;
@@ -30852,6 +30864,8 @@ DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
                                                          const std::vector<std::string>& colNames) {
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
     if (!validStoredIdentifier(name, MAX_TABLE_NAME_LEN)) return DBStatus::INVALID_VALUE;
+    if (colNames.size() > MAX_SCHEMA_KEY_COLUMNS)
+        throw DbError("54011", "cannot use more than 32 columns in an index");
     if (!lockManager_.lockMetadata(tablename)) return DBStatus::LOCK_CONFLICT;
 
     TableSchema tbl = getTableSchema(dbname, tablename);
@@ -30947,6 +30961,8 @@ DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
         return DBStatus::INVALID_VALUE;
     }
 
+    // Older/native schemas may omit the trailing unnamed slots.
+    tbl.uniqueConstraintNames.resize(tbl.uniqueConstraints.size());
     tbl.uniqueConstraints.push_back(colIndices);
     tbl.uniqueConstraintNames.push_back(name);
     if (!writeSchemaFile(dbname, tablename, tbl)) {
@@ -30963,6 +30979,8 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
                                                 const std::vector<std::string>& colNames) {
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
     if (!validStoredIdentifier(name, MAX_TABLE_NAME_LEN)) return DBStatus::INVALID_VALUE;
+    if (colNames.size() > MAX_SCHEMA_KEY_COLUMNS)
+        throw DbError("54011", "cannot use more than 32 columns in an index");
     if (!lockManager_.lockMetadata(tablename)) return DBStatus::LOCK_CONFLICT;
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
 
@@ -31155,7 +31173,6 @@ DBStatus StorageEngine::alterTableAddFKConstraint(const std::string& database,
     const auto before = getTableSchema(database, relation);
     auto table = before;
     const auto parent = getTableSchema(database, parentName);
-    if (table.fkLen() >= MAX_TABLE_FOREIGN_KEYS) return DBStatus::INVALID_VALUE;
     for (size_t i = 0; i < table.fkLen(); ++i)
         if (table.fks[i].name == name) return DBStatus::TABLE_ALREADY_EXISTS;
     for (size_t i = 0; i < table.len(); ++i)
@@ -37914,6 +37931,9 @@ DBStatus StorageEngine::insertInternal(
 
     // A formula change checks the affected, validated keys after the rewrite.
     // Ordinary inserts check immediate keys here and queue deferred keys.
+    // Reuse only the most recent parent declaration under the command's
+    // catalog fence. Each reference still takes its own lock and read view.
+    std::optional<TableSchema> parentSchema;
     for (size_t fi = 0; !changedGeneration && fi < tbl.fkLen(); ++fi) {
         const ForeignKey& fk = tbl.fks[fi];
         size_t nullCount = 0;
@@ -37929,7 +37949,7 @@ DBStatus StorageEngine::insertInternal(
             fk.refTable == tablename;
         if (statementSelfReference ||
             (!fk.name.empty() && transactionContext().inTransaction &&
-             isConstraintCurrentlyDeferred(dbname, tablename, fk.name))) {
+             deferredInSchema(*this, tbl, fk.name))) {
             DeferredFkEntry e;
             e.fkIndex = fi;
             for (const auto& columnName : fk.colNames) {
@@ -37942,11 +37962,14 @@ DBStatus StorageEngine::insertInternal(
             unlockTable();
             return DBStatus::FOREIGN_KEY_VIOLATION;
         }
-        if (!tableExists(dbname, fk.refTable)) {
-            unlockTable();
-            return DBStatus::TABLE_NOT_FOUND;
+        if (!parentSchema || parentSchema->tablename != fk.refTable || !context.holdsCommandCatalog(dbname)) {
+            if (!tableExists(dbname, fk.refTable)) {
+                unlockTable();
+                return DBStatus::TABLE_NOT_FOUND;
+            }
+            parentSchema = getTableSchema(dbname, fk.refTable);
         }
-        TableSchema refTbl = getTableSchema(dbname, fk.refTable);
+        const auto& refTbl = *parentSchema;
         if (fk.colNames.empty() ||
             fk.colNames.size() != fk.refCols.size()) {
             unlockTable();
@@ -42887,7 +42910,7 @@ DBStatus StorageEngine::removeInternal(
                             (fk.onDelete == "setnull" && !fk.deleteSetColumns.empty());
                         const bool guarded = fk.onDelete == "noaction" && canDeferForeignKey(otherTbl, fk);
                         const bool lockKey = guarded || (context.inTransaction && otherTable != tablename);
-                        const bool deferred = guarded && isConstraintCurrentlyDeferred(dbname, otherTable, fk.name);
+                        const bool deferred = guarded && deferredInSchema(*this, otherTbl, fk.name);
                         std::optional<CompositeIntegerReferences> composite;
                         if (lockKey && !queueSetAction && !deferred)
                             composite = CompositeIntegerReferences::prepare(*this, tbl, otherTbl, definition,
@@ -45616,7 +45639,7 @@ DBStatus StorageEngine::updateInternal(
                 return DBStatus::SYNTAX_ERROR;
             }
             if (foreignKey.onUpdate == "noaction" &&
-                isConstraintCurrentlyDeferred(dbname, tablename, foreignKey.name)) continue;
+                deferredInSchema(*this, tbl, foreignKey.name)) continue;
 
             if (foreignKey.onUpdate == "cascade") {
                 for (size_t valueIndex = 0;
@@ -46112,8 +46135,7 @@ DBStatus StorageEngine::updateInternal(
 
                 if (!foreignKey.name.empty() &&
                     transactionContext().inTransaction &&
-                    isConstraintCurrentlyDeferred(
-                        dbname, tablename, foreignKey.name)) {
+                    deferredInSchema(*this, tbl, foreignKey.name)) {
                     DeferredCheck check;
                     check.kind = DeferredCheck::Kind::ForeignKey;
                     check.dbname = dbname;
@@ -46744,7 +46766,7 @@ DBStatus StorageEngine::updateInternal(
                             setActions.add(otherTable, fi, fk, std::move(oldReferencedValues));
                             continue;
                         }
-                        if (guarded && isConstraintCurrentlyDeferred(dbname, otherTable, fk.name)) {
+                        if (guarded && deferredInSchema(*this, otherTbl, fk.name)) {
                             queueDeferredParentForeignKeyCheck(dbname, otherTable, fk,
                                 std::move(oldReferencedValues));
                             continue;

@@ -1920,7 +1920,8 @@ class DefinitionReader {
 public:
     DefinitionReader(const StorageEngine& engine, const std::string& database,
                      const CatalogManager::ConstraintIdentities& keys)
-        : engine_(engine), database_(database), metadata_(engine.catalogService().declarationSnapshot(database)) {
+        : engine_(engine), database_(database), metadata_(engine.catalogService().declarationSnapshot(database)),
+          multipleKeys_(keys.foreign.size() > 1) {
         // Keep the current immutable declaration generation alive. Only
         // group attributes belonging to the selected tables and indexes.
         for (const auto& [owner, identity] : keys.primary) {
@@ -1936,7 +1937,9 @@ public:
         for (const auto& field : metadata_->attributes) {
             if (field.attnum <= 0 || field.attisdropped) continue;
             const auto found = attributes_.find(field.attrelid);
-            if (found != attributes_.end()) found->second.push_back(&field);
+            if (found == attributes_.end()) continue;
+            found->second.ordered.push_back(&field);
+            if (multipleKeys_) found->second.byName.emplace(field.attname, &field);
         }
     }
 
@@ -1949,10 +1952,8 @@ public:
         const auto& child = relation(owner);
         const auto& parent = relation(entry.second.referenced);
         readOwner(child);
-        const auto fk = std::find_if(table_->fks.begin(), table_->fks.end(), [&](const auto& candidate) {
-            return candidate.name == name;
-        });
-        if (fk == table_->fks.end()) throw DbError("XX001", "foreign key identity has no stored definition");
+        const auto* fk = findForeignKey(name);
+        if (!fk) throw DbError("XX001", "foreign key identity has no stored definition");
         const auto target = physical(parent);
         if ((fk->refTable != target && (namespaces_.at(parent.relnamespace) != "public" || fk->refTable != "public__" + target)) ||
             fk->colNames.empty() || fk->colNames.size() != fk->refCols.size())
@@ -1988,9 +1989,27 @@ private:
     const std::string& database_;
     const CatalogManager::Declarations metadata_;
     std::map<Oid, std::string_view> namespaces_;
-    std::unordered_map<Oid, std::vector<const PgAttributeRow*>> attributes_;
+    // For a list, index names once instead of scanning all columns and
+    // constraints for each row. A single-OID lookup needs no name indexes.
+    const bool multipleKeys_;
+    struct Fields {
+        std::vector<const PgAttributeRow*> ordered;
+        std::unordered_map<std::string_view, const PgAttributeRow*> byName;
+
+        const PgAttributeRow* find(std::string_view name) const {
+            if (!byName.empty()) {
+                const auto it = byName.find(name);
+                return it == byName.end() ? nullptr : it->second;
+            }
+            for (const auto* field : ordered)
+                if (field->attname == name) return field;
+            return nullptr;
+        }
+    };
+    std::unordered_map<Oid, Fields> attributes_;
     Oid current_ = INVALID_OID;
     std::optional<TableSchema> table_;
+    std::unordered_map<std::string_view, const ForeignKey*> foreignKeys_;
     std::map<std::string, std::string> params_;
 
     const PgClassRow& relation(Oid oid) const {
@@ -2007,6 +2026,7 @@ private:
 
     void readOwner(const PgClassRow& owner) {
         if (current_ == owner.oid) return;
+        foreignKeys_.clear(); // keys and values borrow the current table
         auto storage = physical(owner);
         table_ = engine_.readPersistedSchemaForCatalog(database_, storage);
         if (!table_ && namespaces_.at(owner.relnamespace) == "public") {
@@ -2018,6 +2038,20 @@ private:
         current_ = owner.oid;
     }
 
+    const ForeignKey* findForeignKey(std::string_view name) {
+        if (!multipleKeys_) {
+            for (const auto& fk : table_->fks)
+                if (fk.name == name) return &fk;
+            return nullptr;
+        }
+        if (foreignKeys_.empty()) {
+            foreignKeys_.reserve(table_->fks.size());
+            for (const auto& fk : table_->fks) foreignKeys_.emplace(fk.name, &fk);
+        }
+        const auto it = foreignKeys_.find(name);
+        return it == foreignKeys_.end() ? nullptr : it->second;
+    }
+
     bool flag(const std::string& name, const char* suffix, bool missing = false) const {
         const auto setting = params_.find("constraint." + name + '.' + suffix);
         return setting == params_.end() ? missing : setting->second == "1";
@@ -2027,10 +2061,10 @@ private:
         const auto& backing = relation(index);
         const auto fields = attributes_.find(index);
         if (backing.relkind != 'i' || backing.relnatts <= 0 || fields == attributes_.end() ||
-            fields->second.size() != static_cast<size_t>(backing.relnatts))
+            fields->second.ordered.size() != static_cast<size_t>(backing.relnatts))
             throw DbError("XX001", "invalid primary index columns");
-        std::vector<std::string> columns(fields->second.size());
-        for (const auto* field : fields->second) {
+        std::vector<std::string> columns(fields->second.ordered.size());
+        for (const auto* field : fields->second.ordered) {
             const size_t position = field->attnum - 1;
             if (position >= columns.size() || !columns[position].empty() || field->attname.empty())
                 throw DbError("XX001", "invalid primary index column order");
@@ -2047,12 +2081,10 @@ private:
         std::vector<int16_t> numbers;
         numbers.reserve(columns.size());
         for (const auto& name : columns) {
-            const auto field = std::find_if(fields.begin(), fields.end(), [&](const auto* attr) {
-                return attr->attname == name;
-            });
-            if (field == fields.end()) throw DbError("XX001", "constraint catalog field is missing");
-            numbers.push_back((*field)->attnum);
-            if (types) types->push_back((*field)->atttypid);
+            const auto* field = fields.find(name);
+            if (!field) throw DbError("XX001", "constraint catalog field is missing");
+            numbers.push_back(field->attnum);
+            if (types) types->push_back(field->atttypid);
         }
         return numbers;
     }
