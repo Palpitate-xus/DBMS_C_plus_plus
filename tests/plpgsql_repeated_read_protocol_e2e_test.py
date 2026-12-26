@@ -69,6 +69,28 @@ def repeated_inputs(wire):
     q("ROLLBACK", "ROLLBACK")
 
 
+def sort_and_projection(wire):
+    wire.command("CREATE SEQUENCE routine_calls START WITH 100", "CREATE SEQUENCE")
+    wire.command("""CREATE FUNCTION routine_tick(n integer) RETURNS bigint LANGUAGE plpgsql AS $$
+        BEGIN RETURN nextval('routine_calls') + n; END $$""", "CREATE FUNCTION")
+    source = " FROM (VALUES (1),(2),(3)) AS s(i)"
+    # The result of each call exposes both the selected input and the
+    # sequence position. The WHERE and LIMIT cases must not call it at all.
+    for suffix in (" WHERE false", " LIMIT 0"):
+        wire.query("SELECT routine_tick(1) AS val" + suffix, rows=[], tag="SELECT 0", fields=[("val", 20)])
+    wire.query("SELECT routine_tick(i) AS val" + source + " LIMIT 1", rows=[("101",)])
+    wire.query("SELECT routine_tick(i) AS val" + source + " ORDER BY i DESC LIMIT 1", rows=[("104",)])
+    wire.query("SELECT routine_tick(i) AS val" + source + " ORDER BY val DESC LIMIT 1", rows=[("107",)])
+    wire.query("SELECT currval('routine_calls')", rows=[("104",)])
+    wire.query("SELECT routine_tick(0) AS a, routine_tick(0) AS b ORDER BY b,a", rows=[("105", "106")])
+    wire.query("SELECT routine_tick(0) AS a, routine_tick(1) AS a ORDER BY a", state="42702", tag=None)
+    wire.query("SELECT routine_tick(1,2) WHERE false", state="42883", tag=None)
+    wire.query("SELECT currval('routine_calls')", rows=[("106",)])
+    # DISTINCT ON still contributes a sort key without an explicit ORDER BY.
+    wire.query("SELECT DISTINCT ON(i) i FROM (VALUES (1),(1),(3)) AS s(i)",
+               rows=[("1",), ("3",)], tag="SELECT 2")
+
+
 def resolution(wire):
     q = wire.command
     for schema, value in (("routine_a", 12), ("routine_b", 27)):
@@ -118,6 +140,7 @@ def main():
     try:
         wire = Wire(client, sock, extended="--extended" in args)
         repeated_inputs(wire)
+        sort_and_projection(wire)
         resolution(wire)
         wire.command("BEGIN", "BEGIN", b"T")
         wire.command("SAVEPOINT before_catalog_change", "SAVEPOINT", b"T")

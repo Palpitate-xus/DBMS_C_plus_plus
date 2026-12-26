@@ -10645,7 +10645,12 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     for(size_t i=0;i<state->targets.size();++i)state->targetOwners.push_back(
         aliases==state->query->sortOutputOwners.end()?i:aliases->second.at(i));
     std::vector<std::string> identities;
-    for (const auto* target : state->targets) identities.push_back(state->identity(target));
+    // Only ORDER BY matches expressions against target identities.
+    // Computing them can repeat function lookup for every projection.
+    if (!select->orderBy.empty()) {
+        identities.reserve(state->targets.size());
+        for (const auto* target : state->targets) identities.push_back(state->identity(target));
+    }
     std::vector<std::string> keyIdentities;
     const auto boundDistinct = state->query->distinctOnSort.find(select);
     const auto* distinct = boundDistinct == state->query->distinctOnSort.end() ? nullptr : &boundDistinct->second;
@@ -10741,19 +10746,24 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     const bool ordinarySort = !state->keys.empty() && !select->distinct && state->windows.empty() &&
         state->groupSets.empty() && state->aggregates.empty() && !select->having;
     const bool primaryKeyOrder = ordinarySort && ordersByIntegerPrimaryKey(*state);
-    for (size_t i = 0; i < state->targets.size(); ++i) {
-        auto* target = state->targets[i];
-        bool beforeSort = !state->distinctOnKeys && !state->containsVolatile(target);
-        if (beforeSort && ordinarySort && state->targetOwners[i] == i &&
-            std::none_of(state->keys.begin(), state->keys.end(), [&](const auto& key) { return key.target == i; }))
-            beforeSort = !primaryKeyOrder && !(select->limit && costlyArrayTextProjection(target, *state));
-        // A volatile sort target belongs to the input projection. Evaluate
-        // those slots in SELECT order even if ORDER BY names them in reverse.
-        // Unreferenced volatile outputs must still wait for LIMIT/OFFSET.
-        if (!beforeSort && ordinarySort && !select->fromClause)
-            beforeSort = std::any_of(state->keys.begin(), state->keys.end(),
-                [&](const auto& key) { return key.target == i; });
-        state->targetsBeforeSort.push_back(beforeSort);
+    // PreparedSortOp is the only consumer. DISTINCT ON can supply
+    // implicit keys even when there is no explicit ORDER BY.
+    if (!state->keys.empty()) {
+        state->targetsBeforeSort.reserve(state->targets.size());
+        for (size_t i = 0; i < state->targets.size(); ++i) {
+            auto* target = state->targets[i];
+            bool beforeSort = !state->distinctOnKeys && !state->containsVolatile(target);
+            if (beforeSort && ordinarySort && state->targetOwners[i] == i &&
+                std::none_of(state->keys.begin(), state->keys.end(), [&](const auto& key) { return key.target == i; }))
+                beforeSort = !primaryKeyOrder && !(select->limit && costlyArrayTextProjection(target, *state));
+            // A volatile sort target belongs to the input projection. Evaluate
+            // those slots in SELECT order even if ORDER BY names them in reverse.
+            // Unreferenced volatile outputs must still wait for LIMIT/OFFSET.
+            if (!beforeSort && ordinarySort && !select->fromClause)
+                beforeSort = std::any_of(state->keys.begin(), state->keys.end(),
+                    [&](const auto& key) { return key.target == i; });
+            state->targetsBeforeSort.push_back(beforeSort);
+        }
     }
     // Plain DISTINCT compares the entire projected tuple. Sorting on a
     // duplicate label selects one key but cannot collapse the window calls
