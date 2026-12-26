@@ -6309,6 +6309,63 @@ bool constraintColumnValuesEqual(const Column& column,
            canonicalColumnKeyValue(column, right);
 }
 
+// PostgreSQL resolves an integer FK against an oid parent using the oid
+// equality operator. Cast only the lookup/lock key, never the stored child.
+static bool integerOidReference(const Column& local, const Column& parent) {
+    if (parent.dataType != "oid" || parent.isArray || local.isArray || local.isUnsigned)
+        return false;
+    const auto& type = local.dataType;
+    return type == "smallint" || type == "int2" || type == "int" || type == "integer" ||
+           type == "int4" || type == "bigint" || type == "int8" || type == "long";
+}
+
+static bool wideOidSource(const Column& local) {
+    return !local.isArray && !local.isUnsigned &&
+        (local.dataType == "bigint" || local.dataType == "int8" || local.dataType == "long");
+}
+
+static bool oidInRange(std::string_view value) {
+    const auto number = parseStoredInteger(value);
+    return number && *number >= 0 && *number <= UINT32_MAX;
+}
+
+static bool normalizeForeignKeyValue(const Column& local, const Column& parent, std::string& value) {
+    if (!integerOidReference(local, parent)) return true;
+    // int2 widens to int4; int4 preserves its bits. int8 is range checked.
+    const auto number = parseStoredInteger(value);
+    if (!number || (wideOidSource(local) && (*number < 0 || *number > UINT32_MAX))) return false;
+    value = std::to_string(static_cast<uint32_t>(*number));
+    return true;
+}
+
+static bool normalizeForeignKeyValues(const TableSchema& child, const std::vector<std::string>& names,
+        const TableSchema& parent, const std::vector<size_t>& referenced, std::vector<std::string>& values) {
+    for (size_t i = 0; i < referenced.size(); ++i) {
+        const auto& target = parent.cols[referenced[i]];
+        if (target.dataType != "oid") continue;
+        const auto local = std::find_if(child.cols.begin(), child.cols.end(),
+            [&](const Column& col) { return col.dataName == names[i]; });
+        if (local == child.cols.end() || !normalizeForeignKeyValue(*local, target, values[i])) return false;
+    }
+    return true;
+}
+
+static bool unsupportedOidCascade(const Column& local, const Column& parent) {
+    return integerOidReference(local, parent) && (local.dataType == "smallint" || local.dataType == "int2");
+}
+
+static int64_t signedOidBits(int64_t oid) {
+    return oid > INT32_MAX ? oid - (INT64_C(1) << 32) : oid;
+}
+
+static std::string cascadeForeignKeyValue(const Column& local, const Column& parent, std::string value) {
+    if (integerOidReference(local, parent) &&
+        (local.dataType == "int" || local.dataType == "integer" || local.dataType == "int4")) {
+        return std::to_string(signedOidBits(stored_regtype_detail::rawOid(value)));
+    }
+    return value;
+}
+
 // A complete FK datum may use a different accepted spelling from its heap
 // representation. Do not use the ordering helper as a universal equality
 // predicate: some fixed-width SQL key types have no ordering branch there.
@@ -17399,6 +17456,8 @@ bool StorageEngine::runDeferredCheck(const DeferredCheck& dc, DBStatus& failure)
             if (columnIndex >= refTbl.len()) return false;
             referencedColumns.push_back(columnIndex);
         }
+        if (!normalizeForeignKeyValues(localTbl, localNames, refTbl, referencedColumns, payloadValues))
+            throw DbError("22003", "OID out of range");
         if (key != localTbl.fks.end() && canDeferForeignKey(localTbl, *key)) {
             failure = lockConstraintKey(lockManager_, refTbl, referencedColumns,
                 [&](size_t index) -> const std::string& { return payloadValues[index]; }, false);
@@ -25045,7 +25104,7 @@ bool foreignKeyColumnTypesCompatible(const Column& local,
     };
     const std::string localType = baseType(local);
     const std::string referencedType = baseType(referenced);
-    if (localType == referencedType) return true;
+    if (localType == referencedType || integerOidReference(local, referenced)) return true;
     if (local.isArray) return false;
 
     const TypeEntry* localEntry =
@@ -30244,11 +30303,17 @@ DBStatus validateStoredForeignKeyRows(StorageEngine& engine, const std::string& 
                     if (!matchFull) return;
                     continue;
                 }
-                key.push_back(canonicalSafe ? canonicalColumnKeyValue(parent.cols[definition.referencedColumnIndices[i]], value) : std::move(value));
+                key.push_back(std::move(value));
             }
             if (key.size() != definition.localColumnIndices.size()) {
                 orphan = !key.empty();  // MATCH FULL permits only all-NULL or complete keys.
                 return;
+            }
+            for (size_t i = 0; i < key.size(); ++i) {
+                const auto& target = parent.cols[definition.referencedColumnIndices[i]];
+                if (!normalizeForeignKeyValue(child.cols[definition.localColumnIndices[i]], target, key[i]))
+                    throw DbError("22003", "OID out of range");
+                if (canonicalSafe) key[i] = canonicalColumnKeyValue(target, key[i]);
             }
             if (canonicalSafe) orphan = canonicalKeys.count(key) == 0;
             else orphan = std::none_of(comparisonKeys.begin(), comparisonKeys.end(), [&](const auto& candidate) {
@@ -30464,6 +30529,33 @@ std::optional<DBStatus> probeReferencedParent(StorageEngine& engine, const std::
         parent.rowLevelSecurity || engine.getIsolationLevel() == IsolationLevel::SERIALIZABLE)
         return {};
 
+    if (referenced.size() == 1 && parent.cols[referenced.front()].dataType == "oid") {
+        // A stale index entry must never prove a reference. Both helpers
+        // recheck visibility and the stored key; a miss still falls back.
+        const auto ordinal = referenced.front();
+        if (primary_key_index::singleKeyColumn(parent) == ordinal) {
+            const auto status = checkSinglePrimaryKeyReference(engine, database, parent.tablename,
+                parent, ordinal, valueAt(0), &view);
+            if (status != DBStatus::FOREIGN_KEY_VIOLATION) return status;
+        } else if (indexedUniqueForeignKeyExists(engine, database, parent, ordinal, valueAt(0), view)) {
+            return DBStatus::OK;
+        }
+
+        // The fixed-width reader sign-extends four bytes. Convert the
+        // expected bits only here, never when forming an oid index key.
+        const auto& column = parent.cols[ordinal];
+        if (parent.formatVersion != DATA_FILE_FORMAT_VERSION || column.isArray ||
+            column.generatedKind || !column.domainName.empty()) return {};
+        const auto field = storedSignedIntegerField(parent, ordinal, "integer");
+        const auto wanted = parseStoredInteger(valueAt(0));
+        if (!field || !wanted || *wanted < 0 || *wanted > UINT32_MAX) return {};
+        IntegerReferenceProbe scan;
+        scan.add(ordinal, *field, signedOidBits(*wanted));
+        std::optional<int64_t> match;
+        if (!scan.find(engine, database, parent, view, match)) return DBStatus::IO_ERROR;
+        return match ? DBStatus::OK : DBStatus::FOREIGN_KEY_VIOLATION;
+    }
+
     IntegerReferenceProbe probe;
     probe.parts.reserve(referenced.size());
     for (size_t i = 0; i < referenced.size(); ++i) {
@@ -30579,9 +30671,11 @@ bool StorageEngine::runDeferredParentForeignKeyChecks(const DeferredCheck* first
                     const std::string row(data, length);
                     for (size_t i = 0; i < columns.size(); ++i) {
                         bool isNull = false;
-                        const auto value = engine.extractColumnValue(
+                        auto value = engine.extractColumnValue(
                             row, table, columns[i], check.dbname, true, &isNull);
                         if (isNull) return;
+                        if (!normalizeForeignKeyValue(table.cols[columns[i]], parent.cols[referenced[i]], value))
+                            throw DbError("22003", "OID out of range");
                         values[i] = canonicalColumnKeyValue(parent.cols[referenced[i]], value);
                     }
                     visit(values);
@@ -30621,8 +30715,11 @@ bool StorageEngine::runDeferredParentForeignKeyChecks(const DeferredCheck* first
                 const std::string row(data, length);
                 for (size_t i = 0; i < columns.size(); ++i) {
                     bool isNull = false;
-                    const auto value = engine.extractColumnValue(row, table, columns[i], check.dbname, true, &isNull);
-                    if (isNull || !foreignKeyColumnValuesEqual(
+                    auto value = engine.extractColumnValue(row, table, columns[i], check.dbname, true, &isNull);
+                    if (isNull) return;
+                    if (!normalizeForeignKeyValue(table.cols[columns[i]], parent.cols[referenced[i]], value))
+                        throw DbError("22003", "OID out of range");
+                    if (!foreignKeyColumnValuesEqual(
                             parent.cols[definition.referencedColumnIndices[i]], value,
                             values[i])) return;
                 }
@@ -37862,13 +37959,26 @@ DBStatus StorageEngine::insertInternal(
             }
             referencedColumns.push_back(referencedColumn);
         }
+        std::vector<std::string> converted;
+        if (std::any_of(referencedColumns.begin(), referencedColumns.end(),
+                [&](size_t i) { return refTbl.cols[i].dataType == "oid"; })) {
+            converted.reserve(fk.colNames.size());
+            for (const auto& name : fk.colNames) converted.push_back(actualValues.at(name));
+            if (!normalizeForeignKeyValues(tbl, fk.colNames, refTbl, referencedColumns, converted)) {
+                unlockTable();
+                throw DbError("22003", "OID out of range");
+            }
+        }
+        const auto referenceValue = [&](size_t i) -> const std::string& {
+            return converted.empty() ? actualValues.at(fk.colNames[i]) : converted[i];
+        };
         std::optional<ReadView> referenceView;
         // Immediate references also need to survive until commit. Otherwise
         // another transaction can remove the parent before this child is visible.
         if (canDeferForeignKey(tbl, fk) ||
             (transactionContext().inTransaction && fk.refTable != tablename)) {
             const auto status = lockConstraintKey(lockManager_, refTbl, referencedColumns,
-                [&](size_t index) -> const std::string& { return actualValues.at(fk.colNames[index]); }, false);
+                referenceValue, false);
             if (status != DBStatus::OK) {
                 unlockTable();
                 return status;
@@ -37894,7 +38004,7 @@ DBStatus StorageEngine::insertInternal(
                     refTbl.cols[referencedColumns[valueIndex]];
                 if (canonicalColumnKeyValue(referencedColumn, pendingValue->second) !=
                     canonicalColumnKeyValue(referencedColumn,
-                        actualValues.at(fk.colNames[valueIndex]))) {
+                        referenceValue(valueIndex))) {
                     referencesPendingRow = false;
                     break;
                 }
@@ -37919,7 +38029,7 @@ DBStatus StorageEngine::insertInternal(
                 ? &context.readView : nullptr;
             if (referenceView) view = &*referenceView;
             const auto status = checkSinglePrimaryKeyReference(*this, dbname, fk.refTable,
-                refTbl, referencedColumns.front(), actualValues.at(fk.colNames.front()), view);
+                refTbl, referencedColumns.front(), referenceValue(0), view);
             if (status != DBStatus::OK) {
                 unlockTable();
                 return status;
@@ -37927,7 +38037,7 @@ DBStatus StorageEngine::insertInternal(
         } else {
             if (referenceView) {
                 const auto status = probeReferencedParent(*this, dbname, refTbl, referencedColumns,
-                    [&](size_t i) -> const std::string& { return actualValues.at(fk.colNames[i]); },
+                    referenceValue,
                     *referenceView);
                 if (status == DBStatus::OK) continue;
                 if (status) {
@@ -37950,7 +38060,7 @@ DBStatus StorageEngine::insertInternal(
                         refTbl.cols[referencedColumns[valueIndex]];
                     const auto storedValue = extractColumnValue(
                         row, refTbl, referencedColumns[valueIndex], dbname);
-                    const auto& localValue = actualValues.at(fk.colNames[valueIndex]);
+                    const auto& localValue = referenceValue(valueIndex);
                     const bool equal = referenceView
                         ? foreignKeyColumnValuesEqual(referencedColumn, storedValue, localValue)
                         : canonicalColumnKeyValue(referencedColumn, storedValue) ==
@@ -42218,7 +42328,10 @@ public:
                 for (const auto column : local) {
                     if (child.cols[column].isNull && detail::storedRowColumnIsNull(
                             storage, database, table, child, rid, column)) return false;
-                    values.push_back(storage.extractColumnValue(row, child, column, database));
+                    auto value = storage.extractColumnValue(row, child, column, database);
+                    if (!normalizeForeignKeyValue(child.cols[column], parent.cols[referenced[values.size()]], value))
+                        throw DbError("22003", "OID out of range");
+                    values.push_back(std::move(value));
                 }
                 return std::any_of(action.keys.begin(), action.keys.end(), [&](const Key& key) {
                     for (size_t i = 0; i < values.size(); ++i)
@@ -42800,6 +42913,7 @@ DBStatus StorageEngine::removeInternal(
                                 integers->keys.push_back(*key);
                             }
                         }
+                        bool oidOutOfRange = false;
                         const auto matches = [&](int64_t orid, const std::string& row) {
                             bool matched = false;
                             for (const auto& deleted : deletedReferencedRows) {
@@ -42829,7 +42943,11 @@ DBStatus StorageEngine::removeInternal(
                                         BufferedNullRowBinding binding(tbl, deleted.nullColumns);
                                         return extractColumnValue(deleted.row, tbl, referencedColumnIndex, dbname);
                                     }();
-                                    const auto localValue = extractColumnValue(row, otherTbl, localColumnIndex, dbname);
+                                    auto localValue = extractColumnValue(row, otherTbl, localColumnIndex, dbname);
+                                    if (!normalizeForeignKeyValue(otherTbl.cols[localColumnIndex], referencedColumn, localValue)) {
+                                        oidOutOfRange = true;
+                                        return false;
+                                    }
                                     const bool equal = guarded
                                         ? foreignKeyColumnValuesEqual(referencedColumn, localValue, referencedValue)
                                         : canonicalColumnKeyValue(referencedColumn, localValue) ==
@@ -42865,6 +42983,11 @@ DBStatus StorageEngine::removeInternal(
                             : scanIncomingReferences(*this, dbname, otherTbl, integers,
                                 referenceView ? &*referenceView : nullptr, otherTable == tablename,
                                 fk.onDelete, matches, accept);
+                        if (oidOutOfRange) {
+                            for (const auto& acquired : acquiredTables) lockManager_.unlock(acquired);
+                            lockManager_.unlock(tablename);
+                            throw DbError("22003", "OID out of range");
+                        }
                         if (!scanned) {
                             dependencyScanStatus = DBStatus::IO_ERROR;
                             break;
@@ -45457,13 +45580,11 @@ DBStatus StorageEngine::updateInternal(
                     oldReferencedIsNull != newReferencedIsNull ||
                     (!oldReferencedIsNull && !newReferencedIsNull &&
                      oldReferencedValue != newReferencedValue);
+                const auto& localColumn = tbl.cols[localColumnIndex];
+                auto oldLocalValue = valueFromRowMap(oldLogicalValues, localColumn.dataName);
                 if (oldLocalIsNull || oldReferencedIsNull ||
-                    canonicalColumnKeyValue(
-                        referencedColumn,
-                        valueFromRowMap(
-                            oldLogicalValues,
-                            tbl.cols[localColumnIndex].dataName)) !=
-                        oldReferencedValue) {
+                    !normalizeForeignKeyValue(localColumn, referencedColumn, oldLocalValue) ||
+                    canonicalColumnKeyValue(referencedColumn, oldLocalValue) != oldReferencedValue) {
                     oldRowReferencesOldKey = false;
                 }
                 oldReferencedValues.push_back(oldReferencedValue);
@@ -45489,14 +45610,17 @@ DBStatus StorageEngine::updateInternal(
                         definition.referencedColumnIndices[valueIndex];
                     const std::string& localColumnName =
                         tbl.cols[localColumnIndex].dataName;
+                    if (unsupportedOidCascade(tbl.cols[localColumnIndex], tbl.cols[referencedColumnIndex])) {
+                        lockManager_.unlock(tablename);
+                        throw DbError("42804", "cannot assign oid to smallint column " + localColumnName);
+                    }
                     if (pendingColumnIsNull(referencedColumnIndex)) {
                         selfReferentialAssignments[localColumnName] =
                             std::nullopt;
                     } else {
-                        selfReferentialAssignments[localColumnName] =
-                            valueFromRowMap(
-                                rowValues,
-                                tbl.cols[referencedColumnIndex].dataName);
+                        selfReferentialAssignments[localColumnName] = cascadeForeignKeyValue(
+                            tbl.cols[localColumnIndex], tbl.cols[referencedColumnIndex],
+                            valueFromRowMap(rowValues, tbl.cols[referencedColumnIndex].dataName));
                     }
                 }
             } else if (foreignKey.onUpdate == "setnull") {
@@ -45512,14 +45636,12 @@ DBStatus StorageEngine::updateInternal(
                      ++valueIndex) {
                     const size_t localColumnIndex =
                         definition.localColumnIndices[valueIndex];
+                    const auto& local = tbl.cols[localColumnIndex];
+                    const auto& target = tbl.cols[definition.referencedColumnIndices[valueIndex]];
+                    auto newLocalValue = valueFromRowMap(rowValues, local.dataName);
                     if (pendingColumnIsNull(localColumnIndex) ||
-                        canonicalColumnKeyValue(
-                            tbl.cols[definition.referencedColumnIndices[
-                                valueIndex]],
-                            valueFromRowMap(
-                                rowValues,
-                                tbl.cols[localColumnIndex].dataName)) !=
-                            oldReferencedValues[valueIndex]) {
+                        !normalizeForeignKeyValue(local, target, newLocalValue) ||
+                        canonicalColumnKeyValue(target, newLocalValue) != oldReferencedValues[valueIndex]) {
                         newRowStillReferencesOldKey = false;
                         break;
                     }
@@ -45872,6 +45994,7 @@ DBStatus StorageEngine::updateInternal(
                 }
 
                 bool changed = false;
+                bool needsRangeCheck = false;
                 size_t nullCount = 0;
                 std::vector<std::string> localValues;
                 localValues.reserve(foreignKey.colNames.size());
@@ -45896,6 +46019,8 @@ DBStatus StorageEngine::updateInternal(
                         oldNullColumns[localColumnIndex];
                     const bool newIsNull = newColumnIsNull(localColumnIndex);
                     changed = changed || oldValue != newValue || oldIsNull != newIsNull;
+                    if (!changed && !newIsNull && wideOidSource(tbl.cols[localColumnIndex]) &&
+                        !oidInRange(newValue)) needsRangeCheck = true;
                     if (newIsNull) ++nullCount;
                     localValues.push_back(newValue);
                 }
@@ -45903,7 +46028,7 @@ DBStatus StorageEngine::updateInternal(
                     if (!foreignKey.matchFull || nullCount == localValues.size()) continue;
                     // A pre-existing partial key under NOT VALID must be
                     // repaired even on an update of an unrelated column.
-                } else if (!changed || !checkReferences) {
+                } else if ((!changed && !needsRangeCheck) || !checkReferences) {
                     continue;
                 }
                 if (!tableExists(dbname, foreignKey.refTable)) {
@@ -45936,9 +46061,30 @@ DBStatus StorageEngine::updateInternal(
                     const auto& columnName = foreignKey.colNames[valueIndex];
                     size_t local = 0;
                     while (local < tbl.len() && tbl.cols[local].dataName != columnName) ++local;
-                    if (local == tbl.len() || local >= oldNullColumns.size() || oldNullColumns[local] ||
-                        !foreignKeyColumnValuesEqual(referenced.cols[referencedColumns[valueIndex]],
-                            valueFromRowMap(oldLogicalValues, columnName), localValues[valueIndex])) {
+                    if (local == tbl.len() || local >= oldNullColumns.size() || oldNullColumns[local]) {
+                        equalKey = false;
+                        break;
+                    }
+                    const auto& target = referenced.cols[referencedColumns[valueIndex]];
+                    const auto& source = tbl.cols[local];
+                    const auto& oldValue = valueFromRowMap(oldLogicalValues, columnName);
+                    // PostgreSQL compares existing keys before queuing an UPDATE.
+                    // For a tuple created by this transaction, only its final
+                    // version needs checking. Consult the undo log only on error.
+                    if (target.dataType == "oid" && wideOidSource(source) &&
+                        (!oidInRange(oldValue) || !oidInRange(localValues[valueIndex]))) {
+                        if (std::none_of(context.txnLog.rbegin(), context.txnLog.rend(), [&](const auto& entry) {
+                                return entry.rowIdx == rid && entry.tableName == tablename &&
+                                    entry.op != TxnLogEntry::Op::Delete;
+                            })) {
+                            lockManager_.unlock(tablename);
+                            throw DbError("22003", "OID out of range");
+                        }
+                        equalKey = false;
+                        break;
+                    }
+                    if (!foreignKeyColumnValuesEqual(integerOidReference(source, target) ? source : target,
+                            oldValue, localValues[valueIndex])) {
                         equalKey = false;
                         break;
                     }
@@ -45970,6 +46116,10 @@ DBStatus StorageEngine::updateInternal(
                 if (nullCount) {
                     lockManager_.unlock(tablename);
                     return DBStatus::FOREIGN_KEY_VIOLATION;
+                }
+                if (!normalizeForeignKeyValues(tbl, foreignKey.colNames, referenced, referencedColumns, localValues)) {
+                    lockManager_.unlock(tablename);
+                    throw DbError("22003", "OID out of range");
                 }
                 std::optional<ReadView> referenceView;
                 if (canDeferForeignKey(tbl, foreignKey) ||
@@ -46545,6 +46695,18 @@ DBStatus StorageEngine::updateInternal(
                             continue;
                         }
 
+                        // PostgreSQL plans the assignment even if no child matches.
+                        // oid has no assignment cast to smallint.
+                        if (fk.onUpdate == "cascade") {
+                            for (size_t i = 0; i < fkColIndices.size(); ++i) {
+                                const auto& local = otherTbl.cols[fkColIndices[i]];
+                                if (unsupportedOidCascade(local, tbl.cols[referencedColumnIndices[i]])) {
+                                    for (const auto& acquired : acquiredTables) lockManager_.unlock(acquired);
+                                    lockManager_.unlock(tablename);
+                                    throw DbError("42804", "cannot assign oid to smallint column " + local.dataName);
+                                }
+                            }
+                        }
                         if ((fk.onUpdate == "cascade" || fk.onUpdate == "setnull" || fk.onUpdate == "setdefault") &&
                             definition.repeatsAssignmentTarget()) {
                             dependencyScanStatus = DBStatus::SYNTAX_ERROR;
@@ -46587,6 +46749,7 @@ DBStatus StorageEngine::updateInternal(
                             if (key) integers->keys.push_back(*key);
                             else integers.reset();
                         }
+                        bool oidOutOfRange = false;
                         const auto matches = [&](int64_t orid, const std::string& oRow) {
                             bool matched = true;
                             for (size_t valueIndex = 0;
@@ -46602,7 +46765,11 @@ DBStatus StorageEngine::updateInternal(
                                 const Column& referencedColumn =
                                     tbl.cols[
                                         referencedColumnIndices[valueIndex]];
-                                const auto localValue = extractColumnValue(oRow, otherTbl, localColumnIndex, dbname);
+                                auto localValue = extractColumnValue(oRow, otherTbl, localColumnIndex, dbname);
+                                if (!normalizeForeignKeyValue(otherTbl.cols[localColumnIndex], referencedColumn, localValue)) {
+                                    oidOutOfRange = true;
+                                    return false;
+                                }
                                 const auto& oldValue = oldReferencedValues[valueIndex];
                                 const bool equal = guarded
                                     ? foreignKeyColumnValuesEqual(referencedColumn, localValue, oldValue)
@@ -46636,13 +46803,10 @@ DBStatus StorageEngine::updateInternal(
                                             fk.colNames[valueIndex]] =
                                             std::nullopt;
                                     } else {
-                                        ca.newFkVals[
-                                            fk.colNames[valueIndex]] =
-                                            valueFromRowMap(
-                                                rowValues,
-                                                tbl.cols[
-                                                    referencedColumnIndex]
-                                                    .dataName);
+                                        const auto& target = tbl.cols[referencedColumnIndex];
+                                        ca.newFkVals[fk.colNames[valueIndex]] = cascadeForeignKeyValue(
+                                            otherTbl.cols[fkColIndices[valueIndex]], target,
+                                            valueFromRowMap(rowValues, target.dataName));
                                     }
                                 }
                                 if (!ca.newFkVals.empty()) updateCascadeActions.push_back(std::move(ca));
@@ -46658,6 +46822,11 @@ DBStatus StorageEngine::updateInternal(
                             : scanIncomingReferences(*this, dbname, otherTbl, integers,
                                 referenceView ? &*referenceView : nullptr, otherTable == tablename,
                                 fk.onUpdate, matches, accept);
+                        if (oidOutOfRange) {
+                            for (const auto& acquired : acquiredTables) lockManager_.unlock(acquired);
+                            lockManager_.unlock(tablename);
+                            throw DbError("22003", "OID out of range");
+                        }
                         if (!scanned) {
                             dependencyScanStatus = DBStatus::IO_ERROR;
                             break;
@@ -68312,8 +68481,9 @@ DBStatus StorageEngine::validateImmediateForeignKeyChecks() {
                 if (dbms::detail::storedRowColumnIsNull(*this, check.dbname, check.tablename, table, localRid, localColumn)) {
                     continue;
                 }
-                const std::string localValue = extractColumnValue(
-                    localRow, table, localColumn, check.dbname);
+                auto localValue = extractColumnValue(localRow, table, localColumn, check.dbname);
+                if (!normalizeForeignKeyValue(table.cols[localColumn], table.cols[primary.front()], localValue))
+                    throw DbError("22003", "OID out of range");
                 const auto status = checkSinglePrimaryKeyReference(*this, check.dbname,
                     check.refTable, table, primary.front(), localValue, &context.readView);
                 if (status != DBStatus::OK) return status;
@@ -68903,7 +69073,13 @@ DBStatus StorageEngine::commitTransaction() {
     {
         auto it = transactionContext().deferredChecks.find(transactionContext().currentTxnId);
         if (it != transactionContext().deferredChecks.end()) {
-            const auto violation = validateDeferredChecks(it->second);
+            DBStatus violation;
+            try {
+                violation = validateDeferredChecks(it->second);
+            } catch (...) {
+                rollbackTransaction();
+                throw;
+            }
             if (violation != DBStatus::OK) {
                 rollbackTransaction();
                 return violation;
@@ -71221,7 +71397,13 @@ DBStatus StorageEngine::prepareTransaction(const std::string& xid,
         auto it = transactionContext().deferredChecks.find(
             transactionContext().currentTxnId);
         if (it != transactionContext().deferredChecks.end()) {
-            const auto violation = validateDeferredChecks(it->second);
+            DBStatus violation;
+            try {
+                violation = validateDeferredChecks(it->second);
+            } catch (...) {
+                rollbackTransaction();
+                throw;
+            }
             if (violation != DBStatus::OK) {
                 rollbackTransaction();
                 return violation;

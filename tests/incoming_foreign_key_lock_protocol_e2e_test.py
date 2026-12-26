@@ -72,6 +72,30 @@ def concurrent_keys(w, peer):
     peer.command("RESET lock_timeout", "RESET")
 
 
+def oid_after_wait(w, peer):
+    # Both representations must lock the same logical key. A waiter must
+    # check visibility again after the transaction holding that key ends.
+    w.command("CREATE TABLE oid_parent(k oid PRIMARY KEY)", "CREATE TABLE")
+    w.command("CREATE TABLE oid_child(v int REFERENCES oid_parent(k))", "CREATE TABLE")
+    w.command("INSERT INTO oid_parent VALUES ('4294967295'),('4294967294'),(1)", "INSERT 0 3")
+    peer.command("SET lock_timeout='5s'", "SET")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO oid_child VALUES (-1)", "INSERT 0 1", b"T")
+    peer.command("DELETE FROM oid_parent WHERE k=1", "DELETE 1")
+    wait_then(w, peer, "DELETE FROM oid_parent WHERE k='4294967295'", "COMMIT", state="23503")
+    for finish in ("ROLLBACK", "COMMIT"):
+        w.command("BEGIN", "BEGIN", b"T")
+        w.command("DELETE FROM oid_parent WHERE k='4294967294'", "DELETE 1", b"T")
+        if finish == "ROLLBACK":
+            wait_then(w, peer, "UPDATE oid_child SET v=-2", finish, tag="UPDATE 1")
+            peer.command("UPDATE oid_child SET v=-1", "UPDATE 1")
+        else:
+            wait_then(w, peer, "UPDATE oid_child SET v=-2", finish, state="23503")
+    peer.command("RESET lock_timeout", "RESET")
+    w.query("SELECT v FROM oid_child", rows=[("-1",)], fields=[("v", 23)])
+    w.query("SELECT k FROM oid_parent", rows=[("4294967295",)], fields=[("k", 26)])
+
+
 def actions_after_wait(w, peer):
     # The child is not visible when the parent command starts. Its commit
     # or rollback while the parent is waiting determines the action.
@@ -164,6 +188,17 @@ def damaged_definition(w, root):
 
 
 def prepared_keys(w, restart):
+    # A conversion error at PREPARE must undo the write, leave the
+    # connection idle and release the transaction name for reuse.
+    w.command("CREATE TABLE wide_child(v bigint REFERENCES oid_parent(k) "
+              "DEFERRABLE INITIALLY DEFERRED)", "CREATE TABLE")
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO wide_child VALUES (-1)", "INSERT 0 1", b"T")
+    reject(w, "PREPARE TRANSACTION 'wide_reference'", "22003")
+    w.query("SELECT count(*) FROM wide_child", rows=[("0",)])
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("INSERT INTO wide_child VALUES (4294967295)", "INSERT 0 1", b"T")
+    w.command("PREPARE TRANSACTION 'wide_reference'", "PREPARE TRANSACTION")
     w.command("CREATE TABLE prepare_parent(id int PRIMARY KEY)", "CREATE TABLE")
     w.command("CREATE TABLE prepare_child(id int PRIMARY KEY, v int REFERENCES prepare_parent(id))",
               "CREATE TABLE")
@@ -176,6 +211,8 @@ def prepared_keys(w, restart):
     w = restart()
     w.command("SET lock_timeout='300ms'", "SET")
     reject(w, "UPDATE prepare_parent SET id=11 WHERE id=1", "55P03")
+    w.command("COMMIT PREPARED 'wide_reference'", "COMMIT PREPARED")
+    w.query("SELECT v FROM wide_child", rows=[("4294967295",)], fields=[("v", 20)])
     w.command("COMMIT PREPARED 'child_reference'", "COMMIT PREPARED")
     reject(w, "DELETE FROM prepare_parent WHERE id=1")
     w.command("BEGIN", "BEGIN", b"T")
@@ -200,6 +237,7 @@ def main():
         with peer_socket(review) as sock:
             peer = Wire(review.client, sock)
             concurrent_keys(w, peer)
+            oid_after_wait(w, peer)
             actions_after_wait(w, peer)
             composite_after_wait(w, peer)
         check_rows(w)

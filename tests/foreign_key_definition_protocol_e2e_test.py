@@ -2,6 +2,8 @@
 import uuid
 
 from compat.numeric_type_review import Review
+from copy_protocol_e2e_test import begin_copy, finish_simple_copy
+from session_setting_functions_protocol_e2e_test import Wire
 
 
 def numeric_keys(query, absent, parent, child):
@@ -50,6 +52,124 @@ def numeric_keys(query, absent, parent, child):
     query(f"UPDATE {child} SET x=32768", "23503")
     assert query(f"SELECT x,y FROM {child}") == [["-32768", "32767"]]
     query(f"DROP TABLE {child}")
+    query(f"DROP TABLE {parent}")
+
+
+def oid_input(w, child):
+    sql = f"INSERT INTO {child}(v) VALUES($1)"
+    for value, state in ((4294967295, None), (-1, "22003"), (4294967296, "22003"), (2, "23503")):
+        frames = w.exchange(w.parse(sql, oids=(20,)) +
+                            w.bind(arguments=(value.to_bytes(8, "big", signed=True),), input_formats=(1,)) +
+                            w.execute() + w.packet(b"S"))
+        w.check(sql, frames, state=state, tag=None if state else "INSERT 0 1")
+    sql = f"COPY {child}(v) FROM STDIN"
+    begin_copy(w.client, w.sock, sql, columns=1)
+    w.sock.sendall(w.packet(b"d", b"1\n-1\n") + w.packet(b"c"))
+    w.check(sql, finish_simple_copy(w.client, w.sock), state="22003", tag=None)
+    w.query(f"SELECT v FROM {child}", rows=[("4294967295",)], fields=[("v", 20)])
+
+
+def oid_keys(test, query, restart, parent, child):
+    # The parent's operator determines the direction of the implicit cast.
+    query(f"CREATE TABLE {parent}(k integer PRIMARY KEY)")
+    query(f"CREATE TABLE {child}(v oid REFERENCES {parent})", "42804")
+    query(f"DROP TABLE {parent}")
+    query(f"CREATE TABLE {parent}(k oid PRIMARY KEY)")
+    query(f"INSERT INTO {parent} VALUES (0),(1),('2147483648'),('4294934528'),('4294967295')")
+    for source in ("numeric", "real", "double precision", "money"):
+        query(f"CREATE TABLE {child}(v {source} REFERENCES {parent})", "42804")
+    for source, low, high in (("int2", -32768, -1), ("int4", -2147483648, -1),
+                              ("int8", 2147483648, 4294967295)):
+        query(f"CREATE TABLE {child}(v {source} REFERENCES {parent}(k) "
+              "ON UPDATE CASCADE ON DELETE CASCADE)")
+        query(f"INSERT INTO {child} VALUES ({low}),({high}),(NULL)")
+        query(f"INSERT INTO {child} VALUES (2)", "23503")
+        query(f"UPDATE {child} SET v=1 WHERE v={low}")
+        query(f"UPDATE {child} SET v={low} WHERE v=1")
+        if source == "int2":
+            query(f"UPDATE {parent} SET k=3 WHERE k=1", "42804")
+            query(f"UPDATE {parent} SET k=3 WHERE k='4294967295'", "42804")
+        else:
+            query(f"UPDATE {parent} SET k='4294967294' WHERE k='4294967295'")
+            assert query(f"SELECT v FROM {child} WHERE v IS NOT NULL ORDER BY v") == [
+                [str(low)], ["-2" if source == "int4" else "4294967294"]]
+            query(f"UPDATE {parent} SET k='4294967295' WHERE k='4294967294'")
+        query(f"DELETE FROM {parent} WHERE k='4294967295'")
+        assert query(f"SELECT v FROM {child} WHERE v IS NOT NULL") == [[str(low)]]
+        query(f"DROP TABLE {child}")
+        query(f"INSERT INTO {parent} VALUES ('4294967295')")
+
+    # Old, unvalidated values, transaction end and changes after queuing.
+    query(f"CREATE TABLE {child}(v bigint)")
+    query(f"INSERT INTO {child} VALUES (-1)")
+    query(f"ALTER TABLE {child} ADD CONSTRAINT fk_oid FOREIGN KEY(v) REFERENCES {parent} "
+          "DEFERRABLE INITIALLY IMMEDIATE NOT VALID")
+    query(f"ALTER TABLE {child} VALIDATE CONSTRAINT fk_oid", "22003")
+    query(f"DELETE FROM {parent} WHERE k=1", "22003")
+    query(f"UPDATE {child} SET v=4294967295", "22003")
+    query(f"UPDATE {child} SET v=v", "22003")
+    query(f"DELETE FROM {child}")
+    oid_input(Wire(test.client, test.sock), child)
+    query(f"ALTER TABLE {child} VALIDATE CONSTRAINT fk_oid")
+    restart()
+    query(f"INSERT INTO {child} VALUES (1),(-1)", "22003")
+    query(f"UPDATE {child} SET v=4294967296", "22003")
+    query(f"DELETE FROM {parent} WHERE k='4294967295'", "23503")
+    query("BEGIN", ready=b"T")
+    query("SET CONSTRAINTS fk_oid DEFERRED", ready=b"T")
+    query(f"UPDATE {child} SET v=-1", "22003", b"E")
+    query("ROLLBACK")
+    for finish in ("SET CONSTRAINTS fk_oid IMMEDIATE", "COMMIT", "repair"):
+        query("BEGIN", ready=b"T")
+        query("SET CONSTRAINTS fk_oid DEFERRED", ready=b"T")
+        query(f"INSERT INTO {child} VALUES (-1)", ready=b"T")
+        if finish == "repair":
+            query(f"UPDATE {child} SET v=1 WHERE v=-1", ready=b"T")
+            query("COMMIT")
+        elif finish == "COMMIT":
+            query(finish, "22003")
+        else:
+            query(finish, "22003", b"E")
+            query("ROLLBACK")
+        expected = [["4294967295"]]
+        if finish == "repair":
+            expected.insert(0, ["1"])
+        assert query(f"SELECT v FROM {child} ORDER BY v") == expected
+    query(f"DROP TABLE {child}")
+    query(f"DROP TABLE {parent}")
+
+    query(f"CREATE TABLE {parent}(k oid, g int, PRIMARY KEY(g,k))")
+    query(f"INSERT INTO {parent} VALUES ('4294967295',1),('4294967294',2)")
+    query(f"CREATE TABLE {child}(v int, g int)")
+    query(f"INSERT INTO {child} VALUES (-1,1),(-2,2)")
+    query(f"ALTER TABLE {child} ADD FOREIGN KEY(v,g) REFERENCES {parent}(k,g) "
+          "ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED")
+    query(f"INSERT INTO {child} VALUES (-1,2)", "23503")
+    query(f"DELETE FROM {parent} WHERE g=1")
+    assert query(f"SELECT v,g FROM {child} WHERE v IS NULL") == [[None, None]]
+    query("BEGIN", ready=b"T")
+    query(f"UPDATE {parent} SET k=1 WHERE g=2", ready=b"T")
+    query("COMMIT", "23503")
+    query(f"DROP TABLE {child}")
+    query(f"DROP TABLE {parent}")
+
+    # A NULL unique key must not act like oid zero in the heap fallback.
+    query(f"CREATE TABLE {parent}(id int PRIMARY KEY, k oid UNIQUE)")
+    query(f"INSERT INTO {parent} VALUES (1,NULL),(2,'4294967295'),(3,'4294967294')")
+    query(f"CREATE TABLE {child}(v int REFERENCES {parent}(k) DEFERRABLE INITIALLY DEFERRED)")
+    query(f"INSERT INTO {child} VALUES (0)", "23503")
+    query(f"INSERT INTO {child} VALUES (-1),(-2)")
+    query("BEGIN", ready=b"T")
+    query(f"DELETE FROM {parent} WHERE id>1", ready=b"T")
+    query("COMMIT", "23503")
+    assert query(f"SELECT count(*) FROM {parent}") == [["3"]]
+    query(f"DROP TABLE {child}")
+    query(f"DROP TABLE {parent}")
+
+    query(f"CREATE TABLE {parent}(k oid PRIMARY KEY, v int REFERENCES {parent} ON UPDATE CASCADE)")
+    query(f"INSERT INTO {parent} VALUES ('4294967295',-1)")
+    query(f"UPDATE {parent} SET k='4294967294'")
+    assert query(f"SELECT k,v FROM {parent}") == [["4294967294", "-2"]]
     query(f"DROP TABLE {parent}")
 
 
@@ -143,6 +263,7 @@ def main():
         query(f'DROP TABLE {parent}')
         absent()
         numeric_keys(query, absent, parent, child)
+        oid_keys(test, query, restart, parent, child)
         print('FOREIGN_KEY_DEFINITION_COMPLETE')
     finally:
         if not test.server:

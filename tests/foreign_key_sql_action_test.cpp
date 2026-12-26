@@ -45,6 +45,36 @@ ChildReference childReference(const std::string& database,
     return result;
 }
 
+void checkOidParentProbe(dbms::DdlExecutor& ddl, Session& session) {
+    using namespace dbms;
+    const auto& database = session.currentDB;
+    assert(!ddl.executeSql("CREATE TABLE oid_parent(k oid PRIMARY KEY)", session));
+    assert(!ddl.executeSql("CREATE TABLE oid_child(id int PRIMARY KEY, v int REFERENCES oid_parent(k))", session));
+    assert(g_engine.insert(database, "oid_parent", {{"k", "1"}}) == DBStatus::OK);
+    assert(g_engine.insert(database, "oid_parent", {{"k", "4294967295"}}) == DBStatus::OK);
+    assert(g_engine.insert(database, "oid_child", {{"id", "1"}, {"v", "1"}}) == DBStatus::OK);
+
+    // A missing index entry for -1 must fall back to the visible parent.
+    // A stale entry for -2 pointing at that same row is not a match.
+    const auto table = g_engine.getTableSchema(database, "oid_parent");
+    const auto valid = table.buildPKValue({{"k", "4294967295"}});
+    const auto stale = table.buildPKValue({{"k", "4294967294"}});
+    auto* index = g_engine.getPKIndex(database, "oid_parent");
+    int64_t rid;
+    assert(index && index->searchChecked(valid, rid) == BPTree::SearchResult::Found);
+    assert(index->remove(valid) && index->insert(stale, rid));
+    for (const auto& value : {"-1", "-2"}) {
+        assert(g_engine.beginTransaction(database) == DBStatus::OK);
+        assert(g_engine.beginSqlCommand());
+        const auto status = g_engine.update(database, "oid_child", {{"v", value}}, {"=id 1"});
+        assert(status == (std::string(value) == "-1" ? DBStatus::OK : DBStatus::FOREIGN_KEY_VIOLATION));
+        assert(g_engine.rollbackTransaction() == DBStatus::OK);
+    }
+    index = g_engine.getPKIndex(database, "oid_parent");
+    assert(index && index->remove(stale) && index->insert(valid, rid));
+    assert(childReference(database, "oid_child", "1").value == "1");
+}
+
 void checkCompositeParentProbe(dbms::DdlExecutor& ddl, Session& session) {
     using namespace dbms;
     const auto& database = session.currentDB;
@@ -285,6 +315,7 @@ int main() {
     assert(!g_engine.tableExists(database, "duplicate_action_child"));
 
     checkCompositeParentProbe(ddl, session);
+    checkOidParentProbe(ddl, session);
     assert(g_engine.dropDatabase(database) == dbms::DBStatus::OK);
     finalCleanupTestData();
     std::cout << "[FOREIGN KEY SQL ACTION] multi-word actions preserved OK"
