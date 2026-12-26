@@ -120,11 +120,23 @@ bool decodePostgresNumeric(const std::vector<uint8_t>& raw, std::string& text) {
 
 bool encodePostgresNumeric(const std::string& value, std::vector<uint8_t>& raw) {
     raw.clear();
-    std::string canonical;
-    try {
-        canonical = Numeric(value).toString();
-    } catch (const std::invalid_argument&) {
-        return false;
+    // An unconstrained integer result (for example factorial) can be
+    // wider than a NUMERIC(p,s) declaration. A signed 16-bit group
+    // weight represents at most 32768 integer groups on the wire.
+    constexpr size_t maxIntegerDigits = 32768 * kDigitsPerGroup;
+    const size_t sign = !value.empty() && value.front() == '-' ? 1 : 0;
+    std::string storage;
+    std::string_view canonical = value;
+    const bool wideInteger = value.size() - sign > Numeric::kMaxPrecision &&
+        value.size() - sign <= maxIntegerDigits && value[sign] != '0' &&
+        value.find_first_not_of("0123456789", sign) == std::string::npos;
+    if (!wideInteger) {
+        try {
+            storage = Numeric(value).toString();
+            canonical = storage;
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
     }
 
     if (canonical == "NaN" || canonical == "Infinity" || canonical == "-Infinity") {

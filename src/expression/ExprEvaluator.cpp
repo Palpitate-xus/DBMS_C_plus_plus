@@ -14826,30 +14826,43 @@ void ExprEvaluator::registerStatelessBuiltins() {
             throw DbError("22003", "numeric value out of range");
         }
     };
-    // factorial(n) — n! for small non-negative n
+    // PostgreSQL returns unconstrained numeric, which can contain 131072
+    // integer digits. 32177! fits, 32178! does not. Reject larger inputs
+    // before doing any work, independently of NUMERIC(p,s) declarations.
     functions_["factorial"] = [](const std::vector<ExprValue>& a) {
         if (a.empty() || a[0].isNull) return ExprValue("numeric", "", true);
         long long n = 0;
         if (!parseInt64Exact(a[0].value, n))
             return ExprValue("numeric", "", true);
-        if (n < 0)
-            throw std::runtime_error(
-                "factorial of a negative number is undefined "
-                "(SQLSTATE 22003)");
-        Numeric result(1);
-        for (long long i = 2; i <= n; ++i) {
-            try {
-                result *= Numeric(i);
-            } catch (const std::invalid_argument&) {
-                throw std::runtime_error(
-                    "numeric value out of range (SQLSTATE 22003)");
+        if (n < 0) throw DbError("22003", "factorial of a negative number is undefined");
+        if (n > 32177) throw DbError("22003", "value overflows numeric format");
+
+        // Multiply base 10^9 limbs by pairs of factors. Each pair fits
+        // uint32_t and the product plus carry fits uint64_t.
+        constexpr uint32_t base = 1000000000;
+        std::vector<uint32_t> limbs{1};
+        for (uint32_t i = static_cast<uint32_t>(n); i > 1; i -= 2) {
+            checkForQueryInterrupt();
+            const uint32_t factor = i * (i - 1);
+            uint64_t carry = 0;
+            for (auto& limb : limbs) {
+                const uint64_t product = static_cast<uint64_t>(limb) * factor + carry;
+                limb = static_cast<uint32_t>(product % base);
+                carry = product / base;
             }
-            if (result.precision() > Numeric::kMaxPrecision) {
-                throw std::runtime_error(
-                    "numeric value out of range (SQLSTATE 22003)");
+            while (carry) {
+                limbs.push_back(static_cast<uint32_t>(carry % base));
+                carry /= base;
             }
         }
-        return ExprValue("numeric", result.toString(), false);
+        std::string text = std::to_string(limbs.back());
+        text.reserve(9 * limbs.size());
+        for (size_t i = limbs.size() - 1; i > 0; --i) {
+            const auto digits = std::to_string(limbs[i - 1]);
+            text.append(9 - digits.size(), '0');
+            text += digits;
+        }
+        return ExprValue("numeric", std::move(text), false);
     };
     // Four-argument width_bucket has distinct exact-decimal and float8 callees.
     functions_["width_bucket"] = [](const std::vector<ExprValue>& a) {

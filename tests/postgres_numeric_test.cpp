@@ -100,6 +100,14 @@ static void test_display_scale_and_groups() {
     assert(!decodePostgresNumeric(numericWire(1, -1, 0, 1001, {5000}), text) && text.empty());
     assert(!decodePostgresNumeric(numericWire(1, -32768, 0, 0, {10000}), text));
     assert(!encodePostgresNumeric("1__2", raw) && raw.empty());
+    // Wide integer results have a signed base-10000 weight. Zero groups
+    // at the end of the coefficient need no space in the packet.
+    assert(encodePostgresNumeric("1" + std::string(1000, '0'), raw));
+    assert(raw == numericWire(1, 250, 0, 0, {1}));
+    assert(encodePostgresNumeric("-1000" + std::string(131068, '0'), raw));
+    assert(raw == numericWire(1, 32767, 0x4000, 0, {1000}));
+    assert(!encodePostgresNumeric("1" + std::string(131072, '0'), raw) && raw.empty());
+    assert(!encodePostgresNumeric(std::string(1024, '7') + "x", raw) && raw.empty());
     std::cout << "[PG NUMERIC] display scale and groups OK" << std::endl;
 }
 
