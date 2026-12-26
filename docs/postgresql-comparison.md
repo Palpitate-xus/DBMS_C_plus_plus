@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="incoming-keys-20261226"></a>
+
+## 2026-12-26 · 一个连接添加引用，另一个连接删除目标
+
+旧版 `582cd63c` 允许第二个连接删除客户或更改编号，导致第一个连接提交的订单找不到客户。`690641fe` 和 PostgreSQL 18.6 在受测场景中都先等待。超时返回 `55P03`，等到对方提交时按外键规则拒绝操作、同步改动或置空。显式 `RESTRICT` 与默认 `NO ACTION` 现在分别返回 `23001` 和 `23503`。
+
+这组测试只验证了指定的冲突和恢复顺序。两个系统使用的锁和索引实现不同。[操作示例](MANUAL.md#incoming-keys-20261226) · [测试细节](test-report.md#incoming-keys-20261226) · [实测时间](performance-report-2026-10-30.md#incoming-keys-20261226)
+
 <a id="index-writeback-20261226"></a>
 
 ## 2026-12-26 · 普通表和不记日志的表一起写入
@@ -2928,7 +2936,7 @@ PostgreSQL 18.6 分别处理列引用和常量。SQLite 以表达式节点识别
 
 PostgreSQL 18.6 将筛选后的行交给删除步骤，并在并发事务已更新该行时按需要重新检查。SQLite 根据查询和约束选择在扫描中直接删行，或先收集标识再删除。DuckDB 把筛选放在删行节点之前。本项目继续先收集候选行，然后加锁并执行删除。对受测有符号整数等值条件，可在首次扫描时借用已经读取的空值信息，省去按行重复查找。[PostgreSQL 删除执行](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/executor/nodeModifyTable.c) · [SQLite 删除执行](https://raw.githubusercontent.com/sqlite/sqlite/master/src/delete.c) · [DuckDB 删除绑定](https://raw.githubusercontent.com/duckdb/duckdb/main/src/planner/binder/statement/bind_delete.cpp)
 
-数字常量通过筛选步骤时保留为数值，避免 `id = 7` 被误当成 `id = "7"`。首次筛选和等待其他事务后的重查都已核对。外键的另一处差异仍待处理。显式 `ON DELETE RESTRICT` 阻止删除时，本项目返回 `23503`，PostgreSQL 18.6 返回 `23001`。项目的旧表定义会把 `RESTRICT` 和 `NO ACTION` 归为同一种动作，处理错误码前需要能保留两者的区别。[本项目验证](test-report.md#narrow-delete-20261121) · [PostgreSQL 外键错误](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/ri_triggers.c)
+数字常量通过筛选步骤时保留为数值，避免 `id = 7` 被误当成 `id = "7"`。首次筛选和等待其他事务后的重查都已核对。当时显式 `RESTRICT` 阻止删除时返回 `23503`。现在对保留了动作名称的定义[返回 `23001`](#incoming-keys-20261226)。[本项目验证](test-report.md#narrow-delete-20261121) · [PostgreSQL 外键错误](https://raw.githubusercontent.com/postgres/postgres/REL_18_6/src/backend/utils/adt/ri_triggers.c)
 
 ## 2026-11-21 · 更新时筛选记录，查询时复用列类型
 

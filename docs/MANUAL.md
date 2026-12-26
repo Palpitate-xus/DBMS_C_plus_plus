@@ -154,6 +154,29 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="incoming-keys-20261226"></a>
+
+## 添加订单时，另一个连接能删除客户吗
+
+在连接 A 中执行以下语句，暂时不要提交。
+
+```sql
+CREATE TABLE customers(id integer PRIMARY KEY);
+CREATE TABLE orders(id integer PRIMARY KEY, customer_id integer REFERENCES customers(id));
+CREATE INDEX orders_customer ON orders(customer_id);
+INSERT INTO customers VALUES (1);
+BEGIN;
+INSERT INTO orders VALUES (10, 1);
+```
+
+在连接 B 中执行 `DELETE FROM customers WHERE id = 1;`。使用默认的即时外键检查时，这条语句会等待连接 A 结束事务。
+
+- 在 A 中执行 `COMMIT;`，B 会因已有订单而收到 `23503`，客户和订单都保留。
+- 如果在 A 中选择 `ROLLBACK;`，订单会撤销，B 可以删除客户。
+- 如果 B 设置了 `lock_timeout` 并先超时，会收到 `55P03`。在显式事务中，需要回滚事务或回到先前的保存点才能重试。
+
+这里的索引能加快查找引用该客户的订单。它不改变删除规则。[其他外键动作](compatibility-contract.md#incoming-keys-20261226) · [性能测试](performance-report-2026-10-30.md#incoming-keys-20261226)
+
 <a id="index-writeback-20261226"></a>
 
 ## 哪些表适合存放临时计算结果

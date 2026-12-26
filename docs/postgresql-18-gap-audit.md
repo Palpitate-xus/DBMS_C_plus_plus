@@ -8,6 +8,16 @@
 
 本次调整后，273 项中有 **22 项完成、173 项部分实现、78 项待验证、0 项暂停**。没有新增完成项。下文历次记录中的暂停范围和计数按当时的情况保留。
 
+<a id="incoming-keys-20261226"></a>
+
+## 2026-12-26 · 外键检查与事务结束的先后顺序
+
+[PostgreSQL 18.6 的外键检查](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/ri_triggers.c#L347-L399)用 `FOR KEY SHARE` 保护被引用的行。[PostgreSQL 文档](https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK)和 [SQLite 文档](https://www.sqlite.org/foreignkeys.html#fk_indexes)都说明了子表索引对删除父行的作用。[DuckDB 的实现](https://github.com/duckdb/duckdb/blob/main/src/storage/data_table.cpp#L823-L953)分别处理添加引用和删除被引用键时的检查。
+
+本库使用事务已有的约束键锁，并在等待结束后重新检查引用。单个整数键可先查子表索引。批量删除时，在 `work_mem` 允许的范围内给整数键排序、去重，用二分查找判断子行是否匹配。
+
+`CONS-02`、`TXN-06`、`TXN-08` 仍为部分实现。已覆盖普通表的这几种外键冲突和预备事务重启。完整的行锁模式、分区和复杂比较规则、预备事务的其他恢复行为仍需验证。[回归测试](test-report.md#incoming-keys-20261226) · [耗时对比](performance-report-2026-10-30.md#incoming-keys-20261226)
+
 <a id="index-writeback-20261226"></a>
 
 ## 2026-12-26 · 索引所属的表和写入持久性
@@ -1304,7 +1314,7 @@
 
 ## 2026-11-29 · 延迟检查普通表的被引用键
 
-普通表可把 `NO ACTION` 外键对被引用键的更新或删除推迟到提交。已核对提交前修复、改名、保存点、预备事务及恢复，还对照了整数、数值和复合键的并发写入。CONS-02 保持部分实现。分区表、更多比较规则及 `RESTRICT` 的错误代码仍有差距。[测试报告](test-report.md#deferred-parent-keys) · [性能报告](performance-report-2026-10-30.md#deferred-parent-keys-cost)
+普通表可把 `NO ACTION` 外键对被引用键的更新或删除推迟到提交。已核对提交前修复、改名、保存点、预备事务及恢复，还对照了整数、数值和复合键的并发写入。CONS-02 保持部分实现。分区表和更多比较规则仍有差距。[`RESTRICT` 的错误代码已修复](#incoming-keys-20261226)。[测试报告](test-report.md#deferred-parent-keys) · [性能报告](performance-report-2026-10-30.md#deferred-parent-keys-cost)
 
 ## 2026-11-29 · 普通表重算时检查外键
 
