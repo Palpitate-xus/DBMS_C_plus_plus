@@ -1,8 +1,38 @@
 #include "catalog/type_registry.h"
 #include "expression/expr_helper.h"
+#include "executor/ExecutionPlan.h"
+#include "expression/prepared_query_execution.h"
+#include "test_utils.h"
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
+extern dbms::StorageEngine g_engine;
+
+namespace {
+// A row expression has no subquery executor. Bind and execute a SELECT
+// through the same query planner that owns the scalar subquery.
+bool checkSubquery(const std::string& sql, const std::string& value, const std::string& type) {
+    using namespace dbms;
+    const auto db = testDbPath("temporal_part_input");
+    if (g_engine.createDatabase(db, "utf8") != DBStatus::OK) return false;
+    bool ok = false;
+    try {
+        auto query = std::make_shared<PreparedQuery>(g_engine.prepareBoundQuery(db, sql));
+        auto plan = QueryPlanner::buildPreparedQueryPlan(&g_engine, db, query, query->ast.get());
+        auto cursor = QueryPlanner::makePreparedCursor(std::move(plan), query->output);
+        std::vector<ExprValue> row;
+        ok = query->output.size() == 1 && query->output.front().typeOid == 1700 &&
+             cursor->next(row) && row.size() == 1 && !row.front().isNull &&
+             row.front().typeName == type && row.front().value == value && !cursor->next(row);
+        cursor->close();
+    } catch (const std::exception& e) {
+        std::cerr << sql << " failed: " << e.what() << '\n';
+    }
+    return g_engine.dropDatabase(db) == DBStatus::OK && ok;
+}
+}
+
 int main() {
     dbms::TypeRegistry::instance().bootstrap();
     struct Sample { std::string expression, value, state, type; bool null; };
@@ -954,7 +984,6 @@ int main() {
         {"EXTRACT(year FROM INTERVAL '1 day') FILTER(WHERE true)","","42601","numeric",true},
         {"pg_catalog.extract(year FROM INTERVAL '1 day')","","42601","numeric",true},
         {"\"extract\"(year FROM INTERVAL '1 day')","","42601","numeric",true},
-        {"EXTRACT(year FROM (SELECT DATE '2026-10-06'))","2026","","numeric",false},
     };
     size_t controls=0,failures=0;
     for(const auto& sample:samples) {
@@ -962,6 +991,11 @@ int main() {
         const bool good=sample.state.empty()?value.ok && value.isNull==sample.null && value.typeName==sample.type && (value.isNull || value.value==sample.value):!value.ok && value.sqlState==sample.state;
         ++controls;
         if(!good) {++failures;std::cerr<<"TEMPORAL_PART_INPUT_NATIVE_FAIL "<<sample.expression<<" value="<<value.value<<" type="<<value.typeName<<" null="<<value.isNull<<" state="<<value.sqlState<<'\n';}
+    }
+    ++controls;
+    if (!checkSubquery("SELECT EXTRACT(year FROM (SELECT DATE '2026-10-06'))", "2026", "numeric")) {
+        ++failures;
+        std::cerr << "EXTRACT on a scalar date subquery failed\n";
     }
     if(controls!=948)++failures;
     std::cout<<"TEMPORAL_PART_INPUT_NATIVE_COMPLETE "<<controls<<" FAILURES "<<failures<<'\n';
