@@ -788,16 +788,16 @@ def main():
             b"1|alpha\n2|line\\nvalue\n3|pipe\\|value\n4|tail\n"
         ), exported
 
-        # A server-side parse/insert failure is reported immediately, but the
-        # backend drains to CopyFail/CopyDone and rolls every prior row back.
+        # The server rolls back the entire statement and finishes the
+        # simple query without waiting for the client to send CopyFail.
         begin_copy(
             client, sock,
             "COPY copy_wire (id, payload, optional) FROM STDIN", columns=3)
         sock.sendall(client.typed(b"d", b"10\tok\tv\n11\ttoo-few\n"))
         kind, body = client.read_message(sock)
         assert kind == b"E" and b"C22P04\0" in body, (kind, body)
-        sock.sendall(client.typed(b"f", b"client stopped after server error\0"))
         assert client.read_until_ready(sock) == [(b"Z", b"I")]
+        sock.sendall(client.typed(b"f", b"client stopped after server error\0"))
         exported = copy_out(client, sock, "COPY copy_wire (id) TO STDOUT", 1)
         assert b"10\n" not in b"".join(
             body for kind, body in exported if kind == b"d"), exported
@@ -869,7 +869,9 @@ def main():
         kind, body = client.read_message(sock)
         assert kind == b"G"
         expect_copy_response(body, 2)
-        sock.sendall(client.typed(b"d", b"40\textended\n") +
+        # An early Sync does not end COPY. The Sync after CopyDone
+        # completes the extended-query cycle.
+        sock.sendall(client.typed(b"S") + client.typed(b"d", b"40\textended\n") +
                      client.typed(b"c") + client.typed(b"S"))
         extended = client.read_until_ready(sock)
         assert state(extended) is None, extended

@@ -78,19 +78,30 @@ def main():
                     second.sendall(client.typed(b"Q", sql + b"\0"))
                 kind, body = client.read_message(second)
                 assert (kind, body) == (b"G", b"\0" + struct.pack("!H", 2) + b"\0\0" * 2)
+                if savepoint:
+                    # A client can have queued these before it learns
+                    # Execute has switched the connection into COPY mode.
+                    second.sendall(client.typed(b"H", b"") + client.typed(b"S", b""))
                 second.sendall(client.typed(b"d", b"3\t3\n4\t\\N\n"))
                 error = client.read_message(second)
                 assert error[0] == b"E", error
                 assert runner.decode_wire_result([error])[1] == "23502", error
-                # The failed COPY backend is still waiting for client input.
-                # Neither CopyDone nor Sync has been sent yet.
+                # A simple query must finish even if the frontend stops
+                # transmitting immediately after seeing ErrorResponse.
+                if not extended:
+                    assert client.read_until_ready(second) == [(b"Z", b"E")]
+                # No CopyDone or post-error Sync has been sent yet.
                 query(first, f"SELECT id FROM {target} WHERE id=2 FOR UPDATE;", [["2"]], ready=b"T")
                 query(first, f"SELECT pg_try_advisory_xact_lock({key + 1});", [["t"]], ready=b"T")
                 query(first, f"SELECT pg_try_advisory_xact_lock({key});", [["f" if savepoint else "t"]], ready=b"T")
                 query(first, f"SELECT pg_try_advisory_lock({key + 2});", [["f"]], ready=b"T")
-                second.sendall(client.typed(b"c", b"") +
+                # Frames already in transit must not produce a second
+                # error or interfere with the next query on this socket.
+                end = client.typed(b"f", b"stopping\0") if savepoint else client.typed(b"c", b"")
+                second.sendall(client.typed(b"d", b"5\t5\n") + end +
                                (client.typed(b"S", b"") if extended else b""))
-                assert client.read_until_ready(second)[-1] == (b"Z", b"E")
+                if extended:
+                    assert client.read_until_ready(second) == [(b"Z", b"E")]
                 query(second, f"COPY {target}(id,v) FROM STDIN;", [], "25P02", b"E")
                 query(second, "SELECT 1;", [], "25P02", b"E")
                 if savepoint:

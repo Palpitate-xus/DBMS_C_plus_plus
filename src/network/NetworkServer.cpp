@@ -7237,7 +7237,10 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
     };
 
     handleInput([&] { writer.beginStatement(); });
-    while (result.transportOk) {
+    // A cancel can arrive during writer setup or while processing a complete
+    // CopyData frame. Once an error has been sent, the frontend may wait
+    // for ReadyForQuery without sending any more COPY messages.
+    while (result.transportOk && result.error.empty()) {
         PgFrontendMessage message;
         std::string protocolError;
         bool partialMessage = false;
@@ -7280,7 +7283,6 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
             return result;
         }
         if (message.type == 'd') {
-            if (!result.error.empty()) continue;
             handleInput([&] {
                 if (binary) binary->consume(message.payload, insertRecord);
                 else if (csv) csv->consume(message.payload, insertRecord);
@@ -7291,7 +7293,7 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
         if (message.type == 'c') {
             if (!message.payload.empty()) {
                 fail("08P01", "malformed CopyDone message");
-            } else if (result.error.empty()) {
+            } else {
                 handleInput([&] {
                     if (binary) binary->finish();
                     else if (csv) csv->finish(insertRecord);
@@ -7314,16 +7316,15 @@ CopyStreamResult receiveCopyIn(PostgresProtocol& protocol,
             }
             return result;
         }
+        // Clients can pipeline Flush and Sync before seeing CopyInResponse.
+        // Neither ends an active COPY. After an error, the outer command
+        // loop owns the next Sync and restores extended-query processing.
+        if ((message.type == 'H' || message.type == 'S') && message.payload.empty()) continue;
         if (message.type == 'S') {
-            if (!message.payload.empty()) {
-                fail("08P01", "malformed Sync message during COPY");
-            } else if (result.error.empty()) {
-                fail("08P01", "Sync received before CopyDone or CopyFail");
-            }
+            fail("08P01", "malformed Sync message during COPY");
             result.syncConsumed = true;
             return result;
         }
-        if (message.type == 'H' && message.payload.empty()) continue;
         if (message.type == 'X') {
             result.transportOk = false;
             result.error = "client terminated connection during COPY";
@@ -9386,6 +9387,10 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             break;
         }
         if (extendedQueryError && message.type != 'S') continue;
+        // COPY FROM can fail while more frames are already in transit.
+        // Outside COPY these messages are ignored, including after a
+        // simple-query error where there is no Sync to drain through.
+        if (message.type == 'd' || message.type == 'c' || message.type == 'f') continue;
         if (extendedQueryTimeoutExpired()) {
             if (!sendExtendedProtocolError(
                     "57014", "canceling statement due to statement timeout"))
