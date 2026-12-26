@@ -50,7 +50,12 @@ class GapProgressTest(unittest.TestCase):
         self.check_errors("missing evidence")
 
     def test_deferred_gap_cannot_be_reported_as_active(self):
-        item = next(row for row in self.ledger["items"] if row["status"] == "deferred_by_user")
+        # Exercise the guard even when there are no live deferrals. Isolate
+        # the synthetic item from unrelated historical progress reports.
+        item = next(row for row in self.ledger["items"] if row["status"] == "unverified")
+        item["status"] = "deferred_by_user"
+        self.ledger["recent_updates"] = []
+        self.assertEqual(CHECK.validate(self.audit, self.ledger, ROOT), [])
         self.ledger["recent_updates"].append({"issue": "Example update", "gap_ids": [item["id"]],
                                               "status": "partial"})
         self.check_errors(f"deferred gap reported as active: {item['id']}")

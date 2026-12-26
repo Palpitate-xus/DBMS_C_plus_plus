@@ -1,4 +1,17 @@
-# User-deferred scope and ordinary incomplete work
+# 此前暂缓的工作已全部恢复
+
+2026-12-26，用户解除所有暂停，要求先根据全量测试结果修复问题，再继续原有的性能优化和 PostgreSQL 兼容工作。
+
+[功能清单](postgresql-18-gap-audit.md#scope-resumed-20261226)中的 15 项已恢复为待验证。它们涉及统一权限检查（`P0-13`）、透明数据加密（`STO-08`）以及安全、认证和权限（`SEC-01` 至 `SEC-13`）。这些项目从首次登记起就处于暂停状态，尚无可沿用的验收结论。
+
+单独记录的暂停也全部解除，包括参数绑定与查询执行、临时视图、枚举数组、`name` 列、数值和时间类型、子查询及恢复相关问题。它们仍归入原有功能项，不重复计数。历史记录中的暂停说明只反映当时的安排。
+
+<details>
+<summary>查看 2026-12-26 解除暂停前的记录和证据</summary>
+
+<a id="user-deferred-scope-and-ordinary-incomplete-work"></a>
+
+## User-deferred scope and ordinary incomplete work
 
 The user paused the entire [temporary view module (R310)](issue-review-r310-temp-view-lifecycle.md).
 This includes the lifetime of a temporary view and its name conflicts with
@@ -152,3 +165,5 @@ remains273 items; existing partial/unverified items require further work.
 
 This clarifies execution scope, not a new completion claim. No push or Actions
 activation, and no restart of the15 user-deferred security/TDE requirements.
+
+</details>
