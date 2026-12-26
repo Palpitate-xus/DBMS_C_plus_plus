@@ -3653,9 +3653,7 @@ static ExprValue evaluateNumericPowerOperator(const ExprValue& left,
         if (parseInt64Exact(right.value, integerExponent) &&
             integerExponent >= -1000 && integerExponent <= 1000) {
             if (base->sign() == 0 && integerExponent < 0) {
-                throw std::runtime_error(
-                    "zero raised to a negative power is undefined "
-                    "(SQLSTATE 2201F)");
+                throw DbError("2201F", "zero raised to a negative power is undefined");
             }
 
             uint64_t magnitude = integerExponent < 0
@@ -3691,23 +3689,18 @@ static ExprValue evaluateNumericPowerOperator(const ExprValue& left,
         const long double exponentValue =
             std::strtold(right.value.c_str(), nullptr);
         if (baseValue == 0 && exponentValue < 0) {
-            throw std::runtime_error(
-                "zero raised to a negative power is undefined "
-                "(SQLSTATE 2201F)");
+            throw DbError("2201F", "zero raised to a negative power is undefined");
         }
         if (baseValue < 0 && std::isfinite(exponentValue) &&
             std::trunc(exponentValue) != exponentValue) {
-            throw std::runtime_error(
-                "a negative number raised to a non-integer power yields "
-                "a complex result (SQLSTATE 2201F)");
+            throw DbError("2201F", "a negative number raised to a non-integer power yields a complex result");
         }
 
         const long double result = std::pow(baseValue, exponentValue);
         if (std::isnan(result)) return ExprValue("numeric", "NaN", false);
         if (std::isinf(result)) {
             if (std::isfinite(baseValue) && std::isfinite(exponentValue)) {
-                throw std::runtime_error(
-                    "numeric value out of range (SQLSTATE 22003)");
+                throw DbError("22003", "numeric value out of range");
             }
             return ExprValue(
                 "numeric", std::signbit(result) ? "-Infinity" : "Infinity",
@@ -3722,8 +3715,7 @@ static ExprValue evaluateNumericPowerOperator(const ExprValue& left,
     } catch (const NumericRangeError&) {
         throw DbError("22003", "numeric value out of range");
     } catch (const std::invalid_argument&) {
-        throw std::runtime_error(
-            "numeric value out of range (SQLSTATE 22003)");
+        throw DbError("22003", "numeric value out of range");
     }
 }
 

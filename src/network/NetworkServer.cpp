@@ -449,6 +449,8 @@ struct ProtocolConstantPlan {
     // A generic projection retains a prepared input frame per portal.
     // It may be executed after another Bind on the same statement.
     std::shared_ptr<PreparedQueryExecution> deferred;
+    bool customProjection = false;
+    bool emitRow = true;
 };
 
 struct ProtocolPortal {
@@ -6209,10 +6211,12 @@ struct ProtocolProjectionCosts {
 // These builtins have concrete, immutable scalar implementations for the
 // supported inputs. The name is only a candidate filter. Check the actual
 // bound callback identity and overload volatility before evaluating any row.
-static bool protocolProjectionCall(const FunctionCallExpr& call) {
+static std::string protocolProjectionCall(const FunctionCallExpr& call) {
     static const std::set<std::string> candidates{
         "abs","gcd","lcm","sqrt","factorial","extract","date_part","coalesce"};
-    return candidates.count(SQLParser::toLower(call.funcName)) != 0;
+    CatalogManager::QualifiedName name;
+    if (!CatalogManager::parseQualifiedName(call.funcName, name, true) || !candidates.count(name.name)) return {};
+    return name.name;
 }
 
 static bool protocolConstantProjection(const Expr* input, const ExprEvaluator& evaluator,
@@ -6265,9 +6269,19 @@ static bool protocolConstantProjection(const Expr* input, const ExprEvaluator& e
     if (!call || call->sqlValue != FunctionCallExpr::SqlValue::None || call->identitySequenceOid ||
         call->setReturning || call->hasOver || call->distinct || call->filter ||
         !call->orderBy.empty() || !call->namedArgs.empty() || !call->aggregateOrderKeys.empty()) return false;
-    const auto name = SQLParser::toLower(call->funcName);
-    if (!protocolProjectionCall(*call) || !std::all_of(call->args.begin(), call->args.end(), child) ||
-        !evaluator.hasScalarFunction(call,&g_engine) ||
+    const auto name = protocolProjectionCall(*call);
+    if (name.empty()) return false;
+    for (size_t i = 0; i < call->args.size(); ++i) {
+        if (child(call->args[i])) continue;
+        // Only the typed second input of an immutable date/time overload.
+        // A typed text cast could still require a run-time DateStyle choice.
+        if (i != 1 || (name != "extract" && name != "date_part")) return false;
+        const auto* literal = dynamic_cast<const LiteralExpr*>(call->args[i].get());
+        static const std::set<std::string> temporal{"date", "time", "timetz", "timestamp"};
+        if (!literal || literal->arraySubquery || literal->parenthesizedQuery() || literal->preparedSubquery ||
+            !temporal.count(ExprHelper::canonicalResultTypeName(literal->typeName))) return false;
+    }
+    if (!evaluator.hasScalarFunction(call,&g_engine) ||
         evaluator.scalarFunctionIdentity(call,&g_engine).rfind("builtin",0) != 0) return false;
     if (name == "coalesce") {
         if (!call->schema.empty() ||
@@ -6290,7 +6304,7 @@ static ProtocolConstantPlan bindConstantProjection(const SelectStmt& syntax,
     retainPlannedCaseModifiers(syntax,session,columns);
     plan.columns = std::move(columns);
     // Avoid asking a legacy host to bind an unrelated query a second time.
-    bool childQuery = false, foldable = false;
+    bool childQuery = false, foldable = false, arithmetic = false;
     for (const auto& item : syntax.selectList) {
         const auto* expr = item.expr.get();
         const auto* call = dynamic_cast<const FunctionCallExpr*>(expr);
@@ -6305,9 +6319,17 @@ static ProtocolConstantPlan bindConstantProjection(const SelectStmt& syntax,
             (cast && dynamic_cast<const ArrayExpr*>(cast->operand.get())) ||
             (op && (op->op == "||" || op->op == "/" || op->op == "%" ||
                     (op->op == "::" && dynamic_cast<const ArrayExpr*>(op->left.get()))));
-        if (call) foldable |= protocolProjectionCall(*call);
+        if (call) foldable |= !protocolProjectionCall(*call).empty();
+        if (op || cast || call || dynamic_cast<const ArrayExpr*>(expr)) {
+            view_write::visitExpression(expr, [&](const Expr& input) {
+                if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(&input))
+                    arithmetic |= binary->op == "/" || binary->op == "%" || binary->op == "^";
+                if (const auto* nested = dynamic_cast<const FunctionCallExpr*>(&input))
+                    arithmetic |= protocolProjectionCall(*nested) == "sqrt";
+            });
+        }
     }
-    if (!foldable && !childQuery) return plan;
+    if (!foldable && !childQuery && !arithmetic) return plan;
     if (syntax.fromClause && syntax.fromClause->type != FromItem::Type::Table &&
         syntax.fromClause->type != FromItem::Type::Subquery) return plan;
     ProtocolSessionScope scope(session);
@@ -6315,6 +6337,62 @@ static ProtocolConstantPlan bindConstantProjection(const SelectStmt& syntax,
     auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
     if (!select || query->output.size() != plan.columns.size() ||
         select->selectList.size() != plan.columns.size()) return plan;
+    // A domain can shadow an ordinary type name such as int4. Folding its
+    // input could invoke a CHECK (even nextval) before any row is requested.
+    // Inspect original cast spelling as well as nested and bound projections.
+    std::optional<CatalogManager::MetadataSnapshot> catalog;
+    std::map<std::string, Oid> declarations;
+    const auto declared = [&](const std::string& spelling) -> Oid {
+        if (spelling.empty()) return INVALID_OID;
+        const auto cached = declarations.find(spelling);
+        if (cached != declarations.end()) return cached->second;
+        if (!catalog) catalog = regtype_detail::metadata(g_engine,session.currentDB);
+        const auto type = resolveDeclaredTypeName(spelling,&*catalog,&session);
+        const auto oid = type.typeName.empty() || type.typeName.front() == '"' ? INVALID_OID : type.typeOid;
+        declarations.emplace(spelling,oid);
+        return oid;
+    };
+    std::set<const Expr*> stable;
+    bool catalogCast = false;
+    const auto inspect = [&](const Expr* root) {
+        view_write::visitExpression(root,[&](const Expr& node) {
+            const Expr* operand = nullptr;
+            const std::string* type = nullptr;
+            if (const auto* cast = dynamic_cast<const CastExpr*>(&node)) {
+                type = &cast->typeName;
+                operand = cast->operand.get();
+            } else if (const auto* op = dynamic_cast<const BinaryOpExpr*>(&node); op && op->op == "::") {
+                const auto* target = dynamic_cast<const LiteralExpr*>(op->right.get());
+                if (!target) { catalogCast = true; return; }
+                type = &target->value;
+                operand = op->left.get();
+            } else if (const auto* literal = dynamic_cast<const LiteralExpr*>(&node);
+                       literal && !literal->typeName.empty() && !literal->parenthesizedQuery()) {
+                type = &literal->typeName;
+            }
+            if (!type) return;
+            const auto oid = declared(*type);
+            if (!oid) catalogCast = true;
+            // interval_in is STABLE. A typed string input cannot be folded
+            // just because a custom plan knows the parameter bytes.
+            if (oid == 1186 && operand) {
+                const auto* literal = dynamic_cast<const LiteralExpr*>(operand);
+                if (literal && literal->typeName.empty()) return;
+                const auto source = ExprHelper::inferParsedInputType(operand,{},session.currentDB,&g_engine);
+                if (source != "unknown" && declared(source) != 1186) stable.insert(root);
+            }
+        });
+    };
+    for (const auto& item : syntax.selectList) inspect(item.expr.get());
+    for (const auto& projection : query->projectionBindings)
+        for (const auto& item : projection.second) inspect(item.expression);
+    if (catalogCast) return plan;
+    if (!stable.empty()) {
+        PreparedQueryExecution constants(query,&g_engine,session.currentDB);
+        for (const auto& item : select->selectList)
+            if (!stable.count(item.expr.get())) constants.planExpressionConstants(item.expr.get());
+        return plan;
+    }
     if (childQuery) {
         PreparedQueryExecution constants(query,&g_engine,session.currentDB);
         constants.planStatementConstants(select);
@@ -6323,22 +6401,55 @@ static ProtocolConstantPlan bindConstantProjection(const SelectStmt& syntax,
     ExprEvaluator evaluator;
     evaluator.setCurrentDB(session.currentDB);
     size_t operations = 0;
-    bool candidate = false;
+    bool candidate = false, closed = true;
     for (size_t i = 0; i < select->selectList.size(); ++i) {
         const auto* expr = select->selectList[i].expr.get();
         auto& column = plan.columns[i];
         const auto& output = query->output[i];
         const auto oid = output.typeOid ? output.typeOid : mapBuiltinTypeNameToOid(output.type);
         if (column.tableOid || (oid && oid != column.typeOid) ||
-            !protocolConstantProjection(expr,evaluator,operations,candidate)) return plan;
+            !protocolConstantProjection(expr,evaluator,operations,candidate)) {
+            closed = false;
+            break;
+        }
         if (column.typeModifier == -1)
             if (const auto modifier = simpleArrayChoiceModifier(expr,session,column.typeOid))
                 column.typeModifier = *modifier;
     }
-    if (!candidate) return plan;
-    const bool oneRow = !select->fromClause && !select->whereClause && !select->hasRowCountClause &&
-        !select->limit && !select->offset && !select->limitExpr && !select->offsetExpr;
-    if (oneRow && costs && costs->useGeneric(operations)) {
+    // A literal qualification and row cap do not change the one-row
+    // projection cost model. OFFSET consumes the projected row while a
+    // false qualification or LIMIT 0 can avoid requesting it altogether.
+    const auto* filter = dynamic_cast<const LiteralExpr*>(select->whereClause.get());
+    const auto predicate = filter ? SQLParser::toLower(filter->value) : std::string{};
+    const bool knownFilter = !select->whereClause || predicate == "true" ||
+        predicate == "false" || predicate == "null";
+    const auto* source = select->fromClause ? dynamic_cast<const SelectStmt*>(select->fromClause->subquery.get()) : nullptr;
+    const bool singleValue = source && source->valuesRows.size() == 1 && source->ctes.empty();
+    const bool bounded = (!select->fromClause || singleValue) && knownFilter &&
+        !select->limitExpr && !select->offsetExpr && !select->withTies &&
+        select->signedLimitCount.value_or(0) >= 0 && select->signedOffsetCount.value_or(0) >= 0 &&
+        select->signedFetchCount.value_or(0) >= 0;
+    const bool generic = bounded && costs && costs->useGeneric(operations);
+    if (!candidate || !closed) {
+        if (arithmetic && !generic) {
+            // Fold immutable operands without evaluating their dynamic
+            // neighbours. The regular executor keeps the rest of the tree.
+            PreparedQueryExecution constants(query,&g_engine,session.currentDB);
+            constants.planStatementConstants(select);
+            plan.customProjection = bounded;
+        }
+        return plan;
+    }
+    plan.customProjection = bounded && !generic;
+    const bool oneRow = bounded && !select->fromClause;
+    const bool demand = predicate != "false" && predicate != "null" && select->limit != 0;
+    if (oneRow) plan.emitRow = demand && select->offset.value_or(0) == 0;
+    if (generic) {
+        if (!oneRow) return plan;
+        if (!demand) {
+            plan.values.emplace();
+            return plan;
+        }
         plan.deferred = std::make_shared<PreparedQueryExecution>(query,&g_engine,session.currentDB);
         for (auto& item : select->selectList)
             plan.deferred->prepareExpression(item.expr.get());
@@ -7236,8 +7347,11 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
         return result;
     }
 
+    const auto start = std::chrono::steady_clock::now();
+    StatementInterruptGuard interruptGuard(session.interruptState, g_engine.getLockManager());
+    interruptGuard.startTimer(statementTimeoutOverrideMs >= 0
+        ? statementTimeoutOverrideMs : session.timeouts.get(TimeoutParameter::Statement));
     if (constants && (constants->values || constants->deferred)) {
-        const auto start = std::chrono::steady_clock::now();
         if (constants->deferred) {
             ProtocolSessionScope scope(session);
             auto execution = std::move(constants->deferred);
@@ -7249,21 +7363,29 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
         }
         result.resultSet = true;
         result.columnDescriptions = constants->columns;
-        result.rows.emplace_back();
-        result.nulls.emplace_back();
-        for (size_t i = 0; i < constants->columns.size(); ++i) {
-            const auto& value = constants->values->at(i);
-            result.columns.push_back(constants->columns[i].name);
-            result.columnTypes.push_back(value.typeName);
-            result.rows.back().push_back(value.value);
-            result.nulls.back().push_back(value.isNull);
+        for (const auto& column : constants->columns)
+            result.columns.push_back(column.name);
+        if (constants->emitRow) {
+            result.rows.emplace_back();
+            result.nulls.emplace_back();
+            for (const auto& value : *constants->values) {
+                result.columnTypes.push_back(value.typeName);
+                result.rows.back().push_back(value.value);
+                result.nulls.back().push_back(value.isNull);
+            }
+            result.typedRows.emplace().push_back(std::move(*constants->values));
         }
-        result.typedRows.emplace().push_back(std::move(*constants->values));
         constants->values.reset();
-        result.commandTag = "SELECT 1";
+        result.commandTag = constants->emitRow ? "SELECT 1" : "SELECT 0";
         const auto elapsed = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
-        dbms::recordQueryExecution(sql, elapsed, session.currentDB, true, 1);
+        if (interruptGuard.finishTimer())
+            throw DbError("57014", "canceling statement due to statement timeout");
+        checkForQueryInterrupt();
+        if (elapsed > g_slowQueryThresholdMs)
+            logSlowQuery(sql, elapsed, session.username, session.currentDB);
+        dbms::recordSqlStat(sql, elapsed, session.currentDB);
+        dbms::recordQueryExecution(sql, elapsed, session.currentDB, true, result.rows.size());
         return result;
     }
     bool executionError = false;
@@ -7272,10 +7394,6 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
     bool structuredError = false;
     bool statementCommitError = false;
     std::string outputText;
-    auto start = std::chrono::steady_clock::now();
-    StatementInterruptGuard interruptGuard(session.interruptState, g_engine.getLockManager());
-    interruptGuard.startTimer(statementTimeoutOverrideMs >= 0
-        ? statementTimeoutOverrideMs : session.timeouts.get(TimeoutParameter::Statement));
     {
         std::ostringstream output;
         dbms::ScopedOutputCapture capture(output);
@@ -9735,7 +9853,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             portals[portal] = ProtocolPortal{
                 statement, std::move(expandedSql), preparedSql,
                 preparedParameterTypes, std::move(resultFormats)};
-            if (constants.values && !preparedParameterTypes.empty())
+            if (constants.customProjection && !preparedParameterTypes.empty())
                 projectionCosts[statement].saveCustom();
             portals[portal].constants = std::move(constants);
             portals[portal].rowCountError = std::move(rowCountError);
