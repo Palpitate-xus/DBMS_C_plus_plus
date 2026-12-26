@@ -8718,37 +8718,6 @@ static vector<string> splitTopLevelComma(const string& s) {
     return parts;
 }
 
-static vector<string> splitTopLevelSemicolon(const string& s) {
-    vector<string> parts;
-    string current;
-    int parenDepth = 0;
-    bool inQuote = false;
-    for (size_t i = 0; i < s.size(); ++i) {
-        char c = s[i];
-        if (c == '\'') {
-            current += c;
-            if (inQuote && i + 1 < s.size() && s[i + 1] == '\'') {
-                current += s[++i];
-                continue;
-            }
-            inQuote = !inQuote;
-            continue;
-        }
-        if (!inQuote) {
-            if (c == '(') ++parenDepth;
-            else if (c == ')' && parenDepth > 0) --parenDepth;
-            else if (c == ';' && parenDepth == 0) {
-                if (!trim(current).empty()) parts.push_back(trim(current));
-                current.clear();
-                continue;
-            }
-        }
-        current += c;
-    }
-    if (!trim(current).empty()) parts.push_back(trim(current));
-    return parts;
-}
-
 static vector<string> splitByDelimiter(const string& s, char delim) {
     vector<string> parts;
     size_t start = 0;
