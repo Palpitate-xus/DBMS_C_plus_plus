@@ -2,6 +2,18 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="role-batches-20261227"></a>
+
+## 2026-12-27 · 分配和撤销多个角色
+
+[PostgreSQL 的 GRANT](https://www.postgresql.org/docs/18/sql-grant.html)允许在同一条命令中指定多个角色和多个成员。[REVOKE](https://www.postgresql.org/docs/18/sql-revoke.html)可以只收回管理资格，或继续撤销依赖于该资格的授权。[18.6 的角色管理代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/commands/user.c)先解析接收人，检查授予人的资格，撤销时还要判断成员是否从其他人那里获得了相同的管理资格。
+
+[SQLite 没有内置 GRANT 和 REVOKE](https://www.sqlite.org/omitted.html)，其[保存点](https://www.sqlite.org/lang_savepoint.html)允许撤销某个位置之后的修改。[DuckDB 的事务设计](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions)按受影响的数据组织回滚信息，以控制批量修改的开销。
+
+本库 `70d8d243` 先在内存中检查所有角色与成员组合，按角色、接收人和授予人区分成员记录。全部检查成功后才发布成员目录。保存点使用每条语句前的内容，重启恢复使用事务中第一次变更前的内容。批量授权不再为每个组合分别写一次目录。
+
+仍缺少每条成员关系上的 `INHERIT` 和 `SET` 选项，角色变更也无法加入其他数据库中的显式事务。[权限和回退限制](compatibility-contract.md#role-batches-20261227) · [性能数据](performance-report-2026-10-30.md#role-batches-20261227)
+
 <a id="role-access-20261227"></a>
 
 ## 2026-12-27 · 权限继承与回滚开销

@@ -154,6 +154,42 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="role-batches-20261227"></a>
+
+## 一次给多人分配和撤销角色
+
+假设仓库有两名同事，起初都需要查看和修改库存，后来只允许查看。管理员可在 `info` 数据库逐条执行下面的示例。
+
+```sql
+CREATE ROLE warehouse_read;
+CREATE ROLE warehouse_write;
+CREATE ROLE lin;
+CREATE ROLE mei;
+CREATE TABLE inventory(id int, qty int);
+INSERT INTO inventory VALUES (7, 20);
+GRANT SELECT ON inventory TO warehouse_read;
+GRANT UPDATE ON inventory TO warehouse_write;
+GRANT warehouse_read, warehouse_write TO lin, mei;
+BEGIN;
+REVOKE warehouse_write FROM lin, mei;
+ROLLBACK;
+SET ROLE mei;
+UPDATE inventory SET qty=19 WHERE id=7;
+SELECT qty FROM inventory WHERE id=7;
+RESET ROLE;
+REVOKE warehouse_write FROM lin, mei;
+SET ROLE lin;
+UPDATE inventory SET qty=18 WHERE id=7;
+SELECT qty FROM inventory WHERE id=7;
+RESET ROLE;
+```
+
+第一次撤销后执行了 `ROLLBACK`，所以 `mei` 仍能把库存改为 19。第二次撤销已经提交，`lin` 再修改会收到权限错误 `42501`，查询仍返回 19。
+
+角色名和接收人都可以用逗号分隔。`GRANT warehouse_read, warehouse_write TO lin, mei` 会把两个角色分别分给两个人。写错一个角色名会让整条语句失败。要让成员有权继续分配角色，可在命令末尾加 `WITH ADMIN OPTION`。只想收回分配资格、保留角色时，用 `REVOKE ADMIN OPTION FOR warehouse_read FROM lin, mei`。如果该资格已经用于给其他人授权，默认会报错。使用 `CASCADE` 前请先确认哪些下级授权会被一并收回。
+
+单独执行角色命令时可以连接其他数据库。需要 `BEGIN`、保存点或显式回滚时，请连接 `info`。其他数据库的显式事务暂不支持修改成员关系。[兼容范围和回退步骤](compatibility-contract.md#role-batches-20261227)
+
 <a id="role-access-20261227"></a>
 
 ## 团队成员能看到哪些列
@@ -178,7 +214,7 @@ RESET ROLE;
 
 请在事务外逐条执行。编号查询返回 `1`，金额查询返回权限错误 `42501`。最后一条命令恢复原角色。同一成员如果另外获得了金额列的读取权限，仍然能读取金额。`NOINHERIT` 限制自动继承，不能单独阻止有资格的用户使用 `SET ROLE` 切换角色。
 
-分配角色时请每次指定一个接收人。给多个人分配表权限可以使用[一条授权命令](#manage-table-privilege-lists)。
+[一次分配多个角色](#role-batches-20261227)可以同时指定多个接收人。给多个人分配表权限可以使用[一条授权命令](#manage-table-privilege-lists)。
 
 ### 升级或切回旧版
 
@@ -5769,6 +5805,8 @@ RESET ROLE;
 ---
 
 ## 12. 角色管理
+
+[批量分配和撤销角色](#role-batches-20261227)介绍如何管理多人的访问权限，以及回滚后哪些权限仍然有效。
 
 [查看团队成员的列权限示例](#role-access-20261227)，了解自动继承和切换角色的区别。
 
