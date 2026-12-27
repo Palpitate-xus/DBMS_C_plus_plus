@@ -3,6 +3,7 @@
 #include "commands/TableManage.h"
 #include "executor/SortSpill.h"
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -36,6 +37,9 @@ private:
     std::vector<Row> rows_;
     size_t dynamicBytes_ = 0, maximumRowBytes_ = 1, position_ = 0, comparisons_ = 0;
     bool heapReady_ = false, spilled_ = false, presorted_ = false;
+    bool detectOrder_ = false, followsRun_ = false;
+    uint64_t runStart_ = 0, runRows_ = 0;
+    uint64_t orderedBatches_ = 0, reversedBatches_ = 0, joinedBatches_ = 0;
     uint64_t inputTotal_ = 0, spooledTotal_ = 0, runCount_ = 0, extent_ = 0;
     uint64_t remainingRows_ = 0, emitted_ = 0;
     // Readers/writers are destroyed before the descriptors they borrow.
@@ -78,23 +82,55 @@ private:
     bool exceeds(size_t capacity, size_t dynamic) const {
         return sum(product(capacity, sizeof(Row)), dynamic) > allowance_;
     }
-    void sortBatch() {
+    // A true result proves the original first row is still the minimum.
+    // A heap or a reordered batch cannot use the previous boundary check.
+    bool sortBatch() {
         checkForQueryInterrupt();
-        if (!presorted_) batchSort_(rows_, less_);
+        if (presorted_) return true;
+        if (detectOrder_ && !rows_.empty()) {
+            // Use the complete SQL comparator, including the stable ordinal.
+            // Reverse only strictly descending input so peers keep their order.
+            const bool descending = rows_.size() > 1 && checkedLess(rows_[1], rows_[0]);
+            size_t i = 2;
+            while (i < rows_.size() && checkedLess(rows_[i], rows_[i-1]) == descending) ++i;
+            if (i >= rows_.size()) {
+                if (!descending) {
+                    ++orderedBatches_;
+                    return true;
+                }
+                for (size_t j = 0; j < rows_.size() / 2; ++j) {
+                    if ((j & 127U) == 0) checkForQueryInterrupt();
+                    std::swap(rows_[j], rows_[rows_.size()-1-j]);
+                }
+                ++reversedBatches_;
+                return false;
+            }
+        }
+        batchSort_(rows_, less_);
         checkForQueryInterrupt();
         heapReady_ = false;
+        return false;
     }
-    void flushRun() {
+    void flushRun(const Row* next = nullptr) {
         if (rows_.empty()) return;
-        sortBatch();
+        const bool keptOrder = sortBatch();
+        // Compare before releasing the batch. Retain only a bit, never an
+        // extra owning row. A later inversion invalidates this proof.
+        const bool append = presorted_ || (followsRun_ && keptOrder);
+        followsRun_ = detectOrder_ && !presorted_ && next && !checkedLess(*next, rows_.back());
         if (!input_) {
             input_ = std::make_unique<File>();
             spilled_ = true;
             writer_ = std::make_unique<Writer>(input_->fd(), bufferSize_);
         }
-        const auto start = writer_->position();
-        const bool newRun = !presorted_ || !runCount_;
-        if (newRun) writer_->scalar(RunHeader{});
+        const bool newRun = !append || !runCount_;
+        if (newRun) {
+            runStart_ = writer_->position();
+            runRows_ = 0;
+            writer_->scalar(RunHeader{});
+        } else if (!presorted_) {
+            ++joinedBatches_;
+        }
         // No row after the first N in any run can be among the global
         // first N under the same ordering (including the input ordinal).
         const size_t kept = bound_ ? std::min(rows_.size(), *bound_) : rows_.size();
@@ -104,8 +140,9 @@ private:
         }
         writer_->flush();
         if (!presorted_) {
-            const RunHeader header{writer_->position() - start, kept};
-            writeAt(input_->fd(), start, reinterpret_cast<const char*>(&header), sizeof(header));
+            runRows_ = countSum(runRows_, kept);
+            const RunHeader header{writer_->position() - runStart_, runRows_};
+            writeAt(input_->fd(), runStart_, reinterpret_cast<const char*>(&header), sizeof(header));
         }
         spooledTotal_ = countSum(spooledTotal_, kept);
         if (newRun) ++runCount_;
@@ -152,7 +189,7 @@ private:
         }
         const auto extra = extraBytes(row);
         maximumRowBytes_ = std::max(maximumRowBytes_, sum(sizeof(Row), extra));
-        if (!rows_.empty() && exceeds(nextCapacity(), sum(dynamicBytes_, extra))) flushRun();
+        if (!rows_.empty() && exceeds(nextCapacity(), sum(dynamicBytes_, extra))) flushRun(&row);
         if (rows_.size() == rows_.capacity()) rows_.reserve(nextCapacity());
         dynamicBytes_ = sum(dynamicBytes_, extra);
         rows_.push_back(std::move(row));
@@ -267,6 +304,9 @@ private:
                 throw DbError("58030", "sort temporary output count mismatch");
             remainingRows_ = spooledTotal_;
         }
+        // A request can arrive in the last comparison, reversal or spill
+        // read, after the most recent periodic check. Do not publish rows.
+        checkForQueryInterrupt();
         phase_ = Phase::Output;
     }
     bool nextImpl(Row& row) {
@@ -314,6 +354,16 @@ public:
     ~BoundedRuns() { close(); }
     BoundedRuns(const BoundedRuns&) = delete;
     BoundedRuns& operator=(const BoundedRuns&) = delete;
+    // Opt in only when the callback solely orders rows by Less. Top-N heaps
+    // and plans with a proven order keep their existing execution rules.
+    void detectOrderedBatches() {
+        if (phase_ != Phase::Loading || inputTotal_)
+            throw DbError("XX000", "cannot change the ordering of a started sort");
+        detectOrder_ = !bound_;
+    }
+    uint64_t orderedBatches() const { return orderedBatches_; }
+    uint64_t reversedBatches() const { return reversedBatches_; }
+    uint64_t joinedBatches() const { return joinedBatches_; }
     // The caller must prove that input follows Less, including tie order.
     void usePresortedInput() {
         if (phase_ != Phase::Loading || inputTotal_)

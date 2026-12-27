@@ -2909,6 +2909,7 @@ class PreparedSortOp final : public Operator {
     size_t position_=0;
     bool budgeted_=false,opened_=false,available_=false;
     bool presortedInput_ = false, spilled_ = false, sortCompleted_ = false;
+    uint64_t orderedBatches_ = 0, reversedBatches_ = 0, joinedBatches_ = 0;
     bool deferredPhysicalRows_ = false;
     Row current_;
     std::vector<ExprValue> previousDistinct_;
@@ -3059,6 +3060,7 @@ public:
         OpenInstrument startup(this);clearError();rows_.clear();runs_.reset();position_=0;available_=false;current_=Row{};
         previousDistinct_.clear();
         presortedInput_ = spilled_ = sortCompleted_ = deferredPhysicalRows_ = false;
+        orderedBatches_ = reversedBatches_ = joinedBatches_ = 0;
         const auto& select=state_->select();
         // Grouped output also consists of owning typed contexts. Keep its
         // existing comparison rules while bounding the final ORDER BY.
@@ -3090,7 +3092,7 @@ public:
             if (order) {
                 runs_->usePresortedInput();
                 presortedInput_ = true;
-            }
+            } else if (runs_) runs_->detectOrderedBatches();
             for (; hasRow; hasRow = pull()) {
                 if((ordinal&127U)==0)checkForQueryInterrupt();
                 Row row;
@@ -3162,6 +3164,9 @@ public:
             if (budgeted_) {
                 runs_->finish();
                 spilled_ = runs_->spilled();
+                orderedBatches_ = runs_->orderedBatches();
+                reversedBatches_ = runs_->reversedBatches();
+                joinedBatches_ = runs_->joinedBatches();
                 sortCompleted_ = true;
             }
             else interruptibleStableSort(rows_.begin(),rows_.end(),[&](const Row& a,const Row& b){return less(a,b);});
@@ -3266,8 +3271,13 @@ public:
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         if (state_->distinctOnKeys) return {{"distinctOnKeys", std::to_string(state_->distinctOnKeys)},
             {"sortMethod", spilled_ ? "external merge" : "memory"}};
-        if (sortCompleted_ && !presortedInput_)
-            return {{"sortMethod", spilled_ ? "external merge" : "memory"}};
+        if (sortCompleted_ && !presortedInput_) {
+            std::map<std::string, std::string> details{{"sortMethod", spilled_ ? "external merge" : "memory"}};
+            if (orderedBatches_) details.emplace("orderedBatches", std::to_string(orderedBatches_));
+            if (reversedBatches_) details.emplace("reversedBatches", std::to_string(reversedBatches_));
+            if (joinedBatches_) details.emplace("joinedBatches", std::to_string(joinedBatches_));
+            return details;
+        }
         if (!presortedInput_) return {};
         return {{"presortedInput", "true"}, {"spilled", spilled_ ? "true" : "false"}};
     }
@@ -11587,6 +11597,7 @@ public:
                 Less{this},bound_,[](std::vector<Row>& rows,const Less& less) {
                     interruptibleStableSort(rows.begin(),rows.end(),less);
                 });
+            runs_->detectOrderedBatches();
             opened_ = true;
             return child_->open() || fail("set sort child open failed");
         } catch (...) {

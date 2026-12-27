@@ -475,7 +475,113 @@ int main() {
         try { eight(runs); runs.finish(); } catch (const dbms::DbError& error) { exact=error.sqlState()=="58030"; }
         check("impossible on-disk run count rejected before allocation",terminal(runs) && exact && observed.triggered);
     }
-    assert(checked==27);
+    {
+        reset(); Runs runs(2048, {}, Less{}, std::nullopt, unexpectedSort);
+        runs.detectOrderedBatches();
+        for (size_t i = 0; i < 500; ++i) runs.add(row(i/17, i, 100, i >= 477));
+        observed.inputDone = true; runs.finish();
+        bool good = runs.spilled() && observed.creates == 1 && observed.decoded == 1 &&
+            runs.joinedBatches() > 16 && runs.orderedBatches() == runs.joinedBatches()+1;
+        Row value;
+        for (size_t i = 0; i < 500; ++i)
+            good = runs.next(value) && same(value, row(i/17, i, 100, i >= 477)) && good;
+        // One header and 500 records (key, ordinal, null flag, length, payload).
+        const auto bytes = sizeof(dbms::sort_detail::RunHeader) + 500 * (8 + 8 + 1 + 8 + 100);
+        good = !runs.next(value) && observed.readBytes == bytes && observed.decoded == 500 && good;
+        runs.close();
+        check("detected ordered batches share a run across peers and NULLs", good && cleaned());
+    }
+    {
+        reset(); Runs runs(65536, {}, Less{}, std::nullopt, unexpectedSort);
+        runs.detectOrderedBatches();
+        for (size_t i = 0; i < 80; ++i) runs.add(row(79-i, i, 64));
+        runs.finish();
+        bool good = !runs.spilled() && runs.reversedBatches() == 1;
+        Row value;
+        for (size_t i = 0; i < 80; ++i)
+            good = runs.next(value) && same(value, row(i, 79-i, 64)) && good;
+        good = !runs.next(value) && good; runs.close();
+        check("strictly decreasing batch reverses without sorting", good && cleaned());
+    }
+    {
+        // Force inversions both at and after a flush boundary. A following
+        // batch can start above the previous maximum yet end below it.
+        bool good = true;
+        for (size_t budget : {512, 1024, 4096, 65536}) {
+            reset(); Runs runs(budget, {}, Less{}, std::nullopt, batchSort);
+            runs.detectOrderedBatches();
+            std::vector<Row> expected;
+            for (int i = 0; i < 420; ++i) {
+                int key = i < 100 ? i : i < 200 ? 300-i/2 : i%59;
+                if (i == 48 || i == 77 || i == 413) key = -i;
+                expected.push_back(row(key, i, i == 274 ? 5000 : 64, i > 200 && i%7 == 0));
+                runs.add(expected.back());
+            }
+            std::sort(expected.begin(), expected.end(), Less{});
+            observed.inputDone = true; runs.finish();
+            Row value;
+            for (const auto& target : expected) good = runs.next(value) && same(value, target) && good;
+            good = !runs.next(value) && good; runs.close();
+            good = cleaned() && good;
+        }
+        check("late inversions, oversized rows and descending peers preserve every ordinal", good);
+    }
+    {
+        reset(); Runs runs(2048, {}, Less{}, std::nullopt, batchSort);
+        runs.detectOrderedBatches();
+        for (size_t i = 0; i < 64; ++i) runs.add(row(i, i, 80));
+        observed.comparisonFailure = true;
+        observed.primary = std::make_exception_ptr(dbms::DbError("22012","batch order check"));
+        bool identity = false;
+        try { runs.finish(); } catch (...) { identity = std::current_exception() == observed.primary; }
+        check("order detection exception closes scratch file", identity && observed.creates == 1 && terminal(runs));
+    }
+    {
+        reset(); Runs runs(65536, {}, Less{}, size_t{4}, batchSort);
+        runs.detectOrderedBatches();
+        for (int i = 0; i < 100; ++i) runs.add(row(i == 99 ? -1 : i, i, 64));
+        runs.finish(); Row value;
+        bool good = !runs.orderedBatches() && !runs.reversedBatches() && !runs.joinedBatches() &&
+            runs.next(value) && same(value,row(-1,99,64));
+        for (size_t i = 0; i < 3; ++i) good = runs.next(value) && same(value, row(i,i,64)) && good;
+        good = !runs.next(value) && good; runs.close();
+        check("order detection never discards a late TopN winner", good && cleaned());
+    }
+    for (bool timeout : {false, true}) {
+        reset();
+        auto prior = dbms::currentQueryInterruptState();
+        auto interrupt = std::make_shared<SessionInterruptState>();
+        interrupt->queryActive.store(true);
+        dbms::setCurrentQueryInterruptState(interrupt);
+        // Publish during the final comparison of one ordered batch. The
+        // periodic check before that comparison cannot see the request.
+        size_t comparisons = 0;
+        const auto compare = [&](const Row& a, const Row& b) {
+            if (++comparisons == 256) {
+                interrupt->timeoutRequested.store(timeout);
+                interrupt->cancelRequested.store(true);
+            }
+            return Less{}(a,b);
+        };
+        using CheckedRuns = dbms::sort_detail::BoundedRuns<Row,Codec,decltype(compare)>;
+        CheckedRuns runs(65536, {}, compare, std::nullopt, [](auto&, const auto&) {
+            throw dbms::DbError("XX000", "unexpected batch sort");
+        });
+        runs.detectOrderedBatches();
+        for (size_t i = 0; i < 257; ++i) runs.add(row(i, i, 64));
+        bool canceled = false;
+        try { runs.finish(); }
+        catch (const dbms::DbError& error) {
+            canceled = error.sqlState()=="57014" && error.message()==(timeout
+                ? "canceling statement due to statement timeout" : "canceling statement due to user request");
+        }
+        dbms::setCurrentQueryInterruptState(prior);
+        Row value;
+        const bool good = canceled && comparisons == 256 && !runs.next(value);
+        runs.close();
+        check(timeout ? "timeout at last ordered comparison" : "cancel at last ordered comparison", good && cleaned());
+    }
+    assert(checked==34);
     std::cout << "BOUNDED_SORT_RUNS_COMPLETE " << checked << " FAILURES " << failures << '\n';
     return failures?1:0;
 }

@@ -101,7 +101,7 @@ struct GroupedRowSort::State {
                        if ((comparisons++ & 127U) == 0) checkForQueryInterrupt();
                        return less(left, right);
                    });
-               }) {}
+               }) { runs.detectOrderedBatches(); }
 
     const size_t width;
     Runs runs;

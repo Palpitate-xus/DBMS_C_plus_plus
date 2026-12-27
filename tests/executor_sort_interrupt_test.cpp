@@ -21,7 +21,7 @@ void requestInterrupt() noexcept {
 
 // Observe the real libstdc++ stable_sort scratch allocation. The allocation
 // and all comparisons remain real; only a deterministic statement flag is
-// published between draining the input and the first comparison.
+// published before the first comparison inside stable_sort.
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
     void* result = nullptr;
     try { result = ::operator new(size); } catch (...) { return nullptr; }
@@ -86,9 +86,13 @@ int main() {
                         else requestInterrupt();
                         return false;
                     }
+                    // A monotone input now needs no stable_sort allocation.
+                    // Swap the first two values only in the allocation test
+                    // so the same set of keys still enters the real sorter.
+                    const auto index = atAllocation && position < 2 ? 1 - position : position;
                     row = RowContext{};
                     binding->setSourceRow(row, ordinal,
-                        {ExprValue("integer", std::to_string(count - position))});
+                        {ExprValue("integer", std::to_string(count - index))});
                     return true;
                 });
             plan = QueryPlanner::buildPreparedSelectPlan(&engine, "", query, select, TableSchema{}, std::move(source));

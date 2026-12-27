@@ -217,6 +217,49 @@ def check_range_estimates(w):
     assert line.split().count("rows=2") == 2, line
 
 
+def check_range_sort(w, local, *, after_restart=False):
+    # Full-range reads can fall back to heap order. Only compare evaluated
+    # keys, never infer the input order from the presence of the index.
+    def check(descending, first, method, counter=None):
+        order = "DESC" if descending else "ASC"
+        sql = f"SELECT k FROM range_int8 WHERE k < 512 ORDER BY k {order}"
+        keys = range(511, first - 1, -1) if descending else range(first, 512)
+        w.query(sql, rows=[(str(i),) for i in keys], fields=[("k", 20)], tag=f"SELECT {len(keys)}")
+        if not local:
+            return
+        statement = "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + sql
+        rows, state, message, _, tag = runner.decode_wire_result(w.send_statements(statement))
+        assert state is None and tag == "EXPLAIN", (statement, state, message)
+        pending = [json.loads(rows[0][0])["plan"]]
+        nodes = {}
+        while pending:
+            node = pending.pop()
+            nodes[node["nodeType"]] = node
+            pending.extend(node["children"])
+        assert nodes["IntegerPrimaryKeyRange"]["usedPrimaryKeyRange"] == "false", nodes
+        sort = nodes["TypedSort"]
+        assert "presortedInput" not in sort and sort["sortMethod"] == method, sort
+        if counter:
+            assert int(sort.get(counter, 0)) > 0, sort
+        if counter == "joinedBatches" and first == -512:
+            assert int(sort["orderedBatches"]) == int(sort[counter]) + 1, sort
+
+    if not after_restart:
+        w.command("SET work_mem='16MB'", "SET")
+        check(False, -512, "memory", "orderedBatches")
+        check(True, -512, "memory", "reversedBatches")
+        w.command("SET work_mem='64kB'", "SET")
+        check(False, -512, "external merge", "joinedBatches")
+        # The smallest key arrives last. Already joined batches must still
+        # participate in the merge, including after a crash and recovery.
+        w.command("INSERT INTO range_int8 VALUES (-513, -513)", "INSERT 0 1")
+    else:
+        w.command("SET work_mem='64kB'", "SET")
+    check(False, -513, "external merge", "joinedBatches")
+    check(True, -513, "external merge", "reversedBatches")
+    w.command("RESET work_mem", "RESET")
+
+
 def check_snapshot(review, w):
     w.command("CREATE TABLE bounded_keys(k integer PRIMARY KEY, qty integer)", "CREATE TABLE")
     w.command("INSERT INTO bounded_keys SELECT i,i FROM generate_series(1,4096) AS g(i)", "INSERT 0 4096")
@@ -258,6 +301,7 @@ def main():
                      ("bigint", "int8", 20, "!q")):
             check_width(w, review.server is not None, *args)
         check_bigint_edges(w)
+        check_range_sort(w, review.server is not None)
         check_snapshot(review, w)
         if review.server:
             check_range_estimates(w)
@@ -297,6 +341,7 @@ def main():
             w = Wire(review.client, review.server["sock"])
         else:
             w.command("ROLLBACK", "ROLLBACK")
+        check_range_sort(w, review.server is not None, after_restart=True)
         w.query("SELECT n FROM range_int4 WHERE k BETWEEN 4::integer AND 6::integer ORDER BY k LIMIT 3",
                 rows=[("104",), ("5",), ("106",)], tag="SELECT 3", fields=[("n", 23)])
         w.query("SELECT n FROM range_int4 WHERE k >= 4 AND k < 7 ORDER BY k",
