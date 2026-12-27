@@ -726,6 +726,24 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="plain-key-ranges-20261227"></a>
+
+## 按整数主键取连续的记录
+
+要查询编号 437 到 446 的库存，下列两条 `SELECT` 都会返回十行。第一条不包含右端点 447，第二条的 `BETWEEN` 包含两端。两条语句都可以用主键索引，不需要额外加 `LIMIT`。
+
+```sql
+CREATE TABLE stock_ranges(id integer PRIMARY KEY, qty integer);
+INSERT INTO stock_ranges SELECT i,i FROM generate_series(1,10000) AS g(i);
+SELECT id,qty FROM stock_ranges WHERE id >= 437 AND id < 447 ORDER BY id;
+SELECT id,qty FROM stock_ranges WHERE id BETWEEN 437 AND 446 ORDER BY id;
+EXPLAIN ANALYZE SELECT id,qty FROM stock_ranges WHERE id >= 437 AND id < 447 ORDER BY id;
+```
+
+最后一条语句会实际执行查询并显示计划。在这个例子里，`IntegerPrimaryKeyRange` 的 `usedPrimaryKeyRange=true` 表示使用了主键范围扫描。`indexEntries=10` 和 `heapRowsFetched=10` 表示读取了十条索引记录和十行表数据。这里 `rows=10` 是估算，`actual` 中的行数是执行结果。计划里也会列出备用的 `TableScan`，可以通过实际读取计数判断它有没有执行。
+
+需要结果按编号排列时请保留 `ORDER BY`。范围很大时，扫描全表可能更合适。[适用条件](compatibility-contract.md#plain-key-ranges-20261227) · [性能对照](performance-report-2026-10-30.md#plain-key-ranges-20261227)
+
 <a id="integer-ranges-20261226"></a>
 
 ## 按一组编号或一段范围查记录

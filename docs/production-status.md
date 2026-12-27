@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#catalog-reuse-20261227)使用版本 `78ce3c49`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、176 项部分实现、75 项待验证，没有暂停项。
+[本轮测试](test-report.md#plain-key-ranges-20261227)使用版本 `7f9778af`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、176 项部分实现、75 项待验证，没有暂停项。
+
+## 2026-12-27 · 按整数主键查询一个范围
+
+上轮记录的十行查询已能使用主键索引。范围很大、内存不足或当前索引无法反映事务看到的数据时，仍可能扫描全表。复测时，取十行的耗时减少 80.4%，取 9,000 行的耗时增加 6.6%。[查看例子](MANUAL.md#plain-key-ranges-20261227) · [实测耗时](performance-report-2026-10-30.md#plain-key-ranges-20261227)
 
 ## 2026-12-27 · 减少系统目录的重复解析
 

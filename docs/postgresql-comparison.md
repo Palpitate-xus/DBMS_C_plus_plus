@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="plain-key-ranges-20261227"></a>
+
+## 2026-12-27 · 整数主键范围查询
+
+[PostgreSQL 的 B 树](https://www.postgresql.org/docs/18/indexes-types.html)可以处理等值和范围条件。对于需要排序的查询，[规划器会比较索引顺序读取与扫描后排序](https://www.postgresql.org/docs/18/indexes-ordering.html)。[SQLite](https://www.sqlite.org/optoverview.html)会识别同一索引列的上下界，还会为 `BETWEEN` 分析两个比较条件。[DuckDB](https://duckdb.org/docs/2.0/guides/performance/indexing)利用列的最小值和最大值跳过不可能匹配的数据块，并为选择性高的索引扫描设置阈值。
+
+本库原来能识别部分带 `LIMIT` 的查询和 `IN` 列表，却可能把普通的上下界交给逐行过滤。`7f9778af` 让查询和 `EXPLAIN` 一起检查主键范围。执行时检查索引、数据页数量、快照和内存预算。若检索整个区间，先按页号和槽号恢复原表的访问顺序，再执行需要的排序。带 `LIMIT` 的有序分页仍可采用另一条按键读取的路径。
+
+[PostgreSQL 会用统计信息估算返回行数](https://www.postgresql.org/docs/18/row-estimation-examples.html)，并[一起估算同一列上的上下界](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/path/clausesel.c)。本库在[手册的例子](MANUAL.md#plain-key-ranges-20261227)中原先沿用了备用表扫描的 10,000 行，现在主键范围节点估算 10 行，实际也取到 10 行。估算只影响计划显示，依然保留备用表扫描的成本。对有缺号的表，收集统计信息可以改善估算。[实测结果](performance-report-2026-10-30.md#plain-key-ranges-20261227)
+
 <a id="catalog-reuse-20261227"></a>
 
 ## 2026-12-27 · 事务如何复用系统目录
