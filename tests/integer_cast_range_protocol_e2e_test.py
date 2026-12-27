@@ -224,7 +224,7 @@ def check_forward_portals(w):
     w.command("BEGIN", "BEGIN", b"T")
     w.command("SET LOCAL work_mem='64kB'", "SET", b"T")
     packets = w.parse(sql, b"forward", (20,))
-    cases = [(b"text", 501, 0), (b"binary", 492, 1)]
+    cases = [(b"text", 3501, 0), (b"binary", 3492, 1)]
     for name, upper, fmt in cases:
         param = struct.pack("!q", upper) if fmt else str(upper).encode()
         body = name + b"\0forward\0" + struct.pack("!HHHi", 1, fmt, 1, len(param))
@@ -270,7 +270,7 @@ def check_forward_payload(w, local):
     w.query(sql, rows=[(str(i),) for i in range(1900)], tag="SELECT 1900")
     if local:
         sort, = [n for n in explain(sql) if n["nodeType"] == "TypedSort"]
-        assert sort["sortMethod"] == "memory" and sort["sortPayload"] == "keys and output", sort
+        assert sort["sortMethod"] == "memory" and sort["sortPayload"] == "single datum", sort
         source, = [n for n in explain("SELECT k" + base) if n["nodeType"] == "Table Input"]
         assert source["retainedInputRows"] == "0", source
 
@@ -281,6 +281,21 @@ def check_forward_payload(w, local):
     if local:
         sort, = [n for n in explain(sql) if n["nodeType"] == "TypedSort"]
         assert sort["sortMethod"] == "external merge" and sort["sortPayload"] == "keys and output", sort
+
+    # The selected value doubles as the key. Include ties across the
+    # page boundary, with NULLs sorted at either end of the merged runs.
+    for desc, nulls in (("ASC", "LAST"), ("DESC", "FIRST")):
+        sql = f"SELECT n AS v{base} ORDER BY v {desc} NULLS {nulls} OFFSET 20 FETCH NEXT 50 ROWS WITH TIES"
+        values = [str(i % 37) if i % 5 else None for i in keys]
+        if desc == "DESC":
+            values.reverse()
+        end = 70
+        while end < len(values) and values[end] == values[end - 1]:
+            end += 1
+        w.query(sql, rows=[(i,) for i in values[20:end]], fields=[("v", 23)], tag=f"SELECT {end - 20}")
+        if local:
+            sort, = [n for n in explain(sql) if n["nodeType"] == "TypedSort"]
+            assert sort["sortMethod"] == "external merge" and sort["sortPayload"] == "single datum", sort
 
     # Uncomputed output still needs the original row after the external merge.
     sql = "SELECT k, payload" + base + " ORDER BY k"
@@ -317,10 +332,10 @@ def check_forward_payload(w, local):
 def check_range_sort(w, local, *, after_restart=False):
     # Full-range reads can fall back to heap order. Only compare evaluated
     # keys, never infer the input order from the presence of the index.
-    def check(descending, first, method, counter=None):
+    def check(descending, first, method, counter=None, upper=3584):
         order = "DESC" if descending else "ASC"
-        sql = f"SELECT k FROM range_int8 WHERE k < 512 ORDER BY k {order}"
-        keys = range(511, first - 1, -1) if descending else range(first, 512)
+        sql = f"SELECT k FROM range_int8 WHERE k < {upper} ORDER BY k {order}"
+        keys = range(upper - 1, first - 1, -1) if descending else range(first, upper)
         w.query(sql, rows=[(str(i),) for i in keys], fields=[("k", 20)], tag=f"SELECT {len(keys)}")
         if not local:
             return
@@ -335,7 +350,7 @@ def check_range_sort(w, local, *, after_restart=False):
             pending.extend(node["children"])
         assert nodes["IntegerPrimaryKeyRange"]["usedPrimaryKeyRange"] == "false", nodes
         assert "Materialize" not in nodes and nodes["Table Input"]["retainedInputRows"] == "0", nodes
-        assert nodes["TypedSort"].get("sortPayload") == "keys and output", nodes["TypedSort"]
+        assert nodes["TypedSort"].get("sortPayload") == "single datum", nodes["TypedSort"]
         sort = nodes["TypedSort"]
         assert "presortedInput" not in sort and sort["sortMethod"] == method, sort
         if counter:
@@ -344,6 +359,12 @@ def check_range_sort(w, local, *, after_restart=False):
             assert int(sort["orderedBatches"]) == int(sort[counter]) + 1, sort
 
     if not after_restart:
+        w.command("SET work_mem='64kB'", "SET")
+        check(False, -512, "memory", "orderedBatches", upper=512)
+        # The smaller representation now keeps all 1,024 keys in memory.
+        # Exercise real external merges and suspended portals with 4,096.
+        w.command("INSERT INTO range_int8 SELECT i,i FROM generate_series(512,3583) AS g(i)", "INSERT 0 3072")
+        check_forward_portals(w)
         w.command("SET work_mem='16MB'", "SET")
         check(False, -512, "memory", "orderedBatches")
         check(True, -512, "memory", "reversedBatches")
@@ -400,7 +421,6 @@ def main():
                      ("bigint", "int8", 20, "!q")):
             check_width(w, review.server is not None, *args)
         check_bigint_edges(w)
-        check_forward_portals(w)
         check_forward_payload(w, review.server is not None)
         check_range_sort(w, review.server is not None)
         check_snapshot(review, w)

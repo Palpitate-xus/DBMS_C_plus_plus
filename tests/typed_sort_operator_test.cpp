@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -27,7 +28,9 @@ using namespace dbms;
 constexpr size_t streamCount=192, width=8192;
 constexpr int64_t keyBase=9007199254740993LL;
 size_t liveBytes(){const auto memory=mallinfo2();return memory.uordblks+memory.hblkhd;}
+enum class ScratchFault { None, Read, Write };
 struct Observation {
+    ScratchFault fault = ScratchFault::None;
     size_t creates=0,maxFds=0,reads=0,writes=0,baseline=0,peak=0;
     void sample(){const auto now=liveBytes();peak=std::max(peak,now>baseline?now-baseline:0);}
 } observed;
@@ -215,10 +218,28 @@ extern "C" int __wrap_dbms_open_query_scratch(){
     ++observed.creates;const auto fd=__real_dbms_open_query_scratch();observed.maxFds=std::max(observed.maxFds,descriptors());return fd;
 }
 extern "C" ssize_t __wrap_pread(int fd,void* data,size_t size,off_t offset){
-    if(sortFile(fd)){++observed.reads;observed.sample();}return __real_pread(fd,data,size,offset);
+    if (sortFile(fd)) {
+        ++observed.reads;
+        observed.sample();
+        if (observed.fault == ScratchFault::Read) {
+            observed.fault = ScratchFault::None;
+            errno = EIO;
+            return -1;
+        }
+    }
+    return __real_pread(fd, data, size, offset);
 }
 extern "C" ssize_t __wrap_pwrite(int fd,const void* data,size_t size,off_t offset){
-    if(sortFile(fd)){++observed.writes;observed.sample();}return __real_pwrite(fd,data,size,offset);
+    if (sortFile(fd)) {
+        ++observed.writes;
+        observed.sample();
+        if (observed.fault == ScratchFault::Write) {
+            observed.fault = ScratchFault::None;
+            errno = ENOSPC;
+            return -1;
+        }
+    }
+    return __real_pwrite(fd, data, size, offset);
 }
 
 int main(){
@@ -364,14 +385,16 @@ int main(){
     for(size_t id=0;id<64;++id)if(g_engine.insertRow(db,table.tablename,{{"id",std::to_string(id)},
         {"payload",std::string(id==0?32768:8192,'a'+id%23)}})!=DBStatus::OK)return 2;
     if(g_engine.commitTransaction()!=DBStatus::OK)return 2;
-    // The direct physical plan must save the same narrow rows as the
-    // logical plan used by EXPLAIN. Observe actual scratch files as well.
+    // A single output sorted by itself fits in 64 KiB. Keep a second
+    // ORDER BY key as a control for the general spill path.
     for (const bool spill : {false, true})
-        check(spill ? "physical key-only sort spills narrow rows" :
-                      "physical key-only sort ignores unused wide values", [&] {
-            session.workMem.assign(spill ? 64 : 256, false);
+        check(spill ? "physical multiple-key sort spills narrow rows" :
+                      "physical single datum sort fits in 64 KiB", [&] {
+            session.workMem.assign(64, false);
             std::shared_ptr<PreparedQuery> query;
-            auto plan = actualPlan(db, "SELECT id FROM physical_rows WHERE id < 64 ORDER BY id DESC", query);
+            auto plan = actualPlan(db, spill
+                ? "SELECT id FROM physical_rows WHERE id < 64 ORDER BY id DESC, id"
+                : "SELECT id FROM physical_rows WHERE id < 64 ORDER BY id DESC", query);
             auto* sort = sorted(plan.get());
             if (!sort || !plan->open()) return false;
             std::string raw;
@@ -386,13 +409,55 @@ int main(){
             }
             good = good && !plan->next(raw) && !plan->hasError();
             const auto attributes = sort->preparedPlanAttributes();
-            good = good && attributes.count("sortPayload") && attributes.at("sortPayload") == "keys and output";
+            good = good && attributes.count("sortPayload") && attributes.at("sortPayload") ==
+                (spill ? "keys and output" : "single datum");
             if (spill) good = good && observed.creates > 0 && observed.reads > 0 && observed.writes > 0;
             else good = good && observed.creates == 0;
             plan->close();
             session.workMem.assign(64, false);
             return good && cleaned();
         });
+    for (const auto fault : {ScratchFault::Write, ScratchFault::Read})
+        check(fault == ScratchFault::Write ? "single datum sort disk full" : "single datum sort read error", [&] {
+            std::shared_ptr<PreparedQuery> query;
+            auto plan = actualPlan(db, "SELECT payload FROM physical_rows ORDER BY payload", query);
+            observed.fault = fault;
+            bool exact = false;
+            try {
+                std::string raw;
+                if (plan->open()) while (plan->next(raw)) {}
+            } catch (const DbError& error) {
+                exact = error.sqlState() == (fault == ScratchFault::Write ? "53100" : "58030");
+            }
+            plan->close();
+            return exact && observed.fault == ScratchFault::None && observed.creates > 0 && cleaned();
+        });
+    check("single datum external merge retains long text and duplicates", [&] {
+        std::shared_ptr<PreparedQuery> query;
+        auto plan = actualPlan(db, "SELECT payload FROM physical_rows ORDER BY payload", query);
+        auto* sort = sorted(plan.get());
+        if (!sort || !plan->open()) return false;
+        std::vector<std::string> expected;
+        for (int id = 0; id < 64; ++id)
+            expected.emplace_back(id == 0 ? 32768 : 8192, 'a' + id % 23);
+        std::sort(expected.begin(), expected.end());
+        std::string raw;
+        bool good = true;
+        for (const auto& text : expected) {
+            std::vector<ExprValue> values;
+            if (!plan->next(raw) || !plan->lastStructuredValues(values) || values.size() != 1 ||
+                values.front().isNull || values.front().value != text) {
+                good = false;
+                break;
+            }
+        }
+        const auto attributes = sort->preparedPlanAttributes();
+        good = good && !plan->next(raw) && !plan->hasError() &&
+            attributes.count("sortPayload") && attributes.at("sortPayload") == "single datum" &&
+            observed.creates > 0 && observed.reads > 0 && observed.writes > 0;
+        plan->close();
+        return good && cleaned();
+    });
     // SQL nextval arguments bind genuine regclass catalog identities. The
     // legacy engine createSequence API alone creates no pg_class object.
     DdlExecutor ddl;
@@ -434,7 +499,7 @@ int main(){
         });
     const bool dropped=g_engine.dropDatabase(db)==DBStatus::OK;
     g_config.workMemKb=originalBudget;setCurrentSession(previous);
-    assert(checked==24);
+    assert(checked==27);
     std::cout<<"TYPED_SORT_OPERATOR_COMPLETE "<<checked<<" FAILURES "<<failures+!dropped<<'\n';
     return failures || !dropped?1:0;
 }
