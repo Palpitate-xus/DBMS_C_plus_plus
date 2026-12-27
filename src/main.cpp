@@ -71,6 +71,7 @@
 #include "expression/SessionSettingProjection.h"
 #include "transaction/StatementInterruptGuard.h"
 #include "ExecutionPlan.h"
+#include "executor/StoredTextCollation.h"
 #include "executor/IntegerKeyLookup.h"
 #include "executor/PreparedTableSource.h"
 #include "executor/GroupedRowSort.h"
@@ -22735,7 +22736,7 @@ class PreparedWithDmlRuntime {
                                 declaration,{},validatedArrayDomainOid) && validatedArrayDomainOid) {
                             throw dbms::DbError("XX001","could not decode stored array domain value");
                         }
-                        cells.back().collation=column.collation;
+                        dbms::setStoredCollation(cells.back(), column);
                     }
                 }
                 if(!found)return false;
@@ -40374,7 +40375,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                 for(size_t column=0;column<tbl.len();++column) {
                     const auto cell=row.find(tbl.cols[column].dataName);
                     cells.emplace_back(descriptor[column].type,cell==row.end()?string():cell->second,cell==row.end());
-                    cells.back().collation=tbl.cols[column].collation;
+                    dbms::setStoredCollation(cells.back(), tbl.cols[column]);
                 }
                 return cells;
             };

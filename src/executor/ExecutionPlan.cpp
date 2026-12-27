@@ -17,6 +17,7 @@
 #include "catalog/InformationSchema.h"
 #include "catalog/InformationSchemaAttributes.h"
 #include "ExecutionPlan.h"
+#include "executor/StoredTextCollation.h"
 #include "executor/IntegerKeyLookup.h"
 #include "parser/BetweenSyntax.h"
 #include "parser/GroupingQueryShape.h"
@@ -556,7 +557,7 @@ struct PreparedSelectState {
                        declared->actualOid == field.typeOid && declared->actualOid != 2249) {
                 stored_record_detail::load(value, declared);
             }
-            value.collation = column.collation;
+            setStoredCollation(value, column);
             value.typeName = ExprHelper::canonicalResultTypeName(field.type);
             return value;
         };
@@ -684,7 +685,7 @@ struct PreparedSelectState {
                     throw DbError("XX001", "could not decode stored array domain value");
                 }
             }
-            values.back().collation = column.collation;
+            setStoredCollation(values.back(), column);
         }
         return values;
     }
@@ -1422,6 +1423,7 @@ static int comparePreparedOrderValues(ExprEvaluator& evaluator,
     const auto error = TypeRegistry::instance().resolveColumnType(column, left.typeName, {}, false);
     if (!error.empty()) throw DbError("0A000", "unsupported prepared sort type: " + left.typeName);
     column.collation = left.collation;
+    column.resolvedCollationUsesLocale = left.collationUsesSystemLocale;
     const auto less = StorageEngine::compareValues(column, left.value, false, right.value, false, "<");
     const auto greater = StorageEngine::compareValues(column, left.value, false, right.value, false, ">");
     if (less == StorageEngine::PredicateTruth::Unknown || greater == StorageEngine::PredicateTruth::Unknown)
@@ -2742,6 +2744,9 @@ public:
             initialized_ = true;
         }
         if (facet_) {
+            // Validate a required locale even for equal inputs, but avoid
+            // invoking libc for duplicate strings during sort and merge.
+            if (left == right) return 0;
             try {
                 const int result = facet_->compare(left.data(), left.data() + left.size(),
                                                   right.data(), right.data() + right.size());
@@ -2807,6 +2812,7 @@ class OrdinarySortComparisons {
     struct Entry {
         bool ready=false;
         std::string leftType,rightType,leftCollation,rightCollation;
+        bool leftSystemLocale = false, rightSystemLocale = false;
         enum class Kind { Storage,Expression,Oid,ReferenceArray,Array,WalPosition } kind=Kind::Storage;
         TemporalSortKind temporal = TemporalSortKind::None;
         std::optional<Column> column;
@@ -2836,35 +2842,47 @@ public:
             return ExprEvaluator::compareArrayValues(a, b);
         auto& entry=entries_.at(index);
         if(!entry.ready || entry.leftType!=a.typeName || entry.rightType!=b.typeName ||
-           entry.leftCollation!=a.collation || entry.rightCollation!=b.collation) {
+           entry.leftCollation!=a.collation || entry.rightCollation!=b.collation ||
+           entry.leftSystemLocale!=a.collationUsesSystemLocale ||
+           entry.rightSystemLocale!=b.collationUsesSystemLocale) {
             Entry next;next.leftType=a.typeName;next.rightType=b.typeName;
             next.leftCollation=a.collation;next.rightCollation=b.collation;
+            next.leftSystemLocale=a.collationUsesSystemLocale;
+            next.rightSystemLocale=b.collationUsesSystemLocale;
             const auto type=ExprHelper::canonicalResultTypeName(a.typeName);
             const bool same=type==ExprHelper::canonicalResultTypeName(b.typeName);
             if (same) next.structured = StructuredSortComparison::bind(type);
             next.temporal = commonTemporalSortKind(a, b);
-            if (same && (type == "text" || type == "character varying") &&
-                a.collation == b.collation &&
-                (a.collation.empty() || collation::isBinary(a.collation))) {
-                // All explicit built-in binary rules compare exact bytes.
-                // A missing rule still means the database's default locale.
-                next.text.emplace(a.collation, false, false);
-            } else if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
-                next.kind = Entry::Kind::WalPosition;
-            else if(same && type=="oid")next.kind=Entry::Kind::Oid;
-            else if(same && (type=="regtype[]" || type=="regclass[]"))
-                next.kind=Entry::Kind::ReferenceArray;
-            else if (same && supportsPreparedArrayOrder(type))
-                next.kind = Entry::Kind::Array;
-            else if(same && (stored_regtype_detail::scalarType(type) || type=="name" || type=="\"char\"" ||
-                             type=="real" || type=="double precision")) {
-                next.kind=Entry::Kind::Expression;
-                next.binding=ExprEvaluator::resolveComparison("<",type,type);
-            } else if (!next.structured && next.temporal == TemporalSortKind::None) {
-                next.column.emplace();
-                const auto error=TypeRegistry::instance().resolveColumnType(*next.column,a.typeName,{},false);
-                if(!error.empty())throw DbError("0A000","unsupported prepared sort type: "+a.typeName);
-                next.column->collation=a.collation;
+            const bool padded = type == "character" || type == "bpchar" || type == "char";
+            if (same && (type == "text" || type == "character varying" || padded) &&
+                a.collation == b.collation && next.leftSystemLocale == next.rightSystemLocale) {
+                // A libc name is case-sensitive. Normalize only built-in
+                // names, leaving non-deterministic rules such as nocase to
+                // the storage comparator.
+                const auto rule = next.leftSystemLocale ? a.collation : collation::normalizeName(a.collation);
+                if (next.leftSystemLocale || collation::isBinary(rule) || rule == "reverse" ||
+                    rule == "default" || rule == "en_us.utf8")
+                    next.text.emplace(rule, next.leftSystemLocale, padded);
+            }
+            if (!next.text) {
+                if (isWalPositionOrderType(a.typeName) && isWalPositionOrderType(b.typeName))
+                    next.kind = Entry::Kind::WalPosition;
+                else if(same && type=="oid")next.kind=Entry::Kind::Oid;
+                else if(same && (type=="regtype[]" || type=="regclass[]"))
+                    next.kind=Entry::Kind::ReferenceArray;
+                else if (same && supportsPreparedArrayOrder(type))
+                    next.kind = Entry::Kind::Array;
+                else if(same && (stored_regtype_detail::scalarType(type) || type=="name" || type=="\"char\"" ||
+                                 type=="real" || type=="double precision")) {
+                    next.kind=Entry::Kind::Expression;
+                    next.binding=ExprEvaluator::resolveComparison("<",type,type);
+                } else if (!next.structured && next.temporal == TemporalSortKind::None) {
+                    next.column.emplace();
+                    const auto error=TypeRegistry::instance().resolveColumnType(*next.column,a.typeName,{},false);
+                    if(!error.empty())throw DbError("0A000","unsupported prepared sort type: "+a.typeName);
+                    next.column->collation=a.collation;
+                    next.column->resolvedCollationUsesLocale=next.leftSystemLocale;
+                }
             }
             next.ready=true;entry=std::move(next);
         }
@@ -3346,7 +3364,7 @@ public:
                         const auto& field = state_->schema.cols[column];
                         ExprValue value(ExprHelper::canonicalResultTypeName(field.dataType),
                             std::move(keyCells.at(i)), keyNulls.at(i));
-                        value.collation = field.collation;
+                        setStoredCollation(value, field);
                         row.context.setBoundColumn(state_->sourceOrdinal, column, std::move(value));
                     }
                 } else if (accepted) {
@@ -10606,7 +10624,7 @@ private:
                        !compound_value_detail::decodeArrayStorageInput(value, metadata, {}, domainOid) && domainOid) {
                 throw DbError("XX001", "could not decode inherited array domain value");
             }
-            value.collation = field.collation;
+            setStoredCollation(value, field);
             context.setBoundColumn(sourceOrdinal_, i, std::move(value));
         }
         for (const auto& [ordinal, read] : virtualReads_)

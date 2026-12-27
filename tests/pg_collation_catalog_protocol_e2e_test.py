@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check catalog rows and the collation declared by actual table columns."""
 
+import json
 import struct
 
 from compat.numeric_type_review import Review
@@ -95,6 +96,65 @@ def correlated_catalog_rows(wire, local):
                        tag=None, state="22012")
 
 
+def check_ordering(review, wire):
+    # The catalog name is not the libc locale name. SQL must retain that
+    # distinction through projection, temporary sort files and recovery.
+    wire.command("CREATE COLLATION coll_probe.us_order (provider=libc, locale='en_US.UTF-8')",
+                 "CREATE COLLATION")
+    wire.command("CREATE TABLE coll_probe.words(id int PRIMARY KEY, label text COLLATE coll_probe.us_order, "
+                 "short varchar(8) COLLATE coll_probe.us_order, fixed char(8) COLLATE coll_probe.us_order)",
+                 "CREATE TABLE")
+    words = ["Z", "a", "B", "á", "b", "Ä", "A", "z", None, "A "]
+    for start in range(0, 1200, 100):
+        batch = []
+        for i in range(start, start + 100):
+            text = words[i % len(words)]
+            literal = "NULL" if text is None else f"'{text}'"
+            batch.append(f"({i},{literal},{literal},{literal})")
+        wire.command("INSERT INTO coll_probe.words VALUES " + ",".join(batch), "INSERT 0 100")
+
+    # PostgreSQL 18.6 with the libc en_US.UTF-8 locale, NULLS LAST.
+    natural = ["a", "A", "A ", "á", "Ä", "b", "B", "z", "Z", None]
+    binary = sorted(x for x in words if x is not None) + [None]
+    source = " FROM coll_probe.words WHERE id < 1200"
+    ordered = "SELECT id, label AS val" + source + " ORDER BY val, id DESC"
+    for memory, method in (("4MB", "memory"), ("64kB", "external merge")):
+        wire.command(f"SET work_mem='{memory}'", "SET")
+        for extended in (False, True):
+            w = Wire(wire.client, wire.sock, extended)
+            for key, order in (("label", natural), ("short", natural), ("fixed", natural),
+                               ('label COLLATE "C"', binary), ('label COLLATE "POSIX"', binary),
+                               ("label COLLATE coll_probe.us_order", natural)):
+                ranks = {value: i for i, value in enumerate(order)}
+                if key == "fixed":
+                    ranks["A "] = ranks["A"]
+                ids = sorted(range(1200), key=lambda i: (ranks[words[i % len(words)]], -i))
+                w.query("SELECT id" + source + f" ORDER BY {key}, id DESC",
+                        rows=[(str(i),) for i in ids], tag="SELECT 1200", fields=[("id", 23)])
+                if key == "label":
+                    w.query(ordered, rows=[(str(i), words[i % len(words)]) for i in ids],
+                            fields=[("id", 23), ("val", 25)], tag="SELECT 1200")
+            w.query("SELECT label" + source + " ORDER BY label OFFSET 10 FETCH NEXT 5 ROWS WITH TIES",
+                    rows=[("a",)] * 110, tag="SELECT 110", fields=[("label", 25)])
+        if review.server:
+            rows, state, msg, _, tag = review.runner.decode_wire_result(wire.send_statements(
+                "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + ordered))
+            assert state is None and tag == "EXPLAIN", (state, msg)
+            nodes = [json.loads(rows[0][0])["plan"]]
+            for node in nodes:
+                nodes.extend(node["children"])
+            sort, = [node for node in nodes if node["nodeType"] == "TypedSort"]
+            assert sort["sortMethod"] == method, sort
+
+    if review.server:
+        review.runner.restart_ours_after_crash(review.server, review.client)
+        wire = Wire(review.client, review.server["sock"])
+    wire.command("SET work_mem='64kB'", "SET")
+    wire.query("SELECT label" + source + " ORDER BY label DESC NULLS FIRST",
+               rows=[(value,) for value in reversed(natural) for _ in range(120)], tag="SELECT 1200")
+    wire.command("RESET work_mem", "RESET")
+
+
 def main():
     review = Review("PG_COLLATION_CATALOG")
     client, sock = review.client, review.sock
@@ -165,6 +225,7 @@ def main():
                        fields=[("oid", 26), ("collname", 19), ("collisdeterministic", 16)], tag="SELECT 3")
             wire.command("ALTER TABLE coll_probe.column_probe ADD COLUMN local text COLLATE nocase", "ALTER TABLE")
             columns([*DECLARATIONS, ("local", "9002", "nocase")])
+        check_ordering(review, wire)
         print("PG_COLLATION_CATALOG_COMPLETE")
     finally:
         if review.server is None and owns_schema:
