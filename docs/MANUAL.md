@@ -726,6 +726,29 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="sort-slots-20261227"></a>
+
+## 查看排序时每行保存几个值
+
+在空库里创建一张库存表。先按数量排，数量相同时再按编号排。
+
+```sql
+CREATE TABLE stocks(id int PRIMARY KEY, qty int);
+INSERT INTO stocks SELECT i, i % 97 FROM generate_series(0,9999) AS g(i);
+SET work_mem='4MB';
+EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+SELECT id,qty FROM stocks WHERE id < 9000 ORDER BY qty,id;
+EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+SELECT id FROM stocks WHERE id < 9000 ORDER BY qty,id,id DESC;
+EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+SELECT id FROM stocks WHERE id < 9000 ORDER BY id,id DESC;
+RESET work_mem;
+```
+
+在 `TypedSort` 下查看 `sortValuesPerRow`。第一条为 `2`，两列既用于排序也用于返回结果。第二条仍为 `2`，数量虽不显示，排序时仍需保存，重复引用编号则无需多存一份。第三条只需编号，值为 `1`。
+
+将 `4MB` 改成 `64kB` 再试一次。这三条查询的 `sortMethod` 都从 `memory` 变成 `external merge`，表示使用了临时文件。`sortValuesPerRow` 只计数，不表示字节数。需要在排序后计算结果列的查询可能没有这个字段。
+
 <a id="datum-sort-20261227"></a>
 
 ## 只查一列并按它排序

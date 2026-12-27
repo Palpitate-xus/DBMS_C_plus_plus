@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="sort-slots-20261227"></a>
+
+## 多列排序如何避免重复存储
+
+[PostgreSQL 18.6 的元组排序](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/sort/tuplesortvariants.c#L1137)先比较首个键，相等时再从元组中读取后续键。[SQLite 的 SELECT 实现](https://github.com/sqlite/sqlite/blob/master/src/select.c#L1326)可以从排序键中取出对应的结果列。[DuckDB 的排序实现](https://duckdb.org/2025/09/24/sorting-again)也会省去能从排序键恢复的列。
+
+本库 `bad4665c` 保留已求值的结果列，让排序键直接引用它们。单独用于排序的列仍需保存。例如只查编号，按数量和编号排序，4 MiB 下处理 9,000 行已无需写临时文件。大范围扫描仍需访问表页。[四个版本实测](performance-report-2026-10-30.md#sort-slots-20261227)
+
 <a id="datum-sort-20261227"></a>
 
 ## 2026-12-27 · 单列排序与索引读取

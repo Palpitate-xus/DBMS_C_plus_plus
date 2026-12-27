@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>按多列排序时减少重复存储 · 2026-12-27</summary>
+
+按数量和编号排序时，数据库能直接用结果里的值排序。本机查询 9,000 行并返回这两列，耗时减少 28.9%。跳过 20 行、只取 50 行时，耗时减少 21.3%。
+
+[试一下](docs/MANUAL.md#sort-slots-20261227) · [测试结果](docs/test-report.md#sort-slots-20261227) · [耗时对比](docs/performance-report-2026-10-30.md#sort-slots-20261227)
+
+</details>
+
+<details>
 <summary>只查一列并按它排序时更快 · 2026-12-27</summary>
 
 查询只返回编号并按编号排序时，数据库只需保存一份编号。本机取 9,000 行，升序耗时减少 15.5%，降序减少 20.9%。按两列排序的对照查询慢了 3.7%。
@@ -15,15 +24,6 @@
 从含长文本的表里取 1,900 个编号，新版在 4 MiB 内存里就能完成排序，省去了临时文件。另一次测试中，按主键升序取 9,000 行的耗时减少了 12.2%。
 
 [查看示例](docs/MANUAL.md#forward-rows-20261227) · [测试结果](docs/test-report.md#forward-rows-20261227) · [耗时对比](docs/performance-report-2026-10-30.md#forward-rows-20261227)
-
-</details>
-
-<details>
-<summary>减少大批量查询的重复排序 · 2026-12-27</summary>
-
-数据已经有序时，数据库会省去重复排序。在一万行表里按主键升序取 9,000 行，本机耗时从 275 降到 258 毫秒。把排序可用内存调低到 64 KiB 后，同一查询比上版少用 30% 的时间。
-
-[用法](docs/MANUAL.md#ordered-batches-20261227) · [测试结果](docs/test-report.md#ordered-batches-20261227) · [耗时对比](docs/performance-report-2026-10-30.md#ordered-batches-20261227)
 
 </details>
 
