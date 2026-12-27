@@ -175,6 +175,75 @@ static void descriptions(const fs::path& directory) {
           "repaired image reopens with multiline comment");
 }
 
+static void repeatedDeclarations(const fs::path& directory) {
+    CatalogManager owner(directory.string(), false);
+    const Oid relation = seed(owner);
+    owner.bootstrapSystemTypes();
+    PgTypeRow color;
+    color.typname = "color";
+    color.typnamespace = owner.getClass(relation)->relnamespace;
+    color.typtype = 'e';
+    color.typcategory = 'E';
+    color.typlen = 4;
+    color.typbyval = true;
+    const auto scalar = owner.createType(color);
+    const auto array = owner.getType(scalar)->typarray;
+    check(array && owner.persistAll(), "publish enum and declarations");
+    owner.loadAll();
+    owner.bootstrapSystemTypes();
+    check(!owner.hasUnpublishedChanges(), "checking builtin types leaves clean images");
+
+    CatalogManager writer(directory.string(), false);
+    const auto originalName = owner.getClass(relation)->relname;
+    const auto column = owner.findAttributes(relation).at(0).attname;
+    check(writer.renameClass(relation, "local_only") &&
+          writer.renameAttribute(relation, column, "local_column"), "edit private rows");
+    auto* type = const_cast<PgTypeRow*>(writer.findType(scalar));
+    type->typname = "local_type";
+    check(writer.hasUnpublishedChanges(), "private changes are dirty");
+    CatalogManager reader(directory.string(), false);
+    check(reader.getClass(relation)->relname == originalName &&
+          reader.findAttributes(relation).at(0).attname == column &&
+          reader.getType(scalar)->typname == "color" && !reader.hasUnpublishedChanges(),
+          "another checkout cannot see uncommitted edits");
+    const auto snapshot = CatalogManager::readMetadataSnapshot(directory.string());
+    check(snapshot.relations.at(0).relname == originalName &&
+          snapshot.attributes.at(0).attname == column, "cold reader sees published declarations");
+
+    // A different file may need repair even if all three declarations match.
+    check(reader.removeDepend(PgClassOid_Type, array, 0, PgClassOid_Type, scalar, 0) &&
+          reader.persistAll(), "publish missing array dependency");
+    owner.loadAll();
+    check(owner.hasUnpublishedChanges(), "array repair invalidates saved dependencies");
+    check(owner.persistAll(), "publish automatic dependency repair");
+    reader.loadAll();
+    check(!reader.hasUnpublishedChanges(), "repaired dependency survives another checkout");
+
+    const auto path = directory / "pg_attribute.cat";
+    const auto savedTime = fs::last_write_time(path);
+    auto changed = bytes(path);
+    changed.replace(changed.find("id,with"), 2, "pk");
+    replace(path, changed);
+    fs::last_write_time(path, savedTime);
+    reader.loadAll();
+    check(reader.findAttributes(relation).at(0).attname == "pk" + column.substr(2),
+          "same size and mtime do not mask a column rename");
+    check(owner.findAttributes(relation).at(0).attname == column,
+          "previous reader retains its own rows");
+    const auto types = directory / "pg_type.cat";
+    const auto savedTypes = bytes(types);
+    replace(types, "invalid type record\n");
+    bool rejected = false;
+    try { reader.loadAll(); }
+    catch (const DbError& error) { rejected = error.sqlState() == "XX001"; }
+    check(rejected && reader.getType(scalar)->typname == "color",
+          "malformed type file rejected without losing previous rows");
+    replace(types, savedTypes);
+    reader.loadAll();
+    check(!reader.hasUnpublishedChanges() && reader.getType(scalar)->typarray == array,
+          "successful retry keeps the array identity");
+}
+
 int main() {
     char pattern[] = "/tmp/dbms-catalog-complete-XXXXXX";
     char* created = ::mkdtemp(pattern);
@@ -189,6 +258,7 @@ int main() {
     directoryRead(root / "class-directory", "class");
     directoryRead(root / "attribute-directory", "attribute");
     directoryRead(root / "description-directory", "description");
+    repeatedDeclarations(root / "repeated");
     legacy(root / "legacy");
     descriptions(root / "description-records");
     fs::remove_all(root);

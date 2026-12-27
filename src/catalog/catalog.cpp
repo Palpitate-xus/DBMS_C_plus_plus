@@ -18,6 +18,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <set>
 #include <functional>
 #include <cerrno>
@@ -142,6 +143,17 @@ struct CatalogPublicationState {
         CatalogImageSet::Image image;
     };
     std::map<std::string, Receipt> durable;
+
+    // A private writer needs its own rows, but can avoid parsing unchanged
+    // declarations. These three families are normalized together on load.
+    // Never lend their storage to a manager or treat a read as a durable write.
+    struct ParsedDeclarations {
+        std::map<std::string, Receipt> files;
+        std::vector<PgClassRow> relations;
+        std::vector<PgAttributeRow> attributes;
+        std::vector<PgTypeRow> types;
+    };
+    std::unique_ptr<const ParsedDeclarations> parsed;
 };
 
 std::shared_ptr<CatalogPublicationState> catalogPublicationState(
@@ -171,9 +183,14 @@ std::shared_ptr<CatalogPublicationState> catalogPublicationState(
 bool catalogFileEquals(const std::filesystem::path& path, std::string_view bytes) {
     std::ifstream input(path, std::ios::binary);
     if (!input) return false;
-    const std::string actual((std::istreambuf_iterator<char>(input)),
-                             std::istreambuf_iterator<char>());
-    return !input.bad() && std::string_view(actual) == bytes;
+    char block[8192];
+    while (!bytes.empty()) {
+        const auto count = std::min(bytes.size(), sizeof(block));
+        if (!input.read(block, count) || std::string_view(block, count) != bytes.substr(0, count))
+            return false;
+        bytes.remove_prefix(count);
+    }
+    return input.peek() == std::char_traits<char>::eof() && input.eof() && !input.bad();
 }
 
 struct CatalogImageReuse {
@@ -244,6 +261,7 @@ struct CatalogPersistenceState {
         CatalogImageReuse types, routines;
         CatalogManager::Declarations declarations;
         bool borrowedNamespace = false;
+        bool loadingParsedDeclarations = false;
 
         CatalogImageReuse* find(std::string_view name) {
             if (name == "description") return &descriptions;
@@ -476,7 +494,8 @@ void loadSequenceColumns(std::vector<PgClassRow>& relations, std::vector<PgAttri
 }
 
 void upgradeLegacyAttributeLengths(std::vector<PgAttributeRow>& attributes,
-    const std::vector<PgTypeRow>& types, const std::unordered_map<Oid,size_t>& index) {
+    const std::vector<PgTypeRow>& types, const std::unordered_map<Oid,size_t>& index,
+    AttributeReuse* reuse = nullptr) {
     struct LegacyLength {Oid oid;const char* name;int16_t stored;int16_t logical;};
     static constexpr LegacyLength legacy[]={{1082,"date",12,4},{1083,"time",4,8},
         {1266,"timetz",4,12},{1186,"interval",-1,16}};
@@ -484,7 +503,13 @@ void upgradeLegacyAttributeLengths(std::vector<PgAttributeRow>& attributes,
         if (attribute.attisdropped || attribute.attnum <= 0) continue;
         const auto declared = index.find(attribute.atttypid);
         if (declared == index.end()) continue;
-        if (attribute.attndims > 0) {attribute.attlen=-1;continue;}
+        if (attribute.attndims > 0) {
+            if (attribute.attlen != -1) {
+                if (reuse) reuse->change();
+                attribute.attlen = -1;
+            }
+            continue;
+        }
         const auto& type=types[declared->second];
         const PgTypeRow* base=&type;
         std::set<Oid> seen;
@@ -499,7 +524,10 @@ void upgradeLegacyAttributeLengths(std::vector<PgAttributeRow>& attributes,
             if (base->oid==known.oid && base->typnamespace==11 &&
                 base->typname==known.name && base->typtype=='b' &&
                 base->typlen==known.logical && type.typlen==known.logical &&
-                attribute.attlen==known.stored) attribute.attlen=known.logical;
+                attribute.attlen==known.stored) {
+                if (reuse) reuse->change();
+                attribute.attlen=known.logical;
+            }
         }
     }
 }
@@ -529,7 +557,8 @@ static std::string automaticArrayName(const std::string& base, Oid ns,
 }
 
 static void ensureTypeDependency(std::vector<PgDependRow>& depends, Oid oid,
-                                 Oid referenceClass, Oid reference, char kind) {
+                                 Oid referenceClass, Oid reference, char kind,
+                                 CatalogImageReuse* image = nullptr) {
     if (!reference) return;
     if (std::any_of(depends.begin(), depends.end(), [&](const auto& row) {
             return row.classid == PgClassOid_Type && row.objid == oid &&
@@ -541,6 +570,7 @@ static void ensureTypeDependency(std::vector<PgDependRow>& depends, Oid oid,
     row.classid = PgClassOid_Type; row.objid = oid; row.objsubid = 0;
     row.refclassid = referenceClass; row.refobjid = reference; row.refobjsubid = 0;
     row.deptype = kind;
+    if (image) image->change();
     depends.push_back(std::move(row));
 }
 
@@ -582,7 +612,8 @@ static bool scalarDomain(const PgTypeRow& row, const std::vector<PgTypeRow>& typ
 
 static void ensureAutomaticArray(Oid oid, std::vector<PgTypeRow>& types,
                             TypeIndex& index, std::vector<PgDependRow>& depends,
-                            OidGenerator* generator) {
+                            OidGenerator* generator, CatalogImageReuse* typeImage = nullptr,
+                            CatalogImageReuse* dependencyImage = nullptr) {
     if (!generator) return; // A read-only snapshot must never invent identities.
     const auto found = index.find(oid);
     if (found == index.end()) return;
@@ -626,23 +657,29 @@ static void ensureAutomaticArray(Oid oid, std::vector<PgTypeRow>& types,
             array.typcollation = base.typcollation;
         }
         arrayOid = array.oid;
+        if (typeImage) typeImage->change();
         index[arrayOid] = types.size();
         types.push_back(std::move(array));
     }
     // Vector growth above invalidates borrowed row pointers/references.
-    types[index.at(oid)].typarray = arrayOid;
-    ensureTypeDependency(depends, oid, PgClassOid_Namespace, base.typnamespace, 'n');
-    ensureTypeDependency(depends, arrayOid, PgClassOid_Namespace, base.typnamespace, 'n');
-    ensureTypeDependency(depends, arrayOid, PgClassOid_Type, oid, 'i');
+    if (base.typarray != arrayOid) {
+        if (typeImage) typeImage->change();
+        types[index.at(oid)].typarray = arrayOid;
+    }
+    ensureTypeDependency(depends, oid, PgClassOid_Namespace, base.typnamespace, 'n', dependencyImage);
+    ensureTypeDependency(depends, arrayOid, PgClassOid_Namespace, base.typnamespace, 'n', dependencyImage);
+    ensureTypeDependency(depends, arrayOid, PgClassOid_Type, oid, 'i', dependencyImage);
 }
 
 static void ensureAutomaticArrays(std::vector<PgTypeRow>& types, TypeIndex& index,
-                             std::vector<PgDependRow>& depends, OidGenerator* generator) {
+                             std::vector<PgDependRow>& depends, OidGenerator* generator,
+                             CatalogPersistenceState::Reuse& reuse) {
     if (!generator) return;
     std::vector<Oid> parents;
     for (const auto& row : types)
         if (row.typtype == 'e' || row.typtype == 'd') parents.push_back(row.oid);
-    for (Oid oid : parents) ensureAutomaticArray(oid, types, index, depends, generator);
+    for (Oid oid : parents)
+        ensureAutomaticArray(oid, types, index, depends, generator, &reuse.types, &reuse.dependencies);
 }
 
 } // namespace
@@ -3623,9 +3660,11 @@ bool CatalogManager::bootstrapSystemCatalogCollations(bool requireCurrent) {
 void CatalogManager::bootstrapSystemTypes() {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto& definitions=builtinTypeRows();
-    persistence_->reuse.types.change();
+    // A warm checkout normally verifies existing rows. Only invalidate
+    // saved images before an actual edit, including partial upgrades.
     for(const auto& definition:definitions) {
         if(typeByOid_.count(definition.oid))continue;
+        persistence_->reuse.types.change();
         typeByOid_[definition.oid]=types_.size();
         auto row=definition;
         // A scalar backlink is published only after the corresponding actual
@@ -3648,15 +3687,15 @@ void CatalogManager::bootstrapSystemTypes() {
         if(row.typnamespace==definition.typnamespace && row.typname==definition.typname &&
            row.typcategory==definition.typcategory && row.typtype==definition.typtype &&
            element.typnamespace==expectedElement->typnamespace &&
-           element.typname==expectedElement->typname) {
+           element.typname==expectedElement->typname &&
+           (row.typelem!=definition.typelem || element.typarray!=definition.oid)) {
+            persistence_->reuse.types.change();
             row.typelem=definition.typelem;
             element.typarray=definition.oid;
         }
     }
-    persistence_->reuse.attributes.change();
-    upgradeLegacyAttributeLengths(attributes_,types_,typeByOid_);
-    persistence_->reuse.dependencies.change();
-    ensureAutomaticArrays(types_, typeByOid_, depends_, oidGen_.get());
+    upgradeLegacyAttributeLengths(attributes_, types_, typeByOid_, &persistence_->reuse.attributes);
+    ensureAutomaticArrays(types_, typeByOid_, depends_, oidGen_.get(), persistence_->reuse);
 }
 
 // ============================================================================
@@ -3827,6 +3866,14 @@ CatalogImageSet CatalogManager::serializeAllLocked(WriteScope scope) const {
     auto& images = result.files;
     auto persist = [&](const char* name,
                        const std::function<void(std::ostream&)>& writer) {
+        if (persistence_->reuse.loadingParsedDeclarations) {
+            const auto& files = persistence_->publication->parsed->files;
+            const auto parsed = files.find(name);
+            if (parsed != files.end()) {
+                images.emplace(name, parsed->second.image);
+                return;
+            }
+        }
         const auto* reusable = persistence_->reuse.find(name);
         if (reusable && reusable->state == CatalogImageReuse::Saved) {
             images.emplace(name, persistence_->baseline.at(name));
@@ -4299,9 +4346,7 @@ void CatalogManager::loadAll() {
     loadAllLocked();
     // The disk baseline has already been recorded. Repairs remain real dirty
     // rows until persistAll publishes them; read-only consumers allocate none.
-    persistence_->reuse.types.change();
-    persistence_->reuse.dependencies.change();
-    ensureAutomaticArrays(types_, typeByOid_, depends_, oidGen_.get());
+    ensureAutomaticArrays(types_, typeByOid_, depends_, oidGen_.get(), persistence_->reuse);
 }
 
 void CatalogManager::loadAllLocked() {
@@ -4412,8 +4457,24 @@ void CatalogManager::loadAllLocked() {
         }
     }
 
+    // Verify both identity and actual contents, including the ability to
+    // read each file. Older encodings that normalize to other bytes take
+    // the ordinary decoder. All cross-catalog checks below still run.
+    auto& parsed = persistence_->publication->parsed;
+    const bool reusable = parsed && std::locale() == std::locale::classic() &&
+        std::all_of(parsed->files.begin(), parsed->files.end(), [&](const auto& entry) {
+            const auto generation = before.find(entry.first);
+            return generation != before.end() && generation->second == entry.second.generation &&
+                catalogFileEquals(catalogFilePath(entry.first), entry.second.image.bytes());
+        });
+    if (reusable) {
+        classes_ = parsed->relations;
+        attributes_ = parsed->attributes;
+        types_ = parsed->types;
+    }
+
     // pg_class
-    {
+    if (!reusable) {
         auto in = openRelationImage("class");
         std::string line;
         while (readCatalogLine(in, line)) {
@@ -4497,7 +4558,7 @@ void CatalogManager::loadAllLocked() {
     }
 
     // pg_attribute
-    {
+    if (!reusable) {
         auto in = openRelationImage("attribute");
         std::string line;
         while (readCatalogLine(in, line)) {
@@ -4566,7 +4627,7 @@ void CatalogManager::loadAllLocked() {
     }
 
     // pg_type
-    {
+    if (!reusable) {
         auto in = openRelationImage("type");
         std::string line;
         while (readCatalogLine(in, line)) {
@@ -4962,7 +5023,11 @@ void CatalogManager::loadAllLocked() {
     // Mutable catalogs compare their rows with the loaded image before they
     // can publish. ReadOnlyTag readers never take the publication path.
     CatalogImageSet images;
-    if (oidGen_) images = serializeAllLocked();
+    if (oidGen_) {
+        persistence_->reuse.loadingParsedDeclarations = reusable;
+        images = serializeAllLocked();
+        persistence_->reuse.loadingParsedDeclarations = false;
+    }
     auto observed = inspectImages();
     if (before != observed)
         throw DbError("58030", "catalog image changed while loading");
@@ -4988,6 +5053,30 @@ void CatalogManager::loadAllLocked() {
         for (const auto& entry : primaryKeys_) largest = std::max(largest, entry.second.oid);
         if (largest >= oidGen_->peekNext())
             oidGen_->advanceToAtLeast(largest == std::numeric_limits<Oid>::max() ? largest : largest + 1);
+        if (!reusable && std::locale() == std::locale::classic()) {
+            // Keep at most one small generation per live directory. Cold
+            // read-only opens never populate this cache. Exclude very large
+            // schemas so a writer need not retain a second copy indefinitely.
+            constexpr size_t limit = 2 * 1024 * 1024;
+            size_t size = classes_.size() * sizeof(PgClassRow) +
+                attributes_.size() * sizeof(PgAttributeRow) + types_.size() * sizeof(PgTypeRow);
+            auto next = std::make_unique<CatalogPublicationState::ParsedDeclarations>();
+            for (const char* name : {"class", "attribute", "type"}) {
+                const auto& generation = observed.at(name);
+                const auto& image = images.files.at(name);
+                size += image.bytes().size();
+                if (!generation.exists || size > limit) break;
+                next->files.emplace(name, CatalogPublicationState::Receipt{generation, image});
+            }
+            if (next->files.size() == 3) {
+                next->relations = classes_;
+                next->attributes = attributes_;
+                next->types = types_;
+                parsed = std::move(next);
+            } else {
+                parsed.reset();
+            }
+        }
         persistence_->baseline = std::move(images.files);
         persistence_->observed = std::move(observed);
         persistence_->reuse.descriptions.save();
