@@ -5956,9 +5956,10 @@ static bool usesBoundCalendarComparison(const dbms::SelectStmt& select, const st
         select.fromClause->type == dbms::FromItem::Type::Table && needsTypedComparison(select.whereClause.get(), true));
 }
 
-// Keep EXPLAIN and execution on the same bound path for candidate key
-// unions. The planner must still prove source identity, types and bounds.
-static bool hasIntegerRangeAlternatives(const dbms::Expr* expression) {
+// Keep EXPLAIN and execution on the same bound path for key ranges
+// and unions. This is only a prefilter. The planner must prove source
+// identity, integer types and the complete predicate after binding.
+static bool hasPrimaryRangeCandidate(const dbms::Expr* expression, const dbms::TableSchema& schema) {
     if (!expression || expression->preparedSubquery) return false;
     if (const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(expression)) {
         if (binary->op == "OR") return true;
@@ -5966,11 +5967,21 @@ static bool hasIntegerRangeAlternatives(const dbms::Expr* expression) {
             const auto* list = dynamic_cast<const dbms::RowExpr*>(binary->right.get());
             return list && !list->constructor && !list->preparedSubquery;
         }
-        return binary->op == "AND" && (hasIntegerRangeAlternatives(binary->left.get()) ||
-                                       hasIntegerRangeAlternatives(binary->right.get()));
+        if (binary->op == "AND")
+            return hasPrimaryRangeCandidate(binary->left.get(), schema) ||
+                   hasPrimaryRangeCandidate(binary->right.get(), schema);
+        if (binary->op != "<" && binary->op != "<=" && binary->op != ">" && binary->op != ">=")
+            return false;
+        const auto key = [&](const dbms::Expr* operand) {
+            const auto* column = dynamic_cast<const dbms::ColumnRefExpr*>(operand);
+            return column && any_of(schema.cols.begin(), schema.cols.end(), [&](const auto& field) {
+                return field.isPrimaryKey && field.dataName == column->column;
+            });
+        };
+        return key(binary->left.get()) || key(binary->right.get());
     }
     const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(expression);
-    return call && call->schema.empty() && call->funcName == "NOT BETWEEN";
+    return call && dbms::betweenSyntax(*call).has_value();
 }
 
 static bool explainNeedsTypedPlan(const dbms::SelectStmt& select) {
@@ -6252,7 +6263,7 @@ static bool handleExplain(const string& sql, Session& s) {
             const auto schema = g_engine.getTableSchema(s.currentDB, physical);
             return dbms::QueryPlanner::usesDeclaredFilterCollations(*select, schema) ||
                 dbms::mayUseIntegerSecondaryKeys(g_engine, s.currentDB, *prepared, *select, schema) ||
-                (schema.hasPrimaryKey() && hasIntegerRangeAlternatives(select->whereClause.get()) &&
+                (schema.hasPrimaryKey() && hasPrimaryRangeCandidate(select->whereClause.get(), schema) &&
                  dbms::QueryPlanner::mayUseIntegerPrimaryRangeAlternatives(
                      g_engine, s.currentDB, *prepared, *select, schema));
         };
@@ -21396,7 +21407,7 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
     vector<string> descendants;
     bool typedSortDemand = false;
     bool declaredPredicateCollations = false;
-    bool possibleRangeAlternatives = false;
+    bool possiblePrimaryRange = false;
     bool possibleSecondaryKeys = false;
     bool storedCastProjection = false;
     if (candidate->fromClause) {
@@ -21479,15 +21490,15 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
                     [&](const auto& item) { return storedCast(storedCast, item.expr.get()); });
             typedSortDemand = ordinaryTypedSortDemand(*candidate, schema);
             declaredPredicateCollations = dbms::QueryPlanner::usesDeclaredFilterCollations(*candidate, schema);
-            possibleRangeAlternatives = schema.hasPrimaryKey() &&
-                hasIntegerRangeAlternatives(candidate->whereClause.get());
+            possiblePrimaryRange = schema.hasPrimaryKey() &&
+                hasPrimaryRangeCandidate(candidate->whereClause.get(), schema);
             if (dbms::secondaryKeyQueryCandidate(*candidate)) {
                 const auto indexes = g_engine.getIndexMetadata(session.currentDB, physical);
                 possibleSecondaryKeys = any_of(indexes.begin(), indexes.end(), [](const auto& index) {
                     return !index.isExpression && index.whereCondition.empty();
                 });
             }
-            if (!possibleArray && !typedSortDemand && !declaredPredicateCollations && !possibleRangeAlternatives &&
+            if (!possibleArray && !typedSortDemand && !declaredPredicateCollations && !possiblePrimaryRange &&
                 !possibleSecondaryKeys && !storedCastProjection &&
                 none_of(schema.cols.begin(), schema.cols.end(),
                         [](const dbms::Column& column) { return column.isArray; })) return false;
@@ -21519,7 +21530,7 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
         if (!dbms::QueryPlanner::usesDeclaredFilterCollations(*select, schema) &&
             !(possibleSecondaryKeys && dbms::mayUseIntegerSecondaryKeys(
                 g_engine, session.currentDB, prepared, *select, schema)) &&
-            !(possibleRangeAlternatives && dbms::QueryPlanner::mayUseIntegerPrimaryRangeAlternatives(
+            !(possiblePrimaryRange && dbms::QueryPlanner::mayUseIntegerPrimaryRangeAlternatives(
                 g_engine, session.currentDB, prepared, *select, schema))) return false;
     }
     // Preserve column grants on precisely the bound source cells used by

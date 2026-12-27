@@ -5,6 +5,7 @@ import random
 import struct
 
 from compat.numeric_type_review import Review
+from incoming_foreign_key_lock_protocol_e2e_test import peer_socket
 from integer_parameter_cast_index_protocol_e2e_test import scan_counts
 from session_setting_functions_protocol_e2e_test import Wire, runner
 
@@ -44,6 +45,27 @@ def check_width(w, local, keyword, typename, oid, encoding):
             else:
                 assert delta[0] == 1 and delta[2:] == (0, 0), (sql, delta)
 
+    # The compact receiver used to scan every row for ordinary comparisons
+    # while EXPLAIN could report an index for an equivalent BETWEEN.
+    check("k >= 437 AND k < 447", list(range(437, 447)), limit=None, order="ASC")
+    check("447 > k AND 437 <= k", list(range(446, 436, -1)), limit=None)
+    check("k BETWEEN 437 AND 446", list(range(437, 447)), limit=None, order="ASC")
+    check("k > 508", [511, 510, 509], limit=None)
+    check("510 <= k", [511, 510], limit=None)
+    check("k < 5 AND k >= 5", [], limit=None)
+    check("k > 498 AND k <= 503 AND k >= 502", [503, 502], limit=None)
+    check("k > 498 AND k <= 503 AND n IS NOT NULL", [503, 502, 501, 500, 499], limit=None)
+    check("k > 498 AND k <= 503 AND n <> 501", [503, 502, 500, 499], limit=None, indexed=False)
+    # A range spanning most heap pages must keep all qualifying rows on fallback.
+    check("k < 500", list(range(499, -513, -1)), limit=None, indexed=False)
+    before = scan_counts(w, table) if local else None
+    sql = f"SELECT n FROM {table} WHERE k >= 504 AND k < 508"
+    rows, state, _, _, tag = runner.decode_wire_result(w.send_statements(sql))
+    assert state is None and tag == "SELECT 4" and sorted(rows) == [[str(i)] for i in range(504, 508)], rows
+    if local:
+        delta = tuple(a - b for a, b in zip(scan_counts(w, table), before))
+        assert delta == (0, 0, 1, 4), (sql, delta)
+
     check(f"k >= 504::{keyword}", [511, 510])
     check(f"""'-9'::"pg_catalog"."{typename}" < k""", [-7, -6], order="ASC", offset=1)
     check(f"k BETWEEN '-4'::{keyword} AND 0::{keyword}", [-1, -2], offset=1)
@@ -61,6 +83,10 @@ def check_width(w, local, keyword, typename, oid, encoding):
     # EXPLAIN has a separate entry point. Without LIMIT it used to run a
     # different plan from the ordinary IN query even with the same data.
     for clause, node_type, count in (
+            ("k >= 437 AND k < 447 ORDER BY k", "IntegerPrimaryKeyRange", 10),
+            ("447 > k AND 437 <= k ORDER BY k DESC", "IntegerPrimaryKeyRange", 10),
+            ("k BETWEEN 437 AND 446 ORDER BY k", "IntegerPrimaryKeyRange", 10),
+            ("k > 508", "IntegerPrimaryKeyRange", 3),
             ("k IN (6,8,9,8,NULL) ORDER BY k", "IntegerPrimaryKeyRange", 3),
             (f"k IN (6::{keyword}, NULL::{keyword}, 9::{keyword}) ORDER BY k DESC LIMIT 2",
              "IntegerPrimaryKeyPage", 2)):
@@ -83,6 +109,8 @@ def check_width(w, local, keyword, typename, oid, encoding):
             pending.extend(node["children"])
         assert len(scans) == 1, plan
         assert int(scans[0]["indexEntries"]) == int(scans[0]["heapRowsFetched"]) == count, scans
+        if node_type == "IntegerPrimaryKeyRange":
+            assert scans[0]["rows"] == count, scans
 
     for template, samples in (
             (f"k BETWEEN $1::{keyword} AND $2::pg_catalog.{typename}",
@@ -97,7 +125,19 @@ def check_width(w, local, keyword, typename, oid, encoding):
                 check(template, keys, inputs=inputs, fmt=fmt)
         messages = w.exchange(w.packet(b"C", b"Spage\0") + w.packet(b"S"))
         assert messages == [(b"3", b""), (b"Z", b"I")], messages
+    # One Parse, multiple text and binary Binds. A prior execution's
+    # bounds and scan counts must not leak into the next portal.
+    template = "k >= $1 AND k < $2"
+    sql = f"SELECT n FROM {table} WHERE {template} ORDER BY k DESC"
+    frames = w.exchange(w.parse(sql, b"page", (oid, oid)) + w.packet(b"S"))
+    assert frames == [(b"1", b""), (b"Z", b"I")], (sql, frames)
+    for fmt in (0, 1):
+        for a, b in [(437, 447), (-4, 2), (5, 5), (8, 10)]:
+            check(template, list(range(b - 1, a - 1, -1)), limit=None, inputs=(a, b), fmt=fmt)
+    messages = w.exchange(w.packet(b"C", b"Spage\0") + w.packet(b"S"))
+    assert messages == [(b"3", b""), (b"Z", b"I")], messages
     w.command("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
+    check("k >= 509 AND k < 512", [511, 510, 509], limit=None, indexed=False, ready=b"T")
     check(f"k IN (6::{keyword}, 9::{keyword})", [9, 6], indexed=False, ready=b"T")
     w.command("ROLLBACK", "ROLLBACK")
 
@@ -147,6 +187,69 @@ def check_bigint_edges(w):
         w.query(sql, rows=rows, fields=[("k", 20)], tag=f"SELECT {len(rows)}")
 
 
+def check_range_estimates(w):
+    w.command("CREATE TABLE spaced(k bigint PRIMARY KEY, n integer)", "CREATE TABLE")
+    # Keep the initial insert below the default auto_analyze threshold (50).
+    w.command("INSERT INTO spaced SELECT i*10,i FROM generate_series(1,40) AS g(i)", "INSERT 0 40")
+
+    def estimate(clause, expected):
+        sql = f"EXPLAIN (FORMAT JSON) SELECT n FROM spaced WHERE {clause} ORDER BY k"
+        rows, state, message, _, tag = runner.decode_wire_result(w.send_statements(sql))
+        assert state is None and tag == "EXPLAIN", (sql, state, message)
+        plan = json.loads(rows[0][0])["plan"]
+        assert plan["rows"] == expected, (sql, plan)
+
+    # EXPLAIN without execution can cap a unique range even before ANALYZE.
+    before = scan_counts(w, "spaced")
+    bounds = "k >= 100 AND k < 120"
+    estimate(bounds, 20)
+    estimate("k > 9223372036854775804", 3)
+    estimate("k < '-9223372036854775805'::bigint", 3)
+    estimate("k < 5 AND k >= 5", 1)
+    estimate("(k BETWEEN 101 AND 110) OR (k BETWEEN 108 AND 115)", 15)
+    assert scan_counts(w, "spaced") == before
+    w.command("ANALYZE spaced", "ANALYZE")
+    estimate(bounds, 2)
+    sql = f"EXPLAIN ANALYZE SELECT n FROM spaced WHERE {bounds} ORDER BY k"
+    rows, state, message, _, tag = runner.decode_wire_result(w.send_statements(sql))
+    assert state is None and tag == "EXPLAIN", (sql, state, message)
+    line, = (row[0] for row in rows if "IntegerPrimaryKeyRange" in row[0])
+    assert line.split().count("rows=2") == 2, line
+
+
+def check_snapshot(review, w):
+    w.command("CREATE TABLE bounded_keys(k integer PRIMARY KEY, qty integer)", "CREATE TABLE")
+    w.command("INSERT INTO bounded_keys SELECT i,i FROM generate_series(1,4096) AS g(i)", "INSERT 0 4096")
+
+    def fetch(lo, hi, keys, *, indexed, ready=b"I"):
+        before = scan_counts(w, "bounded_keys") if review.server else None
+        sql = f"SELECT k FROM bounded_keys WHERE k >= {lo} AND k < {hi} ORDER BY k"
+        w.query(sql, rows=[(str(k),) for k in keys], fields=[("k", 23)],
+                tag=f"SELECT {len(keys)}", ready=ready)
+        if before is not None:
+            delta = tuple(a - b for a, b in zip(scan_counts(w, "bounded_keys"), before))
+            if indexed:
+                assert delta == (0, 0, 1, len(keys)), (sql, delta)
+            else:
+                assert delta[0] == 1 and delta[2:] == (0, 0), (sql, delta)
+
+    # The current tree no longer contains 442. An older snapshot must
+    # still return it and must not see the peer's new key instead.
+    with peer_socket(review) as sock:
+        peer = Wire(review.client, sock)
+        w.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
+        w.query("SELECT qty FROM bounded_keys WHERE k=442", rows=[("442",)], ready=b"T")
+        peer.command("UPDATE bounded_keys SET k=5002 WHERE k=442", "UPDATE 1")
+        fetch(440, 444, [440, 441, 442, 443], indexed=False, ready=b"T")
+        fetch(5000, 5004, [], indexed=False, ready=b"T")
+        w.command("COMMIT", "COMMIT")
+    fetch(440, 444, [440, 441, 443], indexed=True)
+    fetch(5000, 5004, [5002], indexed=True)
+    w.command("SET work_mem='64kB'", "SET")
+    fetch(501, 1301, range(501, 1301), indexed=False)
+    w.command("RESET work_mem", "RESET")
+
+
 def main():
     review = Review("integer_cast_range")
     try:
@@ -155,6 +258,22 @@ def main():
                      ("bigint", "int8", 20, "!q")):
             check_width(w, review.server is not None, *args)
         check_bigint_edges(w)
+        check_snapshot(review, w)
+        if review.server:
+            check_range_estimates(w)
+        w.command("CREATE ROLE range_reader", "CREATE ROLE")
+        w.command("GRANT SELECT(n) ON range_int4 TO range_reader", "GRANT")
+        w.command("SET ROLE range_reader", "SET")
+        protected = "SELECT n FROM range_int4 WHERE k >= 437 AND k < 447 ORDER BY k"
+        w.query(protected, state="42501", tag=None)
+        w.command("RESET ROLE", "RESET")
+        w.command("GRANT SELECT(k) ON range_int4 TO range_reader", "GRANT")
+        w.command("CREATE POLICY narrow ON range_int4 FOR SELECT TO range_reader USING (k=442)", "CREATE POLICY")
+        w.command("ALTER TABLE range_int4 ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+        w.command("SET ROLE range_reader", "SET")
+        w.query(protected, rows=[("442",)], fields=[("n", 23)])
+        w.command("RESET ROLE", "RESET")
+        w.command("ALTER TABLE range_int4 DISABLE ROW LEVEL SECURITY", "ALTER TABLE")
         w.command("CREATE SCHEMA range_shadow", "CREATE SCHEMA")
         w.command("CREATE DOMAIN range_shadow.int4 AS integer CHECK (VALUE < 0)", "CREATE DOMAIN")
         w.command("SET search_path=range_shadow,public,pg_catalog", "SET")
@@ -179,6 +298,8 @@ def main():
         else:
             w.command("ROLLBACK", "ROLLBACK")
         w.query("SELECT n FROM range_int4 WHERE k BETWEEN 4::integer AND 6::integer ORDER BY k LIMIT 3",
+                rows=[("104",), ("5",), ("106",)], tag="SELECT 3", fields=[("n", 23)])
+        w.query("SELECT n FROM range_int4 WHERE k >= 4 AND k < 7 ORDER BY k",
                 rows=[("104",), ("5",), ("106",)], tag="SELECT 3", fields=[("n", 23)])
     finally:
         review.close()

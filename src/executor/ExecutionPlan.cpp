@@ -7098,8 +7098,10 @@ static std::optional<std::pair<size_t, IntegerPageBounds>> completeIntegerPrimar
 
 bool QueryPlanner::mayUseIntegerPrimaryRangeAlternatives(StorageEngine& engine, const std::string& database,
         const PreparedQuery& query, const SelectStmt& select, const TableSchema& schema) {
-    const auto range = completeIntegerPrimaryRange(engine, database, query, select, schema);
-    if (range && (range->second.hasDisjunction || !range->second.disjointRanges().empty())) return true;
+    // A single interval expressed with <, <=, > or >= is as eligible
+    // as a union. The complete-range reader checks the page budget and
+    // snapshot at open, then falls back to the original filtered scan.
+    if (completeIntegerPrimaryRange(engine, database, query, select, schema)) return true;
 
     // The compact OR executor can combine alternative scans and sort an
     // integer key as display text. Keep the bound sort even when an OR arm
@@ -7176,6 +7178,7 @@ public:
     void setEstimate(std::optional<CostEstimate> estimate) { estimate_ = estimate; }
     const std::optional<CostEstimate>& estimate() const { return estimate_; }
     bool completePrimaryRange() const { return completeRange_; }
+    double estimatedPrimaryRangeRows(double fallbackRows) const;
     bool hasIndexRows() const { return page_.has_value(); }
     const std::vector<bool>& storedNulls() const { return lastNulls_; }
     std::optional<PreparedIntegerKeyOrder> openedKeyOrder() const {
@@ -9510,6 +9513,35 @@ static std::optional<double> integerRangeFraction(const Column& field,
             if (!endpoint) return {};
             return endpoint->value;
         });
+}
+
+double IntegerKeyReadOp::estimatedPrimaryRangeRows(double fallbackRows) const {
+    const auto field = storedIntegerField(schema_, keyColumn_);
+    if (!field || !bounds_.bounded()) return fallbackRows;
+
+    // EXPLAIN only. A unique key contributes at most one row per integer,
+    // even when no statistics exist. applyRanges already merged overlaps.
+    auto intervals = bounds_.disjointRanges();
+    if (intervals.empty()) {
+        const auto [first, last] = storedIntegerLimits(field->width);
+        const auto low = std::max(first, bounds_.lower.value_or(first));
+        const auto high = std::min(last, bounds_.upper.value_or(last));
+        if (low > high) return 0;
+        intervals.emplace_back(low, high);
+    }
+    double capacity = 0;
+    for (const auto& [low, high] : intervals) {
+        // Subtract before conversion to preserve short spans near INT64_MAX.
+        capacity += static_cast<double>(static_cast<uint64_t>(high) - static_cast<uint64_t>(low)) + 1;
+    }
+    double rows = std::min({fallbackRows, capacity, static_cast<double>(count_)});
+    const auto& column = schema_.cols[keyColumn_];
+    const auto stats = engine_->getAnalyzedColumnStatistics(database_, schema_.tablename, column.dataName);
+    if (stats && stats->totalRows > 0) {
+        if (const auto fraction = integerRangeFraction(column, *stats, intervals))
+            rows = std::min(rows, *fraction * stats->totalRows);
+    }
+    return rows;
 }
 
 static std::optional<CostEstimate> integerScanCost(double rows, size_t seeks) {
@@ -19988,11 +20020,17 @@ OpPtr QueryPlanner::buildJoinPlan(StorageEngine* engine, const std::string& dbna
 // ========================================================================
 
 static void estimatePreparedNode(const Operator* op, CostEstimate& est) {
-    if (const auto* scan = dynamic_cast<const IntegerKeyReadOp*>(op); scan && scan->estimate()) {
-        // Its child describes the heap fallback, not an additional scan.
-        est = *scan->estimate();
-        est.rows = std::max(1.0, std::round(est.rows));
-        return;
+    if (const auto* scan = dynamic_cast<const IntegerKeyReadOp*>(op)) {
+        if (scan->estimate()) {
+            // Its child describes the heap fallback, not an additional scan.
+            est = *scan->estimate();
+            est.rows = std::max(1.0, std::round(est.rows));
+            return;
+        }
+        if (scan->completePrimaryRange()) {
+            // The reader can still fall back at open, so retain the heap cost.
+            est.rows = std::max(1.0, std::round(scan->estimatedPrimaryRangeRows(est.rows)));
+        }
     }
     est.cost += est.rows * 0.1;
     if (dynamic_cast<const PreparedStoredAggregateOp*>(op)) est.rows = 1;
