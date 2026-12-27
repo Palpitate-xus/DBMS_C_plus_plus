@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="forward-rows-20261227"></a>
+
+## 2026-12-27 · 何时需要保存输入行
+
+[PostgreSQL 的执行计划示例](https://www.postgresql.org/docs/18/using-explain.html)展示了如何让嵌套循环反复读取已保存的内表。其 [18.6 版计划生成代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/optimizer/plan/createplan.c)在排序等场合使用 `CP_SMALL_TLIST`，尽量减少需要保存的列。[SQLite 的子查询协程](https://www.sqlite.org/optoverview.html#subquery_co_routines)可以逐行交付结果。[DuckDB 的排序实现](https://duckdb.org/2025/09/24/sorting-again)在结果列都能从排序键恢复时省去额外数据。
+
+本库 `3eb12871` 在[读取表](../src/main.cpp)时区分向前读取和反复读取。普通查询可以直接扫描表，执行计划也可能通过逻辑表输入读取它。两条路径在[执行排序](../src/executor/ExecutionPlan.cpp)时都保留已经算好的结果值，避免从排序键反推列值。测试中的连接从内表扫描了 5 行，随后从缓存读出至少 25 行。连接输入仍可能全部留在内存里。
+
+按主键升序读 9,000 行时，本库仍扫描整张表并排序。PostgreSQL 18.6 在同一测试中选择 `Index Only Scan`，计划也记录了 9,000 次 `Heap Fetches`。减少排序数据能节约空间，扫描和传输结果的成本仍在。[性能对照](performance-report-2026-10-30.md#forward-rows-20261227)
+
 <a id="ordered-batches-20261227"></a>
 
 ## 2026-12-27 · 有序数据如何减少排序开销

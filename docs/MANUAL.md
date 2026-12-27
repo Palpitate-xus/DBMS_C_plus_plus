@@ -726,6 +726,25 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="forward-rows-20261227"></a>
+
+## 查看排序是否保留了整行
+
+假设每条消息有 640 字节正文，列表只显示编号。可以在空库里执行下面的语句，查看排序是否需要临时文件。
+
+```sql
+CREATE TABLE messages(id integer PRIMARY KEY, body text);
+INSERT INTO messages SELECT i, repeat('x',640) FROM generate_series(0,2047) AS g(i);
+SET work_mem='4MB';
+EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+SELECT id FROM messages WHERE id < 1900 ORDER BY id;
+RESET work_mem;
+```
+
+在本次测试中，`Table Input` 的 `retainedInputRows` 为 `0`，表示这个步骤没有留下读过的行。`TypedSort` 的 `sortPayload` 为 `keys and output`，表示它只保存排序键、结果列和排序需要的信息。`sortMethod` 为 `memory`，表示排序在内存中完成。
+
+如果查询还要显示正文，执行器可能需要保留原始行。看到 `external merge` 表示排序用到了临时文件。`work_mem` 限制单个排序步骤可用的工作内存，整个数据库进程还会占用其他内存。[测试结果](performance-report-2026-10-30.md#forward-rows-20261227)
+
 <a id="ordered-batches-20261227"></a>
 
 ## 查看查询是否省去了重复排序
