@@ -217,10 +217,10 @@ def check_range_estimates(w):
     assert line.split().count("rows=2") == 2, line
 
 
-def check_forward_portals(w):
+def check_forward_portals(w, order):
     # Interleave two suspended portals over the same statement. Neither
     # cursor can borrow a previous input row from the other after resume.
-    sql = "SELECT k FROM range_int8 WHERE k < $1 ORDER BY k"
+    sql = "SELECT k FROM range_int8 WHERE k < $1 ORDER BY " + order
     w.command("BEGIN", "BEGIN", b"T")
     w.command("SET LOCAL work_mem='64kB'", "SET", b"T")
     packets = w.parse(sql, b"forward", (20,))
@@ -281,6 +281,25 @@ def check_forward_payload(w, local):
     if local:
         sort, = [n for n in explain(sql) if n["nodeType"] == "TypedSort"]
         assert sort["sortMethod"] == "external merge" and sort["sortPayload"] == "keys and output", sort
+        assert sort.get("sortValuesPerRow") == "2", sort
+
+    # The hidden key and repeated output reference occupy two slots.
+    # Compare both memory and external merge, including tied NULLs.
+    for budget, method in (("4MB", "memory"), ("64kB", "external merge")):
+        w.command(f"SET work_mem='{budget}'", "SET")
+        sql = "SELECT k AS v" + base + " ORDER BY n NULLS LAST, v, v DESC"
+        w.query(sql, rows=[(str(i),) for i in keys], fields=[("v", 23)], tag="SELECT 1900")
+        if local:
+            sort, = [n for n in explain(sql) if n["nodeType"] == "TypedSort"]
+            assert sort["sortMethod"] == method and sort["sortValuesPerRow"] == "2", sort
+        sql = ("SELECT n, k % 3 AS v" + base +
+               " ORDER BY n DESC NULLS FIRST, v OFFSET 20 FETCH NEXT 50 ROWS WITH TIES")
+        values = [(str(i % 37) if i % 5 else None, str(i % 3))
+                  for i in sorted(keys, key=lambda i: (i % 5 != 0, -(i % 37) if i % 5 else 0, i % 3))]
+        end = 70
+        while end < len(values) and values[end] == values[end - 1]:
+            end += 1
+        w.query(sql, rows=values[20:end], tag=f"SELECT {end - 20}")
 
     # The selected value doubles as the key. Include ties across the
     # page boundary, with NULLs sorted at either end of the merged runs.
@@ -364,7 +383,8 @@ def check_range_sort(w, local, *, after_restart=False):
         # The smaller representation now keeps all 1,024 keys in memory.
         # Exercise real external merges and suspended portals with 4,096.
         w.command("INSERT INTO range_int8 SELECT i,i FROM generate_series(512,3583) AS g(i)", "INSERT 0 3072")
-        check_forward_portals(w)
+        check_forward_portals(w, "k")
+        check_forward_portals(w, "n, k DESC, k")
         w.command("SET work_mem='16MB'", "SET")
         check(False, -512, "memory", "orderedBatches")
         check(True, -512, "memory", "reversedBatches")
@@ -377,6 +397,8 @@ def check_range_sort(w, local, *, after_restart=False):
         w.command("SET work_mem='64kB'", "SET")
     check(False, -513, "external merge", "joinedBatches")
     check(True, -513, "external merge", "reversedBatches")
+    w.query("SELECT k,n FROM range_int8 WHERE k < 3584 ORDER BY n DESC,k",
+            rows=[(str(i), str(i)) for i in range(3583, -514, -1)], tag="SELECT 4097")
     w.command("RESET work_mem", "RESET")
 
 

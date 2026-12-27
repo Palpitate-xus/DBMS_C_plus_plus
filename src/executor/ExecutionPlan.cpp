@@ -2902,49 +2902,85 @@ class PreparedSortOp final : public Operator {
     using Row=TypedSortRow;
     struct Less {PreparedSortOp* owner;bool operator()(const Row& a,const Row& b) const {return owner->less(a,b);}};
     using Runs=sort_detail::BoundedRuns<Row,TypedSortRowCodec,Less>;
-    // When the only output is also the only key, sort one owning datum.
-    // A canonical signed integer needs no separate text or metadata. Keep
-    // the exact ExprValue for NULL, noncanonical spellings and other types.
-    struct Datum {
-        uint64_t ordinal;
+    // Bound references to the same output or prior ORDER BY key share a
+    // slot. Evaluate the original target sites first, then the hidden keys.
+    struct Slot {
+        Expr* expression;
+        size_t target;
+        std::string type;
+        bool key = false;
+    };
+    std::vector<Slot> slots_;
+    std::vector<size_t> keySlots_;
+    struct Cell {
         std::optional<int64_t> integer;
         std::unique_ptr<ExprValue> value;
+        bool isNull() const { return value ? value->isNull : !integer; }
+        ExprValue restore(const std::string& type) const {
+            return integer ? ExprValue(type, std::to_string(*integer)) : ExprValue(type, "", true);
+        }
+    };
+    // Keep the common single-value case allocation-free for plain integers.
+    struct DatumRow {
+        uint64_t ordinal = 0;
+        Cell first;
+        std::unique_ptr<Cell[]> rest;
+        explicit DatumRow(size_t width = 1) {
+            if (width > 1) rest = std::make_unique<Cell[]>(width - 1);
+        }
+        Cell& operator[](size_t i) { return i ? rest[i - 1] : first; }
+        const Cell& operator[](size_t i) const { return i ? rest[i - 1] : first; }
     };
     struct DatumCodec {
-        const std::string& type;
-        size_t bytes(const Datum& row) const {
-            return row.value ? typed_sort_detail::addBytes(sizeof(row),
-                typed_sort_detail::valueBytes(*row.value)) : sizeof(row);
+        const std::vector<Slot>& slots;
+        size_t bytes(const DatumRow& row) const {
+            using namespace typed_sort_detail;
+            size_t total = addBytes(sizeof(row), multiplyBytes(slots.size() - 1, sizeof(Cell)));
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (row[i].value) total = addBytes(total, valueBytes(*row[i].value));
+            return total;
         }
-        void write(sort_detail::Writer& writer, const Datum& row) const {
+        enum class Tag : uint8_t { Integer, Full, Null };
+        void write(sort_detail::Writer& writer, const DatumRow& row) const {
             writer.scalar(row.ordinal);
-            writer.scalar(uint8_t(row.value != nullptr));
-            if (row.value) typed_sort_detail::writeValue(writer, *row.value);
-            else writer.scalar(*row.integer);
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const auto& cell = row[i];
+                writer.scalar(cell.value ? Tag::Full : cell.integer ? Tag::Integer : Tag::Null);
+                if (cell.value) typed_sort_detail::writeValue(writer, *cell.value);
+                else if (cell.integer) writer.scalar(*cell.integer);
+            }
         }
-        Datum read(sort_detail::Reader& reader) const {
-            Datum row{reader.scalar<uint64_t>(), {}, {}};
-            const auto tag = reader.scalar<uint8_t>();
-            if (tag == 1) {
-                row.value = std::make_unique<ExprValue>(typed_sort_detail::readValue(reader));
-                row.integer = fixedSortKey(*row.value);
-            } else if (tag == 0 && isSignedIntegerOrderType(type)) {
-                const auto integer = reader.scalar<int64_t>();
-                if ((type == "smallint" && (integer < INT16_MIN || integer > INT16_MAX)) ||
-                    (type == "integer" && (integer < INT32_MIN || integer > INT32_MAX)))
-                    typed_sort_detail::invalid("integer datum range");
-                row.integer = integer;
-            } else typed_sort_detail::invalid("sort datum tag");
+        DatumRow read(sort_detail::Reader& reader) const {
+            const auto ordinal = reader.scalar<uint64_t>();
+            if (slots.size() > reader.remaining()) typed_sort_detail::invalid("sort datum count");
+            DatumRow row(slots.size());
+            row.ordinal = ordinal;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                auto& cell = row[i];
+                const auto& type = slots[i].type;
+                const auto tag = reader.scalar<Tag>();
+                if (tag == Tag::Full) {
+                    cell.value = std::make_unique<ExprValue>(typed_sort_detail::readValue(reader));
+                    if (slots[i].key) cell.integer = fixedSortKey(*cell.value);
+                } else if (tag == Tag::Integer && isSignedIntegerOrderType(type)) {
+                    const auto integer = reader.scalar<int64_t>();
+                    if ((type == "smallint" && (integer < INT16_MIN || integer > INT16_MAX)) ||
+                        (type == "integer" && (integer < INT32_MIN || integer > INT32_MAX)))
+                        typed_sort_detail::invalid("integer datum range");
+                    cell.integer = integer;
+                } else if (tag != Tag::Null || !isSignedIntegerOrderType(type)) {
+                    typed_sort_detail::invalid("sort datum tag");
+                }
+            }
             return row;
         }
     };
     struct DatumLess {
         PreparedSortOp* owner;
-        bool operator()(const Datum& a, const Datum& b) const { return owner->less(a, b); }
+        bool operator()(const DatumRow& a, const DatumRow& b) const { return owner->less(a, b); }
     };
-    using DatumRuns = sort_detail::BoundedRuns<Datum, DatumCodec, DatumLess>;
+    using DatumRuns = sort_detail::BoundedRuns<DatumRow, DatumCodec, DatumLess>;
     std::unique_ptr<DatumRuns> datums_;
-    bool singleDatum_ = false;
     OpPtr child_;
     std::shared_ptr<PreparedSelectState> state_;
     std::vector<Row> rows_; // Existing implicit aggregate/HAVING path only.
@@ -2979,47 +3015,108 @@ class PreparedSortOp final : public Operator {
         }
         return (budgeted_ || bound_) && left.ordinal<right.ordinal;
     }
-    Datum datum(ExprValue value, uint64_t ordinal) const {
-        compound_value_detail::retainStoredRecordArrayKey(value);
-        Datum row{ordinal, fixedSortKey(value), {}};
-        if (!row.integer || !isSignedIntegerOrderType(value.typeName) ||
-            value.typeName != state_->output.front().type || !value.collation.empty() ||
-            value.collationUsesSystemLocale || value.objectOid || !value.elementOids.empty() ||
-            value.recordFields || value.compound || value.value != std::to_string(*row.integer))
-            row.value = std::make_unique<ExprValue>(std::move(value));
+    void prepareSlots() {
+        slots_.clear();
+        keySlots_.clear();
+        if (!outputsOnly_ || state_->distinctOnKeys || !enumRanks_.empty() ||
+            !patternComparisons_.empty()) return;
+        constexpr auto absent = PreparedSelectState::noTarget;
+        std::vector<size_t> targets(state_->targets.size(), absent);
+        for (size_t i = 0; i < targets.size(); ++i) {
+            if (state_->targetOwners[i] != i) continue;
+            targets[i] = slots_.size();
+            slots_.push_back({state_->targets[i], i, state_->output.at(i).type});
+        }
+        for (const auto& key : state_->keys) {
+            size_t index;
+            if (key.priorKey != absent) {
+                index = keySlots_.at(key.priorKey);
+            } else if (key.target != absent) {
+                index = targets.at(state_->targetOwners.at(key.target));
+            } else {
+                std::string type;
+                if (const auto* ref = dynamic_cast<const ColumnRefExpr*>(key.expression); ref && ref->binding)
+                    type = ExprHelper::canonicalResultTypeName(ref->binding->declaredType);
+                index = slots_.size();
+                slots_.push_back({key.expression, absent, std::move(type)});
+            }
+            slots_.at(index).key = true;
+            keySlots_.push_back(index);
+        }
+    }
+    DatumRow datumRow(const RowContext& context, uint64_t ordinal) const {
+        DatumRow row(slots_.size());
+        row.ordinal = ordinal;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const auto& slot = slots_[i];
+            auto value = state_->evaluate(slot.expression, context);
+            // Integer compression is lossless only for canonical values
+            // without independent metadata. Other cells keep the full datum.
+            if (isSignedIntegerOrderType(slot.type) && value.typeName == slot.type &&
+                value.collation.empty() && !value.collationUsesSystemLocale && !value.objectOid &&
+                value.elementOids.empty() && !value.recordFields && !value.compound) {
+                if (value.isNull && value.value.empty()) continue;
+                const auto integer = integerSortKey(value);
+                if (integer && value.value == std::to_string(*integer)) {
+                    row[i].integer = integer;
+                    continue;
+                }
+            }
+            row[i].value = std::make_unique<ExprValue>(std::move(value));
+        }
+        // Decode comparison keys after evaluation, in SQL key order.
+        for (size_t i = 0; i < keySlots_.size(); ++i) {
+            auto& cell = row[keySlots_[i]];
+            if (!cell.value || state_->keys[i].priorKey != PreparedSelectState::noTarget) continue;
+            compound_value_detail::retainStoredRecordArrayKey(*cell.value);
+            cell.integer = fixedSortKey(*cell.value);
+        }
         return row;
     }
-    ExprValue integerValue(const Datum& row) const {
-        return ExprValue(state_->output.front().type, std::to_string(*row.integer));
-    }
-    bool less(const Datum& a, const Datum& b) {
-        const auto& key = state_->keys.front();
-        const bool an = a.value && a.value->isNull, bn = b.value && b.value->isNull;
-        if (an != bn) return an == key.nullsFirst;
-        if (!an) {
-            const auto& type = state_->output.front().type;
+    bool less(const DatumRow& left, const DatumRow& right) {
+        for (size_t i = 0; i < keySlots_.size(); ++i) {
+            const auto& key = state_->keys[i];
+            const size_t index = keySlots_[i];
+            const auto& a = left[index];
+            const auto& b = right[index];
+            if (a.isNull() || b.isNull()) {
+                if (a.isNull() == b.isNull()) continue;
+                return a.isNull() == key.nullsFirst;
+            }
+            const auto& type = slots_[index].type;
             int order;
             if (a.integer && b.integer &&
                 (a.value ? a.value->typeName : type) == (b.value ? b.value->typeName : type)) {
                 order = (*a.integer > *b.integer) - (*a.integer < *b.integer);
             } else {
-                // A runtime datum can carry a different type from its output
-                // descriptor. Retain the normal SQL comparison in that case.
-                ExprValue left, right;
-                order = comparisons_.compare(0, state_->evaluator,
-                    a.value ? *a.value : (left = integerValue(a)),
-                    b.value ? *b.value : (right = integerValue(b)), key.enumComparison);
+                ExprValue x, y;
+                order = comparisons_.compare(i, state_->evaluator,
+                    a.value ? *a.value : (x = a.restore(type)),
+                    b.value ? *b.value : (y = b.restore(type)), key.enumComparison);
             }
             if (order) return key.asc ? order < 0 : order > 0;
         }
-        return a.ordinal < b.ordinal;
+        return left.ordinal < right.ordinal;
     }
     bool nextDatum() {
-        Datum row{};
+        DatumRow row;
         if (!datums_->next(row)) return false;
-        current_.targets.resize(1);
-        current_.targets.front() = row.value ? std::move(*row.value) : integerValue(row);
-        if (state_->select().withTies) current_.keys.assign(1, *current_.targets.front());
+        // WITH TIES also needs hidden and repeated keys. Capture the
+        // boundary values before moving the projected cells to the caller.
+        if (state_->select().withTies) {
+            current_.keys.clear();
+            for (size_t index : keySlots_) {
+                const auto& cell = row[index];
+                if (cell.value) current_.keys.push_back(*cell.value);
+                else current_.keys.push_back(cell.restore(slots_[index].type));
+            }
+        }
+        current_.targets.resize(state_->targets.size());
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const auto& slot = slots_[i];
+            if (slot.target == PreparedSelectState::noTarget) break;
+            current_.targets[slot.target] = row[i].value ? std::move(*row[i].value) : row[i].restore(slot.type);
+        }
         return true;
     }
     bool fail(const char* message) {
@@ -3191,11 +3288,9 @@ public:
             (state_->aggregates.empty() && !select.having && select.groupBy.empty() && select.groupByElems.empty());
         comparisons_.reset(budgeted_ && state_->groupSets.empty()?state_->keys.size():0);
         outputsOnly_ = budgeted_ && canDropInputContext();
-        singleDatum_ = outputsOnly_ && state_->targets.size() == 1 && state_->keys.size() == 1 &&
-            state_->keys.front().target == 0 && !state_->distinctOnKeys &&
-            enumRanks_.empty() && patternComparisons_.empty();
-        if (singleDatum_)
-            datums_ = std::make_unique<DatumRuns>(sortWorkMemBytes(), DatumCodec{state_->output.front().type},
+        prepareSlots();
+        if (!slots_.empty())
+            datums_ = std::make_unique<DatumRuns>(sortWorkMemBytes(), DatumCodec{slots_},
                 DatumLess{this}, bound_, [](auto& rows, const auto& less) {
                     interruptibleStableSort(rows.begin(), rows.end(), less);
                 });
@@ -3234,7 +3329,7 @@ public:
                 if(ordinal==std::numeric_limits<uint64_t>::max())throw DbError("54000","too many sort input rows");
                 if (datums_) {
                     if (!accepted) accepted.emplace(state_->context(*child_, raw));
-                    datums_->add(datum(state_->evaluate(state_->targets.front(), *accepted), ordinal++));
+                    datums_->add(datumRow(*accepted, ordinal++));
                     accepted.reset();
                     if (bound_ && order && order->canStopAtLimit && ordinal >= *bound_) break;
                     continue;
@@ -3415,12 +3510,17 @@ public:
         if(opened_){opened_=false;child_->close();}
     }
     std::string preparedPlanNodeName() const override {return "TypedSort";}
+    void describePayload(std::map<std::string, std::string>& details) const {
+        if (!outputsOnly_) return;
+        details.emplace("sortPayload", slots_.size() == 1 ? "single datum" : "keys and output");
+        if (!slots_.empty()) details.emplace("sortValuesPerRow", std::to_string(slots_.size()));
+    }
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         if (state_->distinctOnKeys) return {{"distinctOnKeys", std::to_string(state_->distinctOnKeys)},
             {"sortMethod", spilled_ ? "external merge" : "memory"}};
         if (sortCompleted_ && !presortedInput_) {
             std::map<std::string, std::string> details{{"sortMethod", spilled_ ? "external merge" : "memory"}};
-            if (outputsOnly_) details.emplace("sortPayload", singleDatum_ ? "single datum" : "keys and output");
+            describePayload(details);
             if (orderedBatches_) details.emplace("orderedBatches", std::to_string(orderedBatches_));
             if (reversedBatches_) details.emplace("reversedBatches", std::to_string(reversedBatches_));
             if (joinedBatches_) details.emplace("joinedBatches", std::to_string(joinedBatches_));
@@ -3428,7 +3528,7 @@ public:
         }
         if (!presortedInput_) return {};
         std::map<std::string, std::string> details{{"presortedInput", "true"}, {"spilled", spilled_ ? "true" : "false"}};
-        if (outputsOnly_) details.emplace("sortPayload", singleDatum_ ? "single datum" : "keys and output");
+        describePayload(details);
         return details;
     }
     std::vector<Operator*> preparedPlanChildren() const override {return {child_.get()};}

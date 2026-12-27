@@ -380,21 +380,23 @@ int main(){
 
     TableSchema table;table.tablename="physical_rows";table.append(makeIntColumn("id",false,2));table.append(makeTextColumn("payload",false));
     if(g_engine.createTable(db,table)!=DBStatus::OK || g_engine.beginTransaction(db)!=DBStatus::OK)return 2;
-    // The first source row is individually wider than the row workspace;
-    // it forces a real spill even with LIMIT 1, before a later key error.
+    // Doubling the first payload below exceeds the row budget even when
+    // ORDER BY and SELECT share the same value.
     for(size_t id=0;id<64;++id)if(g_engine.insertRow(db,table.tablename,{{"id",std::to_string(id)},
         {"payload",std::string(id==0?32768:8192,'a'+id%23)}})!=DBStatus::OK)return 2;
     if(g_engine.commitTransaction()!=DBStatus::OK)return 2;
-    // A single output sorted by itself fits in 64 KiB. Keep a second
-    // ORDER BY key as a control for the general spill path.
-    for (const bool spill : {false, true})
-        check(spill ? "physical multiple-key sort spills narrow rows" :
-                      "physical single datum sort fits in 64 KiB", [&] {
+    // The repeated key must share the output slot. A different key still
+    // needs its own slot, even when absent from the SELECT list.
+    for (const int keys : {1, 2, 3})
+        check(keys == 1 ? "physical single datum sort fits in 64 KiB" :
+              keys == 2 ? "repeated ORDER BY reuses the result" :
+                          "hidden key and output fit in 64 KiB", [&] {
             session.workMem.assign(64, false);
             std::shared_ptr<PreparedQuery> query;
-            auto plan = actualPlan(db, spill
-                ? "SELECT id FROM physical_rows WHERE id < 64 ORDER BY id DESC, id"
-                : "SELECT id FROM physical_rows WHERE id < 64 ORDER BY id DESC", query);
+            const auto sql = keys == 1 ? "SELECT id FROM physical_rows WHERE id < 64 ORDER BY id DESC" :
+                keys == 2 ? "SELECT id FROM physical_rows WHERE id < 64 ORDER BY id DESC, id" :
+                            "SELECT id FROM physical_rows WHERE id < 64 ORDER BY id / 4 DESC, id DESC, id";
+            auto plan = actualPlan(db, sql, query);
             auto* sort = sorted(plan.get());
             if (!sort || !plan->open()) return false;
             std::string raw;
@@ -409,18 +411,20 @@ int main(){
             }
             good = good && !plan->next(raw) && !plan->hasError();
             const auto attributes = sort->preparedPlanAttributes();
-            good = good && attributes.count("sortPayload") && attributes.at("sortPayload") ==
-                (spill ? "keys and output" : "single datum");
-            if (spill) good = good && observed.creates > 0 && observed.reads > 0 && observed.writes > 0;
-            else good = good && observed.creates == 0;
+            good = good && attributes.count("sortValuesPerRow") &&
+                attributes.at("sortValuesPerRow") == (keys == 3 ? "2" : "1") &&
+                attributes.at("sortPayload") == (keys == 3 ? "keys and output" : "single datum") &&
+                observed.creates == 0;
             plan->close();
             session.workMem.assign(64, false);
             return good && cleaned();
         });
-    for (const auto fault : {ScratchFault::Write, ScratchFault::Read})
-        check(fault == ScratchFault::Write ? "single datum sort disk full" : "single datum sort read error", [&] {
+    for (bool multi : {false, true}) for (const auto fault : {ScratchFault::Write, ScratchFault::Read})
+        check(multi ? (fault == ScratchFault::Write ? "multi-key disk full" : "multi-key read error") :
+                      (fault == ScratchFault::Write ? "single datum sort disk full" : "single datum sort read error"), [&] {
             std::shared_ptr<PreparedQuery> query;
-            auto plan = actualPlan(db, "SELECT payload FROM physical_rows ORDER BY payload", query);
+            auto plan = actualPlan(db, multi ? "SELECT id,payload FROM physical_rows ORDER BY payload,id DESC"
+                                             : "SELECT payload FROM physical_rows ORDER BY payload", query);
             observed.fault = fault;
             bool exact = false;
             try {
@@ -458,6 +462,33 @@ int main(){
         plan->close();
         return good && cleaned();
     });
+    check("multi-key merge keeps exact text and integer tie breaker", [&] {
+        std::shared_ptr<PreparedQuery> query;
+        auto plan = actualPlan(db, "SELECT id,payload FROM physical_rows ORDER BY payload,id DESC", query);
+        auto* sort = sorted(plan.get());
+        if (!sort || !plan->open()) return false;
+        std::vector<std::pair<std::string, int>> expected;
+        for (int id = 0; id < 64; ++id)
+            expected.emplace_back(std::string(id == 0 ? 32768 : 8192, 'a' + id % 23), -id);
+        std::sort(expected.begin(), expected.end());
+        std::string raw;
+        bool good = true;
+        for (const auto& [text, negativeId] : expected) {
+            std::vector<ExprValue> values;
+            if (!plan->next(raw) || !plan->lastStructuredValues(values) || values.size() != 2 ||
+                values[0].value != std::to_string(-negativeId) || values[1].value != text ||
+                values[0].isNull || values[1].isNull) {
+                good = false;
+                break;
+            }
+        }
+        const auto attributes = sort->preparedPlanAttributes();
+        good = good && !plan->next(raw) && !plan->hasError() &&
+            attributes.count("sortValuesPerRow") && attributes.at("sortValuesPerRow") == "2" &&
+            observed.creates > 0 && observed.reads > 0 && observed.writes > 0;
+        plan->close();
+        return good && cleaned();
+    });
     // SQL nextval arguments bind genuine regclass catalog identities. The
     // legacy engine createSequence API alone creates no pg_class object.
     DdlExecutor ddl;
@@ -483,13 +514,12 @@ int main(){
             if(actual.size()==2)good=good && actual[0].value==std::to_string(59-i) && actual[1].value==std::to_string(6+i);}
         good=good && !plan->next(raw) && g_engine.nextval(db,"projection_calls")==9;plan->close();return good && cleaned();
     });
-    // An unused long column no longer forces a spill before the failing
-    // key. Sort on it and return it to exercise scratch-file cleanup too.
+    // Force a spill before reaching the failing key, even with LIMIT 1.
     for (const bool spill : {false, true})
         check(spill ? "discarded TopN key error after spill" : "discarded TopN key error in memory", [&] {
             std::shared_ptr<PreparedQuery> query;
             auto plan = actualPlan(db, spill
-                ? "SELECT id,payload FROM physical_rows ORDER BY 1/(id-37),payload,id LIMIT 1"
+                ? "SELECT id,payload || payload AS doubled FROM physical_rows ORDER BY 1/(id-37),doubled,id LIMIT 1"
                 : "SELECT id FROM physical_rows ORDER BY 1/(id-37),id LIMIT 1", query);
             bool exact = false;
             try { plan->open(); }
@@ -499,7 +529,7 @@ int main(){
         });
     const bool dropped=g_engine.dropDatabase(db)==DBStatus::OK;
     g_config.workMemKb=originalBudget;setCurrentSession(previous);
-    assert(checked==27);
+    assert(checked==31);
     std::cout<<"TYPED_SORT_OPERATOR_COMPLETE "<<checked<<" FAILURES "<<failures+!dropped<<'\n';
     return failures || !dropped?1:0;
 }
