@@ -212,6 +212,50 @@ def main():
         assert process.returncode != 0, log
         assert "could not recover CREATE TABLE undo" in log, log
 
+    def membership_image(server):
+        setup(server)
+        query(server, "CREATE ROLE ordinary_team")
+        query(server, "CREATE ROLE ordinary_first")
+        query(server, "CREATE ROLE ordinary_second")
+        query(server, "GRANT SELECT(id) ON ordinary_durable TO ordinary_team")
+        home = Path(server["dir"]) / "info"
+        journal = home / ".create_table_undo"
+        image = journal / "memberships"
+        catalog = home / "pg_catalog" / "pg_authmembers.cat"
+        original = catalog.read_bytes()
+
+        def edit():
+            query(server, "BEGIN", ready=b"T")
+            query(server, "GRANT ordinary_team TO ordinary_first, ordinary_second",
+                  ready=b"T", tag="GRANT ROLE")
+            assert image.read_bytes().startswith(b"CTUR1")
+            return image.read_bytes()
+
+        stale = edit()
+        query(server, "ROLLBACK")
+        assert catalog.read_bytes() == original
+        valid = edit()
+        assert stale != valid
+        crash(server)
+        pending = catalog.read_bytes()
+        header = (journal / "header").read_bytes()
+        assert pending != original
+        for broken, reason in [(valid[:-1], "a truncated role membership image"),
+                               (stale, "a different transaction's membership image")]:
+            image.write_bytes(broken)
+            reject_recovery(server, reason)
+            assert image.read_bytes() == broken and (journal / "header").read_bytes() == header
+            assert catalog.read_bytes() == pending
+        image.write_bytes(valid)
+        reconnect(server, start_recovery(server))
+        assert catalog.read_bytes() == original
+        assert not list(home.glob(".create_table_undo*"))
+        for member in ("ordinary_first", "ordinary_second"):
+            query(server, f"SET ROLE {member}")
+            query(server, "SELECT id FROM ordinary_durable", [], state="42501")
+            query(server, "RESET ROLE")
+        committed_only(server)
+
     def privilege_image(server):
         setup(server)
         query(server, "CREATE ROLE ordinary_reader")
@@ -403,7 +447,8 @@ def main():
     cases = [("ordinary", ordinary), ("shared_name_prefix", shared_name_prefix),
              ("owned_sequence", owned_sequence),
              ("savepoint", savepoint), ("savepoint_commit", savepoint_commit),
-             ("external_tablespace", external_tablespace), ("privilege_image", privilege_image)]
+             ("external_tablespace", external_tablespace), ("privilege_image", privilege_image),
+             ("membership_image", membership_image)]
     for family in ("alter", "index", "serial", "inheritance", "unlogged"):
         cases.append(("mixed_" + family, lambda server, item=family: mixed_create(server, item)))
     for name, case in cases:

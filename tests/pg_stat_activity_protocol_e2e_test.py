@@ -55,6 +55,7 @@ def main():
         for sql in (
                 "CREATE USER act_victim WITH PASSWORD 'VictimPass9!'",
                 "CREATE USER act_monitor WITH PASSWORD 'MonitorPass9!'",
+                "CREATE ROLE pg_read_all_stats",
                 "CREATE TABLE activity_secret (id INTEGER PRIMARY KEY, secret TEXT)",
                 "INSERT INTO activity_secret VALUES (1, 'classified')",
                 "GRANT SELECT ON activity_secret TO act_victim",
@@ -98,10 +99,6 @@ def main():
         # Hold a row lock as Alice and park the victim on an UPDATE carrying a
         # unique SQL marker. An unrelated ordinary role may see the session,
         # but not its SQL text.
-        result = query(admin, "BEGIN")
-        assert result[1] is None, result
-        result = query(admin, "SELECT id FROM activity_secret WHERE id = 1 FOR UPDATE")
-        assert result[0] == [["1"]], result
         private_sql = (
             "UPDATE /*PRIVATE_ACTIVITY_MARKER*/ activity_secret "
             "SET id = id WHERE id = 1")
@@ -114,48 +111,50 @@ def main():
             except BaseException as error:  # surfaced in the main test thread
                 worker_error.append(error)
 
-        worker = threading.Thread(target=block_victim, daemon=True)
-        worker.start()
-        deadline = time.monotonic() + 10
-        hidden_row = None
-        while time.monotonic() < deadline:
+        query(admin, "SET lock_timeout=4000")
+        for authorized in (False, True):
+            if authorized:
+                # Changing the observer's rights must be committed before
+                # another connection can see them.
+                query(admin, "GRANT pg_read_all_stats TO act_monitor")
+            query(admin, "BEGIN")
+            locked = query(admin, "SELECT id FROM activity_secret WHERE id = 1 FOR UPDATE")
+            assert locked[0] == [["1"]], locked
+            worker = threading.Thread(target=block_victim, daemon=True)
+            worker.start()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if ["---", "waits", "---"] in query(admin, "SHOW LOCKS")[0]:
+                    break
+                assert not worker_error, worker_error
+                time.sleep(0.03)
+            else:
+                raise AssertionError("victim UPDATE did not wait for the row")
+
             result = query(
                 monitor,
                 "SELECT state, query FROM pg_catalog.pg_stat_activity "
                 "WHERE usename = 'act_victim'")
-            if result[0] and result[0][0][0] == "active":
-                hidden_row = result[0][0]
-                break
-            if worker_error:
-                raise AssertionError("victim UPDATE failed", worker_error[0])
-            time.sleep(0.03)
-        assert hidden_row is not None, "victim UPDATE did not become active"
-        assert hidden_row[1] is None, hidden_row
+            assert result[0] and result[0][0][0] == "active", result
+            if authorized:
+                assert "PRIVATE_ACTIVITY_MARKER" in result[0][0][1], result
+            else:
+                assert result[0][0][1] is None, result
+            visible = query(
+                admin,
+                "SELECT query FROM pg_catalog.pg_stat_activity "
+                "WHERE usename = 'act_victim'")
+            assert visible[0] and "PRIVATE_ACTIVITY_MARKER" in visible[0][0][0], visible
 
-        visible = query(
-            admin,
-            "SELECT query FROM pg_catalog.pg_stat_activity "
-            "WHERE usename = 'act_victim'")
-        assert visible[0] and "PRIVATE_ACTIVITY_MARKER" in visible[0][0][0], visible
-
-        # Membership in PostgreSQL's monitoring role grants visibility across
-        # users. This also exercises inherited role membership resolution.
-        for sql in (
-                "CREATE ROLE pg_read_all_stats",
-                "GRANT pg_read_all_stats TO act_monitor"):
-            result = query(admin, sql)
-            assert result[1] is None, (sql, result)
-        visible = query(
-            monitor,
-            "SELECT query FROM pg_catalog.pg_stat_activity "
-            "WHERE usename = 'act_victim'")
-        assert visible[0] and "PRIVATE_ACTIVITY_MARKER" in visible[0][0][0], visible
-
-        # The visibility check is complete. Release the row lock before
-        # requesting DDL locks, and confirm the blocked writer resumes.
-        query(admin, "ROLLBACK")
-        worker.join(timeout=5)
-        assert not worker.is_alive() and not worker_error, worker_error
+            if not authorized:
+                # The waiter needs our row, while a DDL upgrade would need
+                # the waiter's database lock. Break the cycle before timeout.
+                reply = client.simple_query(admin, "GRANT pg_read_all_stats TO act_monitor")
+                error = runner.decode_wire_result(reply)
+                assert error[1] == "40P01" and reply[-1] == (b"Z", b"E"), (error, reply[-1])
+            query(admin, "ROLLBACK")
+            worker.join(timeout=5)
+            assert not worker.is_alive() and not worker_error, worker_error
 
         # Unqualified lookup must keep resolving a user relation when one
         # shadows the virtual view; the explicitly-qualified catalog remains

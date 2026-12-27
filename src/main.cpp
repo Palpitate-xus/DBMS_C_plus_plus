@@ -7607,7 +7607,7 @@ static string resolveSequencePrivilegeName(Session& session, const string& spell
 
 // Resolve explicit sequence grants inside the same metadata transaction
 // that publishes the ACL. Renames keep the OID, replacements do not.
-static bool executeTablePrivilegeList(Session& session, const string& sql, bool isGrant) {
+static bool executePrivilegeList(Session& session, const string& sql, bool isGrant) {
     const auto tokens = dbms::SQLParser::tokenize(sql);
     size_t pos = 1;
     const size_t end = tokens.empty() ? 0 : tokens.size() - (tokens.back() == ";");
@@ -7619,7 +7619,12 @@ static bool executeTablePrivilegeList(Session& session, const string& sql, bool 
     static const map<string, Privilege> ordinary = {{"select", Privilege::Select}, {"insert", Privilege::Insert},
         {"update", Privilege::Update}, {"delete", Privilege::Delete}, {"truncate", Privilege::Truncate}};
     const auto on = std::find_if(tokens.begin(), tokens.end(), [](const auto& token) { return toLower(token) == "on"; });
-    if (pos >= end || on == tokens.end() || on + 1 == tokens.end()) return false;
+    if (on == tokens.end()) {
+        executeRoleMembership(session, tokens, isGrant);
+        cout << (isGrant ? "GRANT ROLE" : "REVOKE ROLE") << endl;
+        return true;
+    }
+    if (pos >= end || on + 1 == tokens.end()) return false;
     const string object = toLower(*(on + 1));
     const bool sequence = object == "sequence";
     if (object == "schema" || object == "function" || object == "all" || object == "*")
@@ -20484,32 +20489,22 @@ static bool executeMaintenanceProgressQuery(const string& rawSql, const Session&
     // Read the cluster role model through its committed catalog lease. The
     // mutable catalogService() would promote an unrelated database snapshot
     // and block an observer while FULL owns that database exclusively.
-    shared_ptr<dbms::CatalogManager> roles;
+    shared_ptr<const dbms::CatalogManager> roles;
     if (!progress.empty()) {
         const auto& readEngine = static_cast<const dbms::StorageEngine&>(g_engine);
         auto& catalogService = const_cast<dbms::CatalogService&>(readEngine.catalogService());
-        try { roles = catalogService.acquire("info"); }
+        try { roles = catalogService.acquireReadOnly("info"); }
         catch (const dbms::DbError& error) {
             if (error.sqlState() != "55P03" && error.sqlState() != "3D000") throw;
         }
     }
     const auto actor = roles ? roles->getAuthIdByName(role) : optional<dbms::PgAuthIdRow>{};
-    const auto hasRole = [&](const string& wanted) {
-        if (!roles || !actor) return false;
-        const auto target = roles->getAuthIdByName(wanted);
-        if (!target) return false;
-        if (actor->oid == target->oid) return true;
-        if (!actor->rolinherit) return false;
-        set<dbms::Oid> visited;
-        function<bool(dbms::Oid)> find = [&](dbms::Oid member) {
-            if (!visited.insert(member).second) return false;
-            for (const auto& membership : roles->findAuthMemberships(member))
-                if (membership.roleid == target->oid || find(membership.roleid)) return true;
-            return false;
-        };
-        return find(actor->oid);
+    const auto inherited = actor && !actor->rolsuper
+        ? roles->inheritedPrivilegeRoleNames(role) : vector<string>{};
+    const auto hasRole = [&](const string& name) {
+        return std::find(inherited.begin(), inherited.end(), name) != inherited.end();
     };
-    const bool canReadAll = actor && (actor->rolsuper || actor->rolname == "admin" ||
+    const bool canReadAll = actor && (actor->rolsuper ||
         hasRole("admin") || hasRole("pg_read_all_stats"));
     dbms::ExprEvaluator evaluator;
     evaluator.setCurrentDB(session.currentDB);
@@ -29629,47 +29624,10 @@ static bool executeInternal(const string& rawSql, Session& s,
     // GRANT privilege[(col1,col2)] ON table TO user [WITH GRANT OPTION]
     if (sql.substr(0, 6) == "grant ") {
         if (!checkDB(s)) return true;
-        if (executeTablePrivilegeList(s, rawSql, true)) return false;
+        if (executePrivilegeList(s, rawSql, true)) return false;
         string rest = trim(sql.substr(6));
         size_t onPos = rest.find(" on ");
         size_t toPos = rest.find(" to ");
-        if (onPos == string::npos && toPos != string::npos) {
-            // GRANT role_name TO user_name
-            string roleName = trim(rest.substr(0, toPos));
-            string afterTo = trim(rest.substr(toPos + 4));
-            bool adminOption = false;
-            size_t adminPos = afterTo.find("with admin option");
-            if (adminPos != string::npos) {
-                adminOption = true;
-                afterTo = trim(afterTo.substr(0, adminPos));
-            }
-            string username = afterTo;
-            const string grantor = effectiveSessionRole(s);
-            const auto grantorAccount = authCatalog().getAuthIdByName(grantor);
-            const bool canGrantRole = sessionIsAdmin(s) ||
-                                      (grantorAccount && grantorAccount->rolcreaterole) ||
-                                      hasRoleAdminOption(roleName, grantor);
-            if (!canGrantRole) {
-                cout << "permission denied to grant role " << roleName << endl;
-                return true;
-            }
-            int res = grantRoleToUser(roleName, username, adminOption, grantor);
-            if (res == -1) {
-                cout << "error: role does not exist" << endl;
-                return true;
-            }
-            if (res == -2) {
-                cout << "error: role already granted to user" << endl;
-                return true;
-            }
-            if (res != 0) {
-                cout << "error: cannot grant role due to invalid membership or role cycle" << endl;
-                return true;
-            }
-            cout << "Granted role " << roleName << " to " << username
-                 << (adminOption ? " WITH ADMIN OPTION" : "") << endl;
-            return false;
-        }
         if (onPos == string::npos || toPos == string::npos) {
             cout << "SQL syntax error: GRANT privilege[(cols)] ON table TO user [WITH GRANT OPTION]" << endl;
             return true;
@@ -29768,40 +29726,10 @@ static bool executeInternal(const string& rawSql, Session& s,
     // REVOKE privilege[(col1,col2)] ON table FROM user
     if (sql.substr(0, 7) == "revoke ") {
         if (!checkDB(s)) return true;
-        if (executeTablePrivilegeList(s, rawSql, false)) return false;
+        if (executePrivilegeList(s, rawSql, false)) return false;
         string rest = trim(sql.substr(7));
         size_t onPos = rest.find(" on ");
         size_t fromPos = rest.find(" from ");
-        if (onPos == string::npos && fromPos != string::npos) {
-            // REVOKE role_name FROM user_name
-            string rolePart = trim(rest.substr(0, fromPos));
-            bool adminOnly = false;
-            if (rolePart.rfind("admin option for ", 0) == 0) {
-                adminOnly = true;
-                rolePart = trim(rolePart.substr(17));
-            }
-            string roleName = rolePart;
-            string username = trim(rest.substr(fromPos + 6));
-            const string grantor = effectiveSessionRole(s);
-            const auto grantorAccount = authCatalog().getAuthIdByName(grantor);
-            const bool canRevokeRole = sessionIsAdmin(s) ||
-                                       (grantorAccount && grantorAccount->rolcreaterole) ||
-                                       hasRoleAdminOption(roleName, grantor);
-            if (!canRevokeRole) {
-                cout << "permission denied to revoke role " << roleName << endl;
-                return true;
-            }
-            const bool changed = adminOnly
-                                     ? revokeRoleAdminOption(roleName, username)
-                                     : revokeRoleFromUser(roleName, username);
-            if (!changed) {
-                cout << "error: role not granted to user" << endl;
-                return true;
-            }
-            cout << (adminOnly ? "Revoked ADMIN OPTION FOR role " : "Revoked role ")
-                 << roleName << " from " << username << endl;
-            return false;
-        }
         if (onPos == string::npos || fromPos == string::npos) {
             cout << "SQL syntax error: REVOKE privilege[(cols)] ON table FROM user" << endl;
             return true;

@@ -390,6 +390,11 @@ public:
     static std::vector<PgAuthIdRow> readPublicRoleSnapshot(const std::string& path, std::optional<Oid> role);
 
     void addAuthMember(const PgAuthMembersRow& row);
+    std::vector<PgAuthMembersRow> authMembersSnapshot() const;
+    // One replacement under the cluster catalog writer, with fresh OIDs
+    // allocated only after validation of the entire membership statement.
+    void replaceAuthMembers(std::vector<PgAuthMembersRow> rows);
+    bool persistAuthMembers();
     bool updateAuthMember(Oid oid, const PgAuthMembersRow& row);
     std::vector<PgAuthMembersRow> findAuthMembers(Oid roleid) const;
     std::vector<PgAuthMembersRow> findAuthMemberships(Oid member) const;
@@ -504,7 +509,7 @@ private:
 
     // 辅助函数
     std::string catalogFilePath(const std::string& tablename) const;
-    enum class WriteScope { All, Namespaces, Descriptions, Relations, RelationsAndDependencies, Attributes, ColumnDefinitions };
+    enum class WriteScope { All, Memberships, Namespaces, Descriptions, Relations, RelationsAndDependencies, Attributes, ColumnDefinitions };
     CatalogImageSet serializeAllLocked(WriteScope scope = WriteScope::All) const;
     PersistResult persistAllImpl(bool reloadInPlace, WriteScope scope = WriteScope::All);
     void loadAllLocked();

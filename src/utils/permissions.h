@@ -22,6 +22,8 @@ void persistAuthCatalog();
 // database. The old user.dat/role.dat files are intentionally not read or
 // written: this release has a hard storage boundary and no legacy migration.
 
+void executeRoleMembership(const Session& session, const std::vector<std::string>& tokens,
+                           bool isGrant);
 bool roleExists(const std::string& roleName);
 int createRole(const std::string& roleName);
 bool dropRole(const std::string& roleName);

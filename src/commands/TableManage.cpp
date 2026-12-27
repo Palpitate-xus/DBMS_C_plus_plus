@@ -2346,6 +2346,8 @@ constexpr const char* kRetiredCreateUndo = ".create_table_undo.retired";
 constexpr const char* kCreateUndoCleanup = ".create_table_undo.cleanup";
 constexpr const char* kCreateUndoCleanupMember = "cleanup";
 constexpr const char* kCommentUndoMember = "annotations";
+constexpr const char* kMembershipUndoMember = "memberships";
+constexpr const char* kMembershipPath = "pg_catalog/pg_authmembers.cat";
 constexpr const char* kViewUndoMember = "view_change";
 constexpr const char* kColumnUndoMember = "column_change";
 constexpr const char* kCommentsPath = ".comments";
@@ -2603,18 +2605,26 @@ bool captureNamedUndoFile(const std::filesystem::path& directory, const std::str
 
 bool restoreCreateUndoFiles(const std::filesystem::path& database,
                               const std::filesystem::path& journal, bool requireCatalog = false) {
-    std::optional<std::string> catalog, comments, view, column, header;
+    std::optional<std::string> catalog, comments, view, column, header, members;
     if (!readCreateUndoFile(journal / "catalog", kCreateUndoImageLimit, catalog) ||
         !readCreateUndoFile(journal / kCommentUndoMember, kCreateUndoImageLimit, comments) ||
         !readCreateUndoFile(journal / kViewUndoMember, kCreateUndoImageLimit, view) ||
         !readCreateUndoFile(journal / kColumnUndoMember, kCreateUndoImageLimit, column) ||
-        (!catalog && (requireCatalog || (!comments && !view && !column))) ||
+        !readCreateUndoFile(journal / kMembershipUndoMember, kCreateUndoImageLimit, members) ||
+        (!catalog && (requireCatalog || (!comments && !view && !column && !members))) ||
         !readCreateUndoFile(journal / "header", create_table_undo::maxRecordBytes, header) || !header) return false;
 
     std::error_code directoryError;
     if (std::filesystem::symlink_status(database / "pg_catalog", directoryError).type() !=
             std::filesystem::file_type::directory || directoryError) return false;
     const auto binding = createUndoBinding(database, *header);
+    CreateUndoFiles oldMembers;
+    if (members && (database.filename() != "info" || view || column ||
+        members->compare(0, 69, "CTUR1" + binding) != 0 ||
+        !decodeCreateUndoFiles(*members, 1, oldMembers) || !oldMembers.front())) return false;
+    const auto restoreMembers = [&] {
+        return !members || restoreCreateUndoPath(database / kMembershipPath, oldMembers.front());
+    };
     if (column) {
         MetadataUndoFiles files;
         if (catalog || comments || view || !decodeColumnUndo(*column, binding, files)) return false;
@@ -2629,7 +2639,7 @@ bool restoreCreateUndoFiles(const std::filesystem::path& database,
             !decodeCreateUndoFiles(*catalog, kPrivilegeUndoPaths.size(), privileges)) return false;
         for (size_t i = 0; i < privileges.size(); ++i)
             if (!restoreCreateUndoPath(database / kPrivilegeUndoPaths[i], privileges[i])) return false;
-        return true;
+        return restoreMembers();
     }
     CreateUndoFiles oldCatalog, oldComments;
     bool legacyDescriptions = false;
@@ -2658,7 +2668,7 @@ bool restoreCreateUndoFiles(const std::filesystem::path& database,
     }
     for (size_t i = 0; i < oldComments.size(); ++i)
         if (!restoreCreateUndoPath(database / kCommentUndoPaths[i], oldComments[i])) return false;
-    return true;
+    return restoreMembers();
 }
 
 std::filesystem::path makeCreateUndoStage(const std::filesystem::path& database) {
@@ -2805,7 +2815,7 @@ bool removeRetiredCreateUndo(const std::filesystem::path& database) {
                 !bytes || *bytes != (name == "header" ? header : createUndoBinding(database, header)))
                 return false;
         } else if (name != "catalog" && name != kCommentUndoMember && name != kViewUndoMember &&
-                   name != kColumnUndoMember &&
+                   name != kColumnUndoMember && name != kMembershipUndoMember &&
                    name.rfind(".dbms_atomic_", 0) != 0) {
             std::optional<std::string> bytes;
             create_table_undo::Birth birth;
@@ -62099,6 +62109,10 @@ static bool validPhysicalBackupSource(
 
 bool StorageEngine::ensureCreateUndoImage(const std::string& dbname, UndoScope scope) {
     const bool commentsOnly = scope == UndoScope::Comments;
+    const bool membershipsOnly = scope == UndoScope::Memberships;
+    const auto captureMembers = [](const auto& root, const auto& header, auto& image) {
+        return captureCreateUndoFiles(root, header, "CTUR1", &kMembershipPath, 1, image);
+    };
     const auto& context = transactionContext();
     if (context.txnDB != dbname || !context.databaseExclusiveLock ||
         !context.databaseExclusiveLock->owns_lock()) return false;
@@ -62117,7 +62131,11 @@ bool StorageEngine::ensureCreateUndoImage(const std::string& dbname, UndoScope s
             {context.currentTxnId, wal->timelineId(), anchor});
         if (header.empty()) return false;
         bool captured;
-        if (scope == UndoScope::Privileges)
+        const char* member = membershipsOnly ? kMembershipUndoMember :
+                             commentsOnly ? kCommentUndoMember : "catalog";
+        if (membershipsOnly)
+            captured = captureMembers(directory, header, image);
+        else if (scope == UndoScope::Privileges)
             captured = captureCreateUndoFiles(directory, header, "CTUP1", kPrivilegeUndoPaths.data(),
                                               kPrivilegeUndoPaths.size(), image);
         else if (commentsOnly)
@@ -62127,7 +62145,7 @@ bool StorageEngine::ensureCreateUndoImage(const std::string& dbname, UndoScope s
             captured = captureCreateUndoCatalog(directory, header, image);
         if (!captured ||
             (anchor != 0 && !wal->XLogFlush(anchor))) return false;
-        if (!publishCreateUndo(directory, commentsOnly ? kCommentUndoMember : "catalog", image, header))
+        if (!publishCreateUndo(directory, member, image, header))
             return false;
     } else {
         std::optional<std::string> header;
@@ -62138,9 +62156,43 @@ bool StorageEngine::ensureCreateUndoImage(const std::string& dbname, UndoScope s
             !header || !create_table_undo::decodeHeader(*header, owner) ||
             owner.xid != context.currentTxnId || owner.timeline != wal->timelineId())
             return false;
+        // The shared membership catalog is independent of table births and
+        // table privileges. Keep its first image through later promotions.
+        const auto memberPath = journal / kMembershipUndoMember;
+        const bool hasMembers = pathEntryExists(memberPath, error);
+        if (error) return false;
+        if (hasMembers) {
+            std::optional<std::string> image;
+            CreateUndoFiles before;
+            if (!readCreateUndoFile(memberPath, kCreateUndoImageLimit, image) || !image ||
+                image->compare(0, 69, "CTUR1" + createUndoBinding(directory, *header)) != 0 ||
+                !decodeCreateUndoFiles(*image, 1, before) || !before.front()) return false;
+            if (membershipsOnly) return true;
+        }
         const auto catalogPath = journal / "catalog";
         const bool hasCatalog = pathEntryExists(catalogPath, error);
         if (error) return false;
+        if (membershipsOnly || (hasMembers && !hasCatalog)) {
+            const bool hasComments = pathEntryExists(journal / kCommentUndoMember, error);
+            if (error) return false;
+            if (membershipsOnly) {
+                if (!hasCatalog && !hasComments) return false;
+                std::string image;
+                return captureMembers(directory, *header, image) &&
+                       index_file::writeAtomicallyNoReplace(memberPath, image) == index_file::WriteResult::OK;
+            }
+            if (!hasComments) {
+                // Membership was the only writer. Start the appropriate
+                // table journal now, still under the same transaction header.
+                std::string image;
+                const bool captured = scope == UndoScope::Privileges
+                    ? captureCreateUndoFiles(directory, *header, "CTUP1", kPrivilegeUndoPaths.data(),
+                                             kPrivilegeUndoPaths.size(), image)
+                    : captureCreateUndoCatalog(directory, *header, image);
+                return captured && index_file::writeAtomicallyNoReplace(catalogPath, image) ==
+                                   index_file::WriteResult::OK;
+            }
+        }
         if (hasCatalog && createUndoImageStartsWith(catalogPath, "CTUP1")) {
             std::optional<std::string> image;
             CreateUndoFiles original;
@@ -62199,8 +62251,14 @@ bool StorageEngine::recoverCreateTableUndo(const std::string& dbname,
 
     std::map<std::string, std::map<uint64_t, std::string>> births;
     bool hasCatalog = false, hasComments = false, hasView = false, hasColumn = false;
+    bool hasMemberships = false;
     for (const auto& entry : std::filesystem::directory_iterator(journal)) {
         const auto name = entry.path().filename().string();
+        if (name == kMembershipUndoMember) {
+            if (dbname != "info") return false;
+            hasMemberships = true;
+            continue;
+        }
         if (name == "catalog") hasCatalog = true;
         if (name == kCommentUndoMember) hasComments = true;
         if (name == kViewUndoMember) hasView = true;
@@ -62220,7 +62278,7 @@ bool StorageEngine::recoverCreateTableUndo(const std::string& dbname,
     }
     create_table_undo::Header owner;
     if (!header || !create_table_undo::decodeHeader(*header, owner)) return false;
-    if ((hasView || hasColumn) && (hasCatalog || hasComments || !births.empty() || (hasView && hasColumn)))
+    if ((hasView || hasColumn) && (hasMemberships || hasCatalog || hasComments || !births.empty() || (hasView && hasColumn)))
         return false;
     {
         std::lock_guard<std::mutex> lock(globalTxnMutex());
@@ -62234,7 +62292,7 @@ bool StorageEngine::recoverCreateTableUndo(const std::string& dbname,
         // A recycled or forked WAL history cannot rule out another commit
         // whose metadata changes are already in the before-image.
         if (wal->timelineId() != 1 || wal->earliestAvailableLsn() != 0 ||
-            (!hasComments && !hasView && !hasColumn) || hasCatalog || !births.empty() ||
+            (!hasComments && !hasView && !hasColumn) || hasMemberships || hasCatalog || !births.empty() ||
             std::any_of(excludedByTarget->begin(), excludedByTarget->end(),
                         [&](uint64_t xid) { return xid != owner.xid; })) return false;
     }
@@ -68645,6 +68703,21 @@ bool StorageEngine::beginCreateTableUndo(const std::string& dbname) {
     return true;
 }
 
+void StorageEngine::recordRoleMembershipUndo() {
+    const auto path = dbPath("info") / kMembershipPath;
+    std::optional<std::string> before;
+    if (!readCreateUndoFile(path, kCreateUndoImageLimit, before) || !before ||
+        !ensureCreateUndoImage("info", UndoScope::Memberships))
+        throw DbError("58030", "could not journal role memberships");
+    transactionContext().hasScopedMetadataUndo = true;
+    registerDdlUndo([this, path, before = std::move(before)] {
+        if (!restoreCreateUndoPath(path, before)) return false;
+        if (catalogService_) catalogService_->evict("info");
+        clearCatalogSnapshot();
+        return true;
+    });
+}
+
 std::function<bool()> StorageEngine::prepareCommentUndo(const std::string& dbname, bool compatibilityFile) {
     if (!beginCreateTableUndo(dbname) || hasTransactionBackup() || !ensureCreateUndoImage(dbname, UndoScope::Comments)) return {};
     const auto root = dbPath(dbname);
@@ -68763,29 +68836,43 @@ void StorageEngine::lockDatabaseForDdl() {
         auto exclusive = std::make_unique<std::unique_lock<std::shared_mutex>>(
             *context.databaseTxnMutex, std::defer_lock);
         const int timeoutMs = lockManager_.getLockTimeout();
-        bool acquired = false;
-        if (timeoutMs <= 0) {
-            exclusive->lock();
-            acquired = true;
-        } else {
-            const auto deadline = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(timeoutMs);
-            do {
-                if (exclusive->try_lock()) {
-                    acquired = true;
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            } while (std::chrono::steady_clock::now() < deadline);
-        }
-        if (!acquired) {
-            // The caller's transaction is still live. Restore its original
-            // shared database ownership before propagating the lock error.
+        const auto start = std::chrono::steady_clock::now();
+        const auto deadline = timeoutMs > 0 ? start + std::chrono::milliseconds(timeoutMs)
+                                             : std::chrono::steady_clock::time_point::max();
+        try {
+            if (!exclusive->try_lock()) {
+                // A row/table waiter retains shared ownership of its database.
+                // If we hold the resource it needs, waiting for exclusive
+                // ownership would add the missing reverse edge to the cycle.
+                std::ostringstream owner;
+                owner << std::this_thread::get_id();
+                const auto threadId = owner.str();
+                auto nextCheck = start;
+                do {
+                    checkForQueryInterrupt();
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline)
+                        throw DbError("55P03", "could not upgrade database transaction lock");
+                    if (now >= nextCheck) {
+                        for (const auto& wait : lockManager_.getLockWaits()) {
+                            if (std::find(wait.holderTids.begin(), wait.holderTids.end(), threadId) ==
+                                wait.holderTids.end()) continue;
+                            lockManager_.logDeadlock("database lock upgrade blocked by a transaction waiting for " +
+                                                     threadId);
+                            throw DbError("40P01", "deadlock detected while upgrading database transaction lock");
+                        }
+                        nextCheck = now + std::chrono::milliseconds(20);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                } while (!exclusive->try_lock());
+            }
+        } catch (...) {
+            // A failed upgrade leaves a live transaction. ROLLBACK and
+            // ROLLBACK TO still need its original database ownership.
             context.databaseSharedLock =
-                std::make_unique<std::shared_lock<std::shared_mutex>>(
-                    *context.databaseTxnMutex);
+                std::make_unique<std::shared_lock<std::shared_mutex>>(*context.databaseTxnMutex);
             context.preserveBackupOnRollback = false;
-            throw DbError("55P03", "could not upgrade database transaction lock");
+            throw;
         }
         context.databaseExclusiveLock = std::move(exclusive);
     }

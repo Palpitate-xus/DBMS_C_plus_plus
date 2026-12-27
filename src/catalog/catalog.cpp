@@ -2508,6 +2508,28 @@ void CatalogManager::addAuthMember(const PgAuthMembersRow& row) {
     authMemberByOid_[r.oid] = idx;
 }
 
+std::vector<PgAuthMembersRow> CatalogManager::authMembersSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return authMembers_;
+}
+
+void CatalogManager::replaceAuthMembers(std::vector<PgAuthMembersRow> rows) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    decltype(authMemberByOid_) index;
+    index.reserve(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].oid == INVALID_OID) rows[i].oid = oidGen_->allocate();
+        if (rows[i].oid == INVALID_OID || !index.emplace(rows[i].oid, i).second)
+            throw DbError("XX001", "invalid role membership identifier");
+    }
+    authMembers_.swap(rows);
+    authMemberByOid_.swap(index);
+}
+
+bool CatalogManager::persistAuthMembers() {
+    return persistAllImpl(false, WriteScope::Memberships) == PersistResult::Published;
+}
+
 bool CatalogManager::updateAuthMember(Oid oid, const PgAuthMembersRow& row) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = authMemberByOid_.find(oid);
@@ -3818,6 +3840,23 @@ CatalogImageSet CatalogManager::serializeAllLocked(WriteScope scope) const {
         images.emplace(name, image.str());
     };
 
+    const auto memberships = [&] {
+        persist("authmembers", [&](std::ostream& out) {
+            for (const auto& r : authMembers_) {
+                writeOid(out, r.oid); out << ',';
+                writeOid(out, r.roleid); out << ',';
+                writeOid(out, r.member); out << ',';
+                writeOid(out, r.grantor); out << ',';
+                out << (r.admin_option ? 't' : 'f');
+                out << '\n';
+            }
+        });
+    };
+    if (scope == WriteScope::Memberships) {
+        memberships();
+        return result;
+    }
+
     if (scope == WriteScope::All || scope == WriteScope::Descriptions) {
         persist("description", [&](std::ostream& out) {
             for (const auto& row : descriptions_) {
@@ -4032,18 +4071,7 @@ CatalogImageSet CatalogManager::serializeAllLocked(WriteScope scope) const {
         }
     });
 
-    // pg_auth_members
-    persist("authmembers", [&](std::ostream& out) {
-        for (const auto& r : authMembers_) {
-            writeOid(out, r.oid); out << ',';
-            writeOid(out, r.roleid); out << ',';
-            writeOid(out, r.member); out << ',';
-            writeOid(out, r.grantor); out << ',';
-            out << (r.admin_option ? 't' : 'f');
-            out << '\n';
-        }
-    });
-
+    memberships();
     return result;
 }
 

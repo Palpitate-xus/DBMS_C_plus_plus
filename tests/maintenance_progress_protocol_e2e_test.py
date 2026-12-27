@@ -128,7 +128,11 @@ def main():
         for sql in (
                 "CREATE USER progress_plain WITH PASSWORD 'ProgressPass9!'",
                 "CREATE USER progress_monitor WITH PASSWORD 'ProgressPass9!'",
+                "CREATE USER progress_nested WITH PASSWORD 'ProgressPass9!'",
+                "CREATE ROLE progress_limited NOINHERIT",
                 "CREATE ROLE pg_read_all_stats",
+                "GRANT pg_read_all_stats TO progress_limited",
+                "GRANT progress_limited TO progress_nested",
                 "GRANT pg_read_all_stats TO progress_monitor",
                 "CREATE DATABASE progress_observer",
                 f"CREATE TABLE {TABLE} (id INTEGER PRIMARY KEY, payload CHAR(500))"):
@@ -184,11 +188,17 @@ def main():
             plain, _, _ = connect(stack, "progress_plain", password="ProgressPass9!")
             monitor, _, _ = connect(stack, "progress_monitor", "progress_observer", "ProgressPass9!")
 
+            nested, _, _ = connect(stack, "progress_nested", "progress_observer", "ProgressPass9!")
+
             def check_visibility(kind, row):
+                # A NOINHERIT intermediate role must not expose the table
+                # identity through either projection or predicate evaluation.
+                assert view(nested, kind, pid) == [row[:3] + [None] * (len(row) - 3)], (kind, row)
                 assert view(plain, kind, pid) == [row[:3] + [None] * (len(row) - 3)], (kind, row)
                 assert view(monitor, kind, pid) == [row], (kind, row)
                 filtered = f"SELECT pid FROM pg_catalog.pg_stat_progress_{kind} WHERE relid = {relid}"
                 assert query(filtered, plain, tag="SELECT 0") == [], (kind, row)
+                assert query(filtered, nested, tag="SELECT 0") == [], (kind, row)
                 assert query(filtered, monitor, tag="SELECT 1") == [[str(pid)]], (kind, row)
 
             vacuum = f"VACUUM {TABLE}"

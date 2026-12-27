@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """A same-grantor table privilege covers all columns and survives column revocation."""
+import socket
 from pathlib import Path
 
 from compat.binary_copy import BinaryCopy
@@ -51,6 +52,97 @@ def restart_or_rollback(review, sql):
         review.sock = review.server["sock"]
     else:
         sql("ROLLBACK")
+
+
+def check_membership_rollback(review, sql):
+    for name in ("member_a", "member_b", "team"):
+        sql(f"CREATE ROLE rollback_{name}")
+    sql("CREATE TABLE rollback_items(id int, qty int)")
+    sql("INSERT INTO rollback_items VALUES(1,2)")
+    sql("GRANT SELECT(id) ON rollback_items TO rollback_team")
+    grant = "GRANT rollback_team TO rollback_member_a, rollback_member_b"
+    revoke = "REVOKE rollback_team FROM rollback_member_a, rollback_member_b"
+
+    def verify(allowed, ready=b"I"):
+        for member in ("a", "b"):
+            sql(f"SET ROLE rollback_member_{member}", ready=ready)
+            sql("SELECT id FROM rollback_items", rows=[["1"]] if allowed else None,
+                state=None if allowed else "42501", ready=ready)
+            sql("RESET ROLE", ready=ready)
+
+    sql("BEGIN", ready=b"T")
+    sql("GRANT rollback_team TO rollback_member_a", tag="GRANT ROLE", ready=b"T")
+    sql("ROLLBACK")
+    verify(False)
+    sql("BEGIN", ready=b"T")
+    Wire(review.client, review.sock, extended=True).command(grant, "GRANT ROLE", b"T")
+    sql("SAVEPOINT keep_both", ready=b"T")
+    sql(revoke, tag="REVOKE ROLE", ready=b"T")
+    sql("ROLLBACK TO keep_both", ready=b"T")
+    verify(True, b"T")
+    sql("SAVEPOINT before_error", ready=b"T")
+    sql("REVOKE rollback_team FROM rollback_member_a, no_such_role", state="42704", ready=b"E")
+    sql("ROLLBACK TO before_error", ready=b"T")
+    verify(True, b"T")
+    sql("COMMIT")
+    verify(True)
+    sql("BEGIN", ready=b"T")
+    sql(revoke, tag="REVOKE ROLE", ready=b"T")
+    restart_or_rollback(review, sql)
+    verify(True)
+    sql(revoke, tag="REVOKE ROLE")
+    verify(False)
+
+    # Both orders matter. No later catalog write may replace the image
+    # needed to undo the first role change after process loss.
+    table_grant = "GRANT SELECT(qty) ON rollback_items TO rollback_member_a"
+    create = "CREATE TABLE rollback_other(n int)"
+    comment = "COMMENT ON TABLE rollback_items IS 'pending'"
+    for statements in ((grant,), (grant, table_grant), (table_grant, grant),
+                       (grant, create), (create, grant), (grant, comment), (comment, grant),
+                       (table_grant, grant, create), (grant, table_grant, comment)):
+        sql("BEGIN", ready=b"T")
+        for statement in statements:
+            sql(statement, ready=b"T")
+        verify(True, b"T")
+        restart_or_rollback(review, sql)
+        verify(False)
+        sql("SET ROLE rollback_member_a")
+        sql("SELECT qty FROM rollback_items", state="42501")
+        sql("RESET ROLE")
+        sql("SELECT * FROM rollback_other", state="42P01")
+
+
+    if review.server:
+        # A connection in another database must keep the committed version
+        # during the writer's transaction, including after savepoint undo.
+        sql("CREATE DATABASE rollback_peer")
+        with socket.create_connection(("127.0.0.1", review.server["port"]), timeout=10) as sock:
+            review.client.startup(sock, "alice", "rollback_peer")
+            peer = Wire(review.client, sock)
+            peer.command("CREATE TABLE peer_items(id int)", "CREATE TABLE")
+            peer.command("INSERT INTO peer_items VALUES(4)", "INSERT 0 1")
+            peer.command("GRANT SELECT ON peer_items TO rollback_team", "GRANT")
+            peer.command(grant, "GRANT ROLE")
+            verify(True)
+            peer.command(revoke, "REVOKE ROLE")
+            peer.command("BEGIN", "BEGIN", b"T")
+            peer.query(grant, tag=None, state="0A000", ready=b"E")
+            peer.command("ROLLBACK", "ROLLBACK")
+            verify(False)
+            peer.command("SET ROLE rollback_member_a", "SET")
+            for command in ("BEGIN", grant, "SAVEPOINT before_revoke", revoke, "ROLLBACK TO before_revoke"):
+                sql(command, ready=b"T")
+                peer.query("SELECT id FROM peer_items", tag=None, state="42501")
+            sql("COMMIT")
+            peer.query("SELECT id FROM peer_items", rows=[("4",)])
+            sql("BEGIN", ready=b"T")
+            sql(revoke, ready=b"T")
+            peer.query("SELECT id FROM peer_items", rows=[("4",)])
+            sql("ROLLBACK")
+            peer.query("SELECT id FROM peer_items", rows=[("4",)])
+            sql(revoke)
+            peer.query("SELECT id FROM peer_items", tag=None, state="42501")
 
 
 def check_membership_changes(review, sql):
@@ -354,6 +446,7 @@ def main():
         check_mixed_privileges(review, sql)
         check_privilege_recovery(review, sql)
         check_membership_changes(review, sql)
+        check_membership_rollback(review, sql)
         print(f"Table grant scope checks passed: {commands.checks}")
     finally:
         review.close()

@@ -1401,6 +1401,7 @@ public:
     // acquired its database lock. Ordinary row transactions do not need one.
     bool createTransactionBackup();
     bool beginCreateTableUndo(const std::string& dbname);
+    void recordRoleMembershipUndo();
     std::function<bool()> prepareCommentUndo(const std::string& dbname, bool compatibilityFile);
 
     // A later file-rewriting DDL statement in the same outer transaction
@@ -2800,7 +2801,7 @@ private:
     friend class DdlTransaction;
     void lockDatabaseForDdl();
     bool recordCreateTableUndo(const std::string& dbname, const TableSchema& table);
-    enum class UndoScope { Catalog, Comments, Privileges };
+    enum class UndoScope { Catalog, Comments, Privileges, Memberships };
     bool ensureCreateUndoImage(const std::string& dbname, UndoScope scope = UndoScope::Catalog);
     bool recoverCreateTableUndo(const std::string& dbname,
                                 const std::set<uint64_t>& committed,
