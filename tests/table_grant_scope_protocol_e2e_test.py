@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """A same-grantor table privilege covers all columns and survives column revocation."""
+from pathlib import Path
+
 from compat.binary_copy import BinaryCopy
 from compat.numeric_type_review import Review
+from incoming_foreign_key_lock_protocol_e2e_test import peer_socket
 from session_setting_functions_protocol_e2e_test import Wire
 
 
@@ -48,6 +51,134 @@ def restart_or_rollback(review, sql):
         review.sock = review.server["sock"]
     else:
         sql("ROLLBACK")
+
+
+def check_membership_changes(review, sql):
+    sql("CREATE TABLE scope_roles(id int, note int, cost int)")
+    sql("INSERT INTO scope_roles VALUES(1,2,3)")
+    for name in ("parent", "child", "unrelated", "member"):
+        sql(f"CREATE ROLE scope_{name}")
+    sql("CREATE ROLE scope_direct NOINHERIT")
+    sql("GRANT SELECT(cost), UPDATE ON scope_roles TO scope_unrelated")
+    sql("GRANT SELECT(id) ON scope_roles TO scope_parent")
+    sql("GRANT SELECT(note) ON scope_roles TO PUBLIC")
+    sql("GRANT scope_parent TO scope_child")
+    sql("GRANT scope_child TO scope_member")
+    sql("GRANT scope_child TO scope_direct")
+    sql("SET ROLE scope_direct")
+    sql("SELECT id FROM scope_roles", state="42501")
+    sql("SELECT note FROM scope_roles", rows=[["2"]])
+    sql("RESET ROLE")
+    # scope_direct is itself visible to the nested role. Only grants
+    # above scope_direct are unavailable without another inheritance path.
+    sql("CREATE ROLE scope_nested")
+    sql("CREATE ROLE scope_recipient")
+    sql("GRANT scope_direct TO scope_nested")
+    sql("GRANT SELECT(cost) ON scope_roles TO scope_direct")
+    sql("GRANT SELECT(id), UPDATE ON scope_roles TO scope_parent WITH GRANT OPTION")
+    sql("SET ROLE scope_nested")
+    sql("SELECT cost FROM scope_roles", rows=[["3"]])
+    sql("SELECT id FROM scope_roles", state="42501")
+    sql("UPDATE scope_roles SET cost=4", state="42501")
+    sql("GRANT SELECT(id) ON scope_roles TO scope_recipient", state="42501")
+    sql("RESET ROLE")
+    sql("SET ROLE scope_recipient")
+    sql("SELECT id FROM scope_roles", state="42501")
+    sql("RESET ROLE")
+    sql("GRANT scope_parent TO scope_nested")
+    sql("SET ROLE scope_nested")
+    sql("SELECT id, cost FROM scope_roles", rows=[["1", "3"]])
+    sql("RESET ROLE")
+    sql("REVOKE UPDATE ON scope_roles FROM scope_parent")
+    sql("SET ROLE scope_member")
+    # The connection stays open. The same query must respect both changes
+    # made by the other backend, including indirect role inheritance.
+    with peer_socket(review) as sock:
+        admin = Wire(review.client, sock)
+        for change in ("", "REVOKE", "GRANT"):
+            if change:
+                join = "FROM" if change == "REVOKE" else "TO"
+                admin.command(f"{change} scope_parent {join} scope_child", f"{change} ROLE")
+            if change == "REVOKE":
+                sql("SELECT id FROM scope_roles", state="42501")
+            else:
+                sql("SELECT id, note FROM scope_roles", rows=[["1", "2"]])
+            sql("SELECT note FROM scope_roles", rows=[["2"]])
+            sql("SELECT cost FROM scope_roles", state="42501")
+            sql("UPDATE scope_roles SET cost=5", state="42501")
+        admin.command("GRANT SELECT ON scope_roles TO scope_child", "GRANT")
+        sql("SELECT * FROM scope_roles", rows=[["1", "2", "3"]])
+        admin.command("REVOKE SELECT ON scope_roles FROM scope_child", "REVOKE")
+        sql("SELECT cost FROM scope_roles", state="42501")
+        sql("SELECT id FROM scope_roles", rows=[["1"]])
+    sql("RESET ROLE")
+
+
+def check_privilege_recovery(review, sql):
+    # Make the two ACL files nonempty. A later catalog operation must use
+    # the version from before the first GRANT, even after a savepoint.
+    sql("CREATE ROLE scope_extra")
+    sql("CREATE TABLE scope_journal(id int, qty int)")
+    sql("INSERT INTO scope_journal VALUES(1,2)")
+    sql("GRANT SELECT(id) ON scope_journal TO scope_guest WITH GRANT OPTION")
+    sql("SET ROLE scope_guest")
+    sql("GRANT SELECT(id) ON scope_journal TO scope_reader")
+    sql("RESET ROLE")
+    sql("COMMENT ON TABLE scope_journal IS 'original'")
+
+    def check_access():
+        for role in ("scope_guest", "scope_reader", "scope_extra"):
+            sql(f"SET ROLE {role}")
+            if role == "scope_extra":
+                sql("SELECT id FROM scope_journal", state="42501")
+            else:
+                sql("SELECT id FROM scope_journal", rows=[["1"]])
+            sql("SELECT qty FROM scope_journal", state="42501")
+            sql("UPDATE scope_journal SET qty=3", state="42501")
+            sql("RESET ROLE")
+        sql("SELECT id FROM scope_born", state="42P01")
+        sql("SELECT obj_description('scope_journal'::regclass::oid, 'pg_class')", rows=[["original"]])
+
+    def files():
+        return [path.read_bytes() if path.exists() else None for path in paths]
+
+    if review.server:
+        home = Path(review.server["dir"]) / "info"
+        paths = [home / ".permissions", home / ".grant_chain"]
+        # The current format cannot combine two grantors for SELECT.
+        sql("GRANT SELECT(qty), UPDATE ON scope_journal TO scope_reader", state="0A000")
+        before = files()
+        assert all(before)
+        journal = home / ".create_table_undo"
+    for steps in ("grant", "grant create", "grant comment", "create grant", "comment grant"):
+        sql("BEGIN", ready=b"T")
+        for step in steps.split():
+            if step == "grant":
+                sql("GRANT SELECT(qty), UPDATE ON scope_journal TO scope_extra", tag="GRANT", ready=b"T")
+                if review.server and steps.startswith("grant"):
+                    image = (journal / "catalog").read_bytes()
+                    assert image.startswith(b"CTUP1")
+                    assert len(image) == 5 + 64 + 2 * 8 + sum(map(len, before)) + 64
+                sql("SAVEPOINT before_cut", ready=b"T")
+                sql("REVOKE SELECT(id) ON scope_journal FROM scope_guest CASCADE", ready=b"T")
+                sql("ROLLBACK TO before_cut", ready=b"T")
+                sql("REVOKE SELECT(id) ON scope_journal FROM scope_guest CASCADE", ready=b"T")
+            elif step == "create":
+                sql("CREATE TABLE scope_born(id int)", tag="CREATE TABLE", ready=b"T")
+            else:
+                sql("COMMENT ON TABLE scope_journal IS 'changed'", tag="COMMENT", ready=b"T")
+        if review.server and steps != "grant":
+            assert (journal / "catalog").read_bytes().startswith(b"CTUC6")
+        restart_or_rollback(review, sql)
+        if review.server:
+            assert files() == before
+            assert not list(home.glob(".create_table_undo*"))
+        check_access()
+    sql("REVOKE SELECT(id) ON scope_journal FROM scope_guest", state="2BP01")
+    sql("REVOKE SELECT(id) ON scope_journal FROM scope_guest CASCADE")
+    sql("SET ROLE scope_reader")
+    sql("SELECT id FROM scope_journal", state="42501")
+    sql("RESET ROLE")
 
 
 def check_mixed_privileges(review, sql):
@@ -221,6 +352,8 @@ def main():
             sql(grant_table, state="0A000")
             access("scope_reader", True, False)
         check_mixed_privileges(review, sql)
+        check_privilege_recovery(review, sql)
+        check_membership_changes(review, sql)
         print(f"Table grant scope checks passed: {commands.checks}")
     finally:
         review.close()

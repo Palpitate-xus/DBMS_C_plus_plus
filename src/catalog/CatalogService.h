@@ -45,6 +45,10 @@ public:
     // replacement. Cold acquisition does not populate this service's cache.
     std::shared_ptr<CatalogManager> acquire(const std::string& dbname);
 
+    // Read-only leases never check out a mutable generation just because
+    // this transaction holds an exclusive metadata lock.
+    std::shared_ptr<const CatalogManager> acquireReadOnly(const std::string& dbname);
+
     // Remove the cached CatalogManager for `dbname` (e.g. on DROP DATABASE).
     // Retained leases remain alive. Eviction discards this service's model;
     // publication is explicit, not a retired generation's destructor effect.
@@ -123,8 +127,8 @@ private:
     static std::vector<PgAttributeRow> relationAttributes(const ReadCatalog& catalog, Oid relation);
     friend std::vector<ExprValue> readPartitionAncestors(const StorageEngine&,
         const std::string&, const Session*, const ExprValue&);
-    std::shared_ptr<CatalogManager> acquireImpl(const std::string& dbname,
-                                              bool cacheCold);
+    enum class Checkout { Borrow, Lease, ReadOnly };
+    std::shared_ptr<CatalogManager> acquireImpl(const std::string& dbname, Checkout mode);
 };
 
 } // namespace dbms

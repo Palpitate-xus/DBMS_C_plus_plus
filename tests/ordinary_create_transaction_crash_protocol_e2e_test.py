@@ -191,6 +191,69 @@ def main():
         committed_only(server)
         query(server, "SELECT id,payload FROM ordinary_owned;", [["1", "reused"]], tag="SELECT 1")
 
+    def reject_recovery(server, problem):
+        diagnostic = start_recovery(server)
+        process = server["process"]
+        deadline = time.monotonic() + 15
+        while process.poll() is None:
+            # A baseline that incorrectly opens the database should fail
+            # the test promptly, rather than waiting for a process timeout.
+            try:
+                with socket.create_connection(("127.0.0.1", server["port"]), timeout=0.2):
+                    pass
+            except OSError:
+                assert time.monotonic() < deadline, "recovery did not exit"
+                time.sleep(0.05)
+            else:
+                process.terminate()
+                process.wait(timeout=10)
+                raise AssertionError("startup accepted " + problem)
+        log = diagnostic.read_text()
+        assert process.returncode != 0, log
+        assert "could not recover CREATE TABLE undo" in log, log
+
+    def privilege_image(server):
+        setup(server)
+        query(server, "CREATE ROLE ordinary_reader")
+        query(server, "GRANT SELECT(id) ON ordinary_durable TO ordinary_reader", tag="GRANT")
+        home = Path(server["dir"]) / "info"
+        journal = home / ".create_table_undo"
+        image = journal / "catalog"
+        acl = [home / ".permissions", home / ".grant_chain"]
+        original = [path.read_bytes() for path in acl]
+
+        def edit():
+            query(server, "BEGIN", ready=b"T")
+            query(server, "GRANT SELECT(payload), UPDATE ON ordinary_durable TO ordinary_reader",
+                  ready=b"T", tag="GRANT")
+            assert image.read_bytes().startswith(b"CTUP1")
+            return image.read_bytes()
+
+        stale = edit()
+        query(server, "ROLLBACK")
+        valid = edit()
+        assert stale != valid
+        crash(server)
+        header = (journal / "header").read_bytes()
+        pending = [path.read_bytes() for path in acl]
+        assert all(a != b for a, b in zip(original, pending))
+        for broken, reason in [(valid[:-1], "a truncated ACL image"),
+                               (stale, "a different transaction's ACL image")]:
+            image.write_bytes(broken)
+            reject_recovery(server, reason)
+            assert image.read_bytes() == broken and (journal / "header").read_bytes() == header
+            assert [path.read_bytes() for path in acl] == pending
+        image.write_bytes(valid)
+        reconnect(server, start_recovery(server))
+        assert not list(home.glob(".create_table_undo*"))
+        assert [path.read_bytes() for path in acl] == original
+        query(server, "SET ROLE ordinary_reader")
+        query(server, "SELECT id FROM ordinary_durable", [["1"]])
+        query(server, "SELECT payload FROM ordinary_durable", [], state="42501")
+        query(server, "UPDATE ordinary_durable SET payload='wrong'", [], state="42501")
+        query(server, "RESET ROLE")
+        committed_only(server)
+
     def external_tablespace(server):
         work = Path(server["dir"])
         home = work / "info"
@@ -222,25 +285,7 @@ def main():
         table_list = (home / "tlist.lst").read_bytes()
         storage.rename(unavailable)
         try:
-            diagnostic = start_recovery(server)
-            process = server["process"]
-            deadline = time.monotonic() + 15
-            while process.poll() is None:
-                # A baseline that incorrectly opens the database should fail
-                # the test promptly, rather than waiting for a process timeout.
-                try:
-                    with socket.create_connection(("127.0.0.1", server["port"]), timeout=0.2):
-                        pass
-                except OSError:
-                    assert time.monotonic() < deadline, "recovery did not exit"
-                    time.sleep(0.05)
-                else:
-                    process.terminate()
-                    process.wait(timeout=10)
-                    raise AssertionError("startup accepted a missing tablespace directory")
-            log = diagnostic.read_text()
-            assert process.returncode != 0, log
-            assert "could not recover CREATE TABLE undo" in log, log
+            reject_recovery(server, "a missing tablespace directory")
             assert receipts_before == {path.name: path.read_bytes() for path in journal.iterdir()}
             assert (home / "tlist.lst").read_bytes() == table_list
             for name in tables:
@@ -358,7 +403,7 @@ def main():
     cases = [("ordinary", ordinary), ("shared_name_prefix", shared_name_prefix),
              ("owned_sequence", owned_sequence),
              ("savepoint", savepoint), ("savepoint_commit", savepoint_commit),
-             ("external_tablespace", external_tablespace)]
+             ("external_tablespace", external_tablespace), ("privilege_image", privilege_image)]
     for family in ("alter", "index", "serial", "inheritance", "unlogged"):
         cases.append(("mixed_" + family, lambda server, item=family: mixed_create(server, item)))
     for name, case in cases:

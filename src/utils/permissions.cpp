@@ -33,41 +33,50 @@ void persistAuthCatalog() {
     authCatalog().persistAll();
 }
 
-namespace {
-
 // Physical restore can evict info after a lookup selects a generation.
 // Keep one lease until the complete role check (including membership) ends.
 // acquire() alone does not bootstrap the reserved directory or cache a cold model.
 std::shared_ptr<const dbms::CatalogManager> readAuthCatalog() {
     auto& service = g_engine.catalogService();
     if (!service.has("info")) (void)authCatalog();
-    return service.acquire("info");
+    return service.acquireReadOnly("info");
 }
+
+namespace {
 
 std::optional<dbms::PgAuthIdRow> authByName(const std::string& name) {
     return readAuthCatalog()->getAuthIdByName(name);
 }
 
+enum class RoleSearch { Membership, InheritedPrivileges };
+
 bool roleMemberRecursive(const dbms::CatalogManager& catalog, dbms::Oid memberOid, dbms::Oid roleOid,
-                         std::unordered_set<dbms::Oid>& visited) {
+                         std::unordered_set<dbms::Oid>& visited, RoleSearch search) {
     if (!visited.insert(memberOid).second) return false;
     for (const auto& membership : catalog.findAuthMemberships(memberOid)) {
         if (membership.roleid == roleOid) return true;
-        if (roleMemberRecursive(catalog, membership.roleid, roleOid, visited)) return true;
+        // Membership and SET ROLE can cross a NOINHERIT role. Implicit
+        // privileges stop there, after considering the direct edge above.
+        if (search == RoleSearch::InheritedPrivileges) {
+            const auto parent = catalog.getAuthId(membership.roleid);
+            if (!parent || !parent->rolinherit) continue;
+        }
+        if (roleMemberRecursive(catalog, membership.roleid, roleOid, visited, search)) return true;
     }
     return false;
 }
 
-bool memberOf(const dbms::CatalogManager& catalog, dbms::Oid member, dbms::Oid role) {
+bool memberOf(const dbms::CatalogManager& catalog, dbms::Oid member, dbms::Oid role,
+              RoleSearch search = RoleSearch::Membership) {
     std::unordered_set<dbms::Oid> visited;
-    return roleMemberRecursive(catalog, member, role, visited);
+    return roleMemberRecursive(catalog, member, role, visited, search);
 }
 
 bool adminViaRole(const dbms::CatalogManager& catalog, const dbms::PgAuthIdRow& member) {
     if (member.rolsuper) return true;
     if (!member.rolinherit) return false;
     const auto admin = catalog.getAuthIdByName("admin");
-    return admin && memberOf(catalog, member.oid, admin->oid);
+    return admin && memberOf(catalog, member.oid, admin->oid, RoleSearch::InheritedPrivileges);
 }
 
 bool parseValidUntil(const std::string& value,
@@ -217,7 +226,7 @@ bool userHasRole(const std::string& username, const std::string& roleName) {
     const auto member = catalog->getAuthIdByName(username);
     if (!member || !member->rolinherit) return false;
     const auto role = catalog->getAuthIdByName(roleName);
-    return role && memberOf(*catalog, member->oid, role->oid);
+    return role && memberOf(*catalog, member->oid, role->oid, RoleSearch::InheritedPrivileges);
 }
 
 bool userIsAdminViaRole(const std::string& username) {

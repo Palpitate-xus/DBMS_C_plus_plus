@@ -2249,7 +2249,7 @@ string resolveTableName(Session& s, const string& name);
 string resolveTableName(Session& s, const string& name, bool foldUnquoted,
                         bool* ordinaryView = nullptr);
 static bool checkTablePermission(Session& s, const string& tname,
-                                 dbms::StorageEngine::TablePrivilege privilege);
+                                 dbms::StorageEngine::TablePrivilege privilege, bool* wholeTable = nullptr);
 static bool checkSelectColumnPermission(Session& s, const string& tname,
                                          const string& columns);
 static vector<string> splitConds(const string& s);
@@ -7598,7 +7598,7 @@ static string resolveSequencePrivilegeName(Session& session, const string& spell
     if (name.schema == "pg_temp") name.schema = sessionTempSchemaName(session);
     const auto path = name.schema.empty() ? dbms::effectiveRelationSearchPath(&session)
                                           : vector<string>{name.schema};
-    const auto catalog = g_engine.catalogService().acquire(session.currentDB);
+    const auto catalog = g_engine.catalogService().acquireReadOnly(session.currentDB);
     const auto relation = catalog->resolveRelationSnapshot(dbms::SQLParser::quoteIdentifier(name.name), path);
     if (!relation) throw dbms::DbError("42P01", "sequence does not exist");
     if (relation->relkind != 'S') throw dbms::DbError("42809", "relation is not a sequence");
@@ -7696,8 +7696,9 @@ static bool executeTablePrivilegeList(Session& session, const string& sql, bool 
     if (pos != end) throw syntax();
     if (isGrant && grantOption && std::find(grantees.begin(), grantees.end(), "public") != grantees.end())
         throw dbms::DbError("0LP01", "grant options can only be granted to roles");
+    const auto roles = readAuthCatalog();
     for (const auto& grantee : grantees) {
-        if (grantee != "public" && !authCatalog().getAuthIdByName(grantee))
+        if (grantee != "public" && !roles->getAuthIdByName(grantee))
             throw dbms::DbError("42704", "role \"" + grantee + "\" does not exist");
     }
     dbms::DdlTransaction transaction(session);
@@ -19919,25 +19920,14 @@ static bool handleDropConversion(const string& sql, Session& s) {
 }
 
 static bool checkTablePermission(Session& s, const string& tname,
-                                 dbms::StorageEngine::TablePrivilege priv) {
-    if (sessionIsAdmin(s)) return true; // admin bypass
-    if (!g_engine.hasPermission(s.currentDB, tname, effectiveSessionRole(s), priv)) {
-        // If there are column-level permissions for this privilege type,
-        // don't reject here; let the column-level check handle it.
-        if (priv == dbms::StorageEngine::TablePrivilege::Select ||
-            priv == dbms::StorageEngine::TablePrivilege::Insert ||
-            priv == dbms::StorageEngine::TablePrivilege::Update) {
-            auto perms = g_engine.getUserPermissions(s.currentDB, tname, effectiveSessionRole(s));
-            string target = (priv == dbms::StorageEngine::TablePrivilege::Select) ? "select" :
-                           (priv == dbms::StorageEngine::TablePrivilege::Insert) ? "insert" : "update";
-            for (const auto& p : perms) {
-                if (p == target || p == "all") return true;
-            }
-        }
-        cout << "permission denied on table " << tname << " (SQLSTATE 42501)" << endl;
-        return false;
-    }
-    return true;
+                                 dbms::StorageEngine::TablePrivilege priv, bool* wholeTable) {
+    using Scope = dbms::StorageEngine::PrivilegeScope;
+    const auto scope = sessionIsAdmin(s) ? Scope::Table :
+        g_engine.privilegeScope(s.currentDB, tname, effectiveSessionRole(s), priv);
+    if (wholeTable) *wholeTable = scope == Scope::Table;
+    if (scope != Scope::None) return true;
+    cout << "permission denied on table " << tname << " (SQLSTATE 42501)" << endl;
+    return false;
 }
 
 // Check column-level SELECT permission. columnsStr is comma-separated column list (or "*").
@@ -22000,16 +21990,18 @@ class PreparedWithDmlRuntime {
         return range.relationSchema.empty() || range.relationSchema=="public"
             ? range.relationName : range.relationSchema+"__"+range.relationName;
     }
-    void checkPhysicalSourcePermission(const dbms::Stmt* owner,
+    bool checkPhysicalSourcePermission(const dbms::Stmt* owner,
             const dbms::PreparedQuery::SourceRange& range, const string& table,
             const dbms::TableSchema& schema) const {
-        if (canReadWholeTable(session_, table)) return;
-        if(!checkTablePermission(session_,table,dbms::StorageEngine::TablePrivilege::Select))
+        bool wholeTable = false;
+        if (!checkTablePermission(session_, table, dbms::StorageEngine::TablePrivilege::Select, &wholeTable))
             throw dbms::DbError("42501", "permission denied for table " + table);
+        if (wholeTable) return true;
         const auto columns=selectedColumns(owner,range,schema);
         if(!columns.empty() && !g_engine.hasColumnPermission(session_.currentDB,table,
             effectiveSessionRole(session_),dbms::StorageEngine::TablePrivilege::Select,columns))
             throw dbms::DbError("42501", "permission denied for selected columns of table " + table);
+        return false;
     }
     static bool ordinaryPhysicalRange(const dbms::PreparedQuery::SourceRange& range) {
         return range.source && range.source->type==dbms::FromItem::Type::Table &&
@@ -22602,7 +22594,7 @@ class PreparedWithDmlRuntime {
                     }
                 }
                 if(scanSchema.len()!=range.columns.size())throw dbms::DbError("XX000","mutation source descriptor differs from physical relation");
-                checkPhysicalSourcePermission(owner,range,table,scanSchema);
+                const bool wholeTable = checkPhysicalSourcePermission(owner,range,table,scanSchema);
                 dbms::OpPtr physicalScan;
                 const auto* select=dynamic_cast<const dbms::SelectStmt*>(owner);
                 if (item->tableSample) {
@@ -22623,7 +22615,7 @@ class PreparedWithDmlRuntime {
                         physicalScan = std::move(sampled);
                     }
                 } else if(!materializedSource && readRoot_ && select && !hasCurrentQueryWindows(select) && ordinaryPhysicalRange(range) &&
-                   !item->only && canReadWholeTable(session_,table)) {
+                   !item->only && wholeTable) {
                     const auto descendants=dbms::inheritedTableDescendants(g_engine,session_.currentDB,table);
                     if(dbms::supportsInheritedTableSource(g_engine,session_.currentDB,scanSchema,descendants))
                         physicalScan=dbms::makeInheritedTableSource(g_engine,session_.currentDB,scanSchema,range,descendants,true);
@@ -35431,8 +35423,10 @@ static bool executeInternal(const string& rawSql, Session& s,
             // error rather than degrading a legacy stdout diagnostic to XX000.
             throw dbms::DbError("42P01", "relation \"" + tnameOrig + "\" does not exist");
         }
+        bool wholeTable = true;
         if (queryDb != "pg_catalog" && queryDb != "information_schema" &&
-            !isTempTable(s, tnameOrig) && !checkTablePermission(s, tname, dbms::StorageEngine::TablePrivilege::Select)) return true;
+            !isTempTable(s, tnameOrig) &&
+            !checkTablePermission(s, tname, dbms::StorageEngine::TablePrivilege::Select, &wholeTable)) return true;
 
         TableSchema tbl = g_engine.getTableSchema(queryDb, tname);
         if (queryDb == s.currentDB && originalSelect && originalSelect->fromClause &&
@@ -35463,7 +35457,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                        return dynamic_cast<const dbms::ColumnRefExpr*>(item.expr.get()) ||
                               arrayCastColumn(item.expr.get());
                    }) &&
-            !isTempTable(s, tnameOrig) && !canReadWholeTable(s, tname) &&
+            !wholeTable &&
             dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*originalSelect)) {
             auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(queryDb, effectiveRawSql));
             executePreparedReadReceiver(s, query);
@@ -35536,8 +35530,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
             columns != "*" && columns.find('*') != string::npos)
             expandTableProjectionStars(columns, originalSelect->selectList, sourceRange, tbl);
-        if (queryDb != "pg_catalog" && queryDb != "information_schema" &&
-            !isTempTable(s, tnameOrig) && !checkSelectColumnPermission(s, tname, columns)) return true;
+        if (!wholeTable && !checkSelectColumnPermission(s, tname, columns)) return true;
         set<string> visibleColumns;
         for (size_t i = 0; i < tbl.len(); ++i) {
             visibleColumns.insert(tbl.cols[i].dataName);

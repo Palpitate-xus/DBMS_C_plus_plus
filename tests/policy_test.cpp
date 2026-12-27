@@ -279,6 +279,25 @@ static void test_rls_visible_source_scan() {
     assert(g_engine.getApplicablePolicies(db, "inherited_acl", "SELECT",
                                           noinheritMemberName).empty());
 
+    // An indirect membership still permits SET ROLE. A NOINHERIT
+    // intermediate role prevents implicit access and policy selection.
+    const std::string nestedName = "rls_nested_member_test";
+    ensureRole(nestedName, false, false);
+    assert(grantRoleToUser(noinheritMemberName, nestedName) == 0);
+    assert(userIsMemberOfRole(nestedName, inheritedParentName));
+    assert(canSetRole(nestedName, inheritedParentName));
+    assert(userHasRole(nestedName, noinheritMemberName));
+    assert(!userHasRole(nestedName, inheritedParentName));
+    assert(!g_engine.hasPermission(db, "inherited_acl", nestedName,
+                                   dbms::StorageEngine::TablePrivilege::Select));
+    assert(g_engine.getApplicablePolicies(db, "inherited_acl", "SELECT", nestedName).empty());
+    assert(grantRoleToUser(inheritedParentName, nestedName) == 0);
+    assert(userHasRole(nestedName, inheritedParentName));
+    assert(g_engine.getApplicablePolicies(db, "inherited_acl", "SELECT", nestedName).size() == 1);
+    assert(revokeRoleFromUser(inheritedParentName, nestedName));
+    assert(revokeRoleFromUser(noinheritMemberName, nestedName));
+    assert(dropRole(nestedName));
+
     auto inheritedMember = auth.getAuthIdByName(noinheritMemberName);
     assert(inheritedMember);
     inheritedMember->rolinherit = true;

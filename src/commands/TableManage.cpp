@@ -2367,6 +2367,8 @@ const std::array<const char*, 13> kCreateUndoCatalogPaths = {
     ".grant_chain", kClassPath, kAttributePath,
     kAttrdefPath, kDependPath, "pg_catalog/pg_constraint.cat",
     "pg_catalog/pg_type.cat", kDescriptionPath};
+using CreateUndoFiles = std::vector<std::optional<std::string>>;
+constexpr std::array<const char*, 2> kPrivilegeUndoPaths = {".permissions", ".grant_chain"};
 constexpr std::array<const char*, 2> kCommentUndoPaths = {kCommentsPath, kDescriptionPath};
 constexpr size_t kCreateUndoV2PathCount = 10;
 constexpr size_t kCreateUndoV3PathCount = 11;
@@ -2400,7 +2402,7 @@ bool readCreateUndoFile(const std::filesystem::path& path, size_t limit,
 bool captureCreateUndoFiles(const std::filesystem::path& database,
                             const std::string& header, const char* version,
                             const char* const* paths, size_t pathCount,
-                            std::string& image) {
+                            std::string& image, const CreateUndoFiles* originalPrivileges = nullptr) {
     std::error_code error;
     if (std::filesystem::symlink_status(database / "pg_catalog", error).type() !=
             std::filesystem::file_type::directory || error) return false;
@@ -2409,8 +2411,15 @@ bool captureCreateUndoFiles(const std::filesystem::path& database,
         constexpr size_t overhead = 8 + create_table_undo::digestBytes;
         if (image.size() > kCreateUndoImageLimit - overhead) return false;
         std::optional<std::string> bytes;
-        if (!readCreateUndoFile(database / paths[i],
-                                kCreateUndoImageLimit - image.size() - overhead, bytes)) return false;
+        const auto remaining = kCreateUndoImageLimit - image.size() - overhead;
+        const std::string_view path = paths[i];
+        if (originalPrivileges && (path == kPrivilegeUndoPaths[0] || path == kPrivilegeUndoPaths[1])) {
+            // A later CREATE must preserve the ACL from before the first
+            // GRANT, including the distinction between missing and empty.
+            const auto& original = originalPrivileges->at(path == kPrivilegeUndoPaths[0] ? 0 : 1);
+            if (original && original->size() > remaining) return false;
+            bytes = original;
+        } else if (!readCreateUndoFile(database / paths[i], remaining, bytes)) return false;
         relation_name_codec::append(image, bytes ? bytes->size() + 1 : 0, 8);
         if (bytes) image += *bytes;
     }
@@ -2419,11 +2428,12 @@ bool captureCreateUndoFiles(const std::filesystem::path& database,
 }
 
 bool captureCreateUndoCatalog(const std::filesystem::path& database,
-                              const std::string& header, std::string& image) {
+                              const std::string& header, std::string& image,
+                              const CreateUndoFiles* originalPrivileges = nullptr) {
     return captureCreateUndoFiles(database, header, "CTUC6", kCreateUndoCatalogPaths.data(),
-                                  kCreateUndoCatalogPaths.size(), image) ||
+                                  kCreateUndoCatalogPaths.size(), image, originalPrivileges) ||
            captureCreateUndoFiles(database, header, "CTUC5", kCreateUndoCatalogPaths.data(),
-                                  kCreateUndoV5PathCount, image);
+                                  kCreateUndoV5PathCount, image, originalPrivileges);
 }
 
 bool restoreCreateUndoPath(const std::filesystem::path& path, const std::optional<std::string>& bytes,
@@ -2437,7 +2447,6 @@ bool restoreCreateUndoPath(const std::filesystem::path& path, const std::optiona
     return type == std::filesystem::file_type::not_found || index_file::removeDurably(path);
 }
 
-using CreateUndoFiles = std::vector<std::optional<std::string>>;
 
 bool decodeCreateUndoFiles(const std::string& image, size_t pathCount, CreateUndoFiles& before) {
     constexpr size_t digest = create_table_undo::digestBytes;
@@ -2614,6 +2623,14 @@ bool restoreCreateUndoFiles(const std::filesystem::path& database,
         return true;
     }
     if (view) return !catalog && !comments && restoreViewUndo(database, *view, binding);
+    if (catalog && catalog->compare(0, 69, "CTUP1" + binding) == 0) {
+        CreateUndoFiles privileges;
+        if (requireCatalog || comments ||
+            !decodeCreateUndoFiles(*catalog, kPrivilegeUndoPaths.size(), privileges)) return false;
+        for (size_t i = 0; i < privileges.size(); ++i)
+            if (!restoreCreateUndoPath(database / kPrivilegeUndoPaths[i], privileges[i])) return false;
+        return true;
+    }
     CreateUndoFiles oldCatalog, oldComments;
     bool legacyDescriptions = false;
     if (catalog) {
@@ -62080,7 +62097,8 @@ static bool discardPhysicalBackupTree(const std::filesystem::path& path) {
 static bool validPhysicalBackupSource(
     const std::filesystem::path& source, std::string& sourceDatabase);
 
-bool StorageEngine::ensureCreateUndoImage(const std::string& dbname, bool commentsOnly) {
+bool StorageEngine::ensureCreateUndoImage(const std::string& dbname, UndoScope scope) {
+    const bool commentsOnly = scope == UndoScope::Comments;
     const auto& context = transactionContext();
     if (context.txnDB != dbname || !context.databaseExclusiveLock ||
         !context.databaseExclusiveLock->owns_lock()) return false;
@@ -62098,10 +62116,15 @@ bool StorageEngine::ensureCreateUndoImage(const std::string& dbname, bool commen
         const auto header = create_table_undo::encodeHeader(
             {context.currentTxnId, wal->timelineId(), anchor});
         if (header.empty()) return false;
-        const bool captured = commentsOnly
-            ? captureCreateUndoFiles(directory, header, "CTUA1", kCommentUndoPaths.data(),
-                                     kCommentUndoPaths.size(), image)
-            : captureCreateUndoCatalog(directory, header, image);
+        bool captured;
+        if (scope == UndoScope::Privileges)
+            captured = captureCreateUndoFiles(directory, header, "CTUP1", kPrivilegeUndoPaths.data(),
+                                              kPrivilegeUndoPaths.size(), image);
+        else if (commentsOnly)
+            captured = captureCreateUndoFiles(directory, header, "CTUA1", kCommentUndoPaths.data(),
+                                              kCommentUndoPaths.size(), image);
+        else
+            captured = captureCreateUndoCatalog(directory, header, image);
         if (!captured ||
             (anchor != 0 && !wal->XLogFlush(anchor))) return false;
         if (!publishCreateUndo(directory, commentsOnly ? kCommentUndoMember : "catalog", image, header))
@@ -62115,9 +62138,23 @@ bool StorageEngine::ensureCreateUndoImage(const std::string& dbname, bool commen
             !header || !create_table_undo::decodeHeader(*header, owner) ||
             owner.xid != context.currentTxnId || owner.timeline != wal->timelineId())
             return false;
+        const auto catalogPath = journal / "catalog";
+        const bool hasCatalog = pathEntryExists(catalogPath, error);
+        if (error) return false;
+        if (hasCatalog && createUndoImageStartsWith(catalogPath, "CTUP1")) {
+            std::optional<std::string> image;
+            CreateUndoFiles original;
+            if (!readCreateUndoFile(catalogPath, kCreateUndoImageLimit, image) || !image ||
+                image->compare(0, 69, "CTUP1" + createUndoBinding(directory, *header)) != 0 ||
+                !decodeCreateUndoFiles(*image, kPrivilegeUndoPaths.size(), original)) return false;
+            if (scope == UndoScope::Privileges) return true;
+            // Publish one complete replacement before touching any additional
+            // file. Either generation can undo the preceding ACL statements.
+            std::string catalog;
+            return captureCreateUndoCatalog(directory, *header, catalog, &original) &&
+                   index_file::writeAtomically(catalogPath, catalog);
+        }
         if (!commentsOnly) {
-            const bool hasCatalog = pathEntryExists(journal / "catalog", error);
-            if (error) return false;
             if (!hasCatalog) {
                 // COMMENT was the first writer. Capture the table-related
                 // files before a CREATE birth becomes durable.
@@ -68609,7 +68646,7 @@ bool StorageEngine::beginCreateTableUndo(const std::string& dbname) {
 }
 
 std::function<bool()> StorageEngine::prepareCommentUndo(const std::string& dbname, bool compatibilityFile) {
-    if (!beginCreateTableUndo(dbname) || hasTransactionBackup() || !ensureCreateUndoImage(dbname, true)) return {};
+    if (!beginCreateTableUndo(dbname) || hasTransactionBackup() || !ensureCreateUndoImage(dbname, UndoScope::Comments)) return {};
     const auto root = dbPath(dbname);
     const auto journal = root / kCreateUndo;
     if (!createUndoImageStartsWith(journal / kCommentUndoMember, "CTUA1") &&
@@ -75241,9 +75278,23 @@ static constexpr const char* GRANT_OPTION_MARK = "__grant__";
 // PostgreSQL ACL entries can target the session role, any role inherited by
 // that session role, or PUBLIC. Keep this resolution in the storage ACL
 // implementation so table- and column-level checks use identical semantics.
-static bool aclGranteeMatches(const std::string& grantee, const std::string& username) {
-    return grantee == username || grantee == "public" || userHasRole(username, grantee);
-}
+class AclGrantees {
+    const std::string& username_;
+    std::optional<std::unordered_set<std::string>> inherited_;
+public:
+    explicit AclGrantees(const std::string& username) : username_(username) {}
+
+    bool matches(const std::string& grantee) {
+        if (grantee == username_ || grantee == "public") return true;
+        // A single ACL scan sees one membership graph. Do not keep it
+        // across scans: SET ROLE and membership changes take effect then.
+        if (!inherited_) {
+            const auto roles = readAuthCatalog()->inheritedPrivilegeRoleNames(username_);
+            inherited_.emplace(roles.begin(), roles.end());
+        }
+        return inherited_->count(grantee) != 0;
+    }
+};
 
 // PostgreSQL table owners have implicit privileges and grant options. Keep
 // this in the same ACL resolution layer as explicit grants so AST and legacy
@@ -75436,7 +75487,7 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
     std::unordered_map<std::string, size_t> roleOrder;
     bool globalAccess = false;
     if (!administrator) {
-        roles = authCatalog().inheritedPrivilegeRoleNames(actor);
+        roles = readAuthCatalog()->inheritedPrivilegeRoleNames(actor);
         for (size_t i = 0; i < roles.size(); ++i) roleOrder.emplace(roles[i], i);
         for (const auto& [key, scope] : permissions) {
             const auto& [role, object, right] = key;
@@ -75659,7 +75710,8 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
     }
     // The existing metadata journal protects both files from process loss.
     // Savepoints also retain each individual statement's earlier image.
-    if (!ensureCreateUndoImage(dbname)) throw DbError("58030", "could not journal table privileges");
+    if (!ensureCreateUndoImage(dbname, UndoScope::Privileges))
+        throw DbError("58030", "could not journal table privileges");
     context.hasScopedMetadataUndo = true;
     const auto undo = [acl, chain, oldAcl, oldChain] {
         const bool restoredAcl = restoreCreateUndoPath(acl, oldAcl);
@@ -75894,26 +75946,35 @@ bool StorageEngine::revoke(const std::string& dbname, const std::string& tablena
 
 bool StorageEngine::hasPermission(const std::string& dbname, const std::string& tablename,
                                   const std::string& username, TablePrivilege priv) const {
-    if (!isSequencePrivilege(tablename) && tableOwnerMatches(*this, dbname, tablename, username)) return true;
-    auto ppath = permPath(dbname);
-    if (!std::filesystem::exists(ppath)) return false;
-    std::string target = privToStr(priv);
-    std::ifstream ifs(ppath);
+    return privilegeScope(dbname, tablename, username, priv) == PrivilegeScope::Table;
+}
+
+StorageEngine::PrivilegeScope StorageEngine::privilegeScope(
+        const std::string& dbname, const std::string& tablename,
+        const std::string& username, TablePrivilege priv) const {
+    if (!isSequencePrivilege(tablename) && tableOwnerMatches(*this, dbname, tablename, username))
+        return PrivilegeScope::Table;
+    const std::string target = privToStr(priv);
+    AclGrantees grantees(username);
+    std::ifstream input(permPath(dbname));
+    PrivilegeScope result = PrivilegeScope::None;
     std::string line;
-    bool hasDbLevel = false;
-    while (std::getline(ifs, line)) {
-        if (line.empty()) continue;
-        std::stringstream ss(line);
-        std::string u, t, p, cols;
-        ss >> u >> t >> p;
-        std::getline(ss, cols);
-        if (!aclGranteeMatches(u, username)) continue;
-        if (t == tablename && (p == "all" || p == target)) {
-            if (colsEmptyIgnoreGrant(cols)) return true;
-        }
-        if (t == "*" && priv != TablePrivilege::Truncate && (p == "all" || p == target)) hasDbLevel = true;
+    while (std::getline(input, line)) {
+        std::istringstream fields(line);
+        std::string grantee, object, right, columns;
+        if (!(fields >> grantee >> object >> right) ||
+            (right != target && right != "all") ||
+            (object != tablename && object != "*") ||
+            !grantees.matches(grantee)) continue;
+        if (object == "*" && priv != TablePrivilege::Truncate) return PrivilegeScope::Table;
+        if (object != tablename) continue;
+        std::getline(fields, columns);
+        if (colsEmptyIgnoreGrant(columns)) return PrivilegeScope::Table;
+        // A later inherited or public grant can still cover the whole table.
+        if (priv == TablePrivilege::Select || priv == TablePrivilege::Insert || priv == TablePrivilege::Update)
+            result = PrivilegeScope::Columns;
     }
-    return hasDbLevel;
+    return result;
 }
 
 bool StorageEngine::hasGrantOption(const std::string& dbname, const std::string& tablename,
@@ -75922,6 +75983,7 @@ bool StorageEngine::hasGrantOption(const std::string& dbname, const std::string&
     auto ppath = permPath(dbname);
     if (!std::filesystem::exists(ppath)) return false;
     std::string target = privToStr(priv);
+    AclGrantees grantees(username);
     std::ifstream ifs(ppath);
     std::string line;
     while (std::getline(ifs, line)) {
@@ -75931,9 +75993,8 @@ bool StorageEngine::hasGrantOption(const std::string& dbname, const std::string&
         ss >> u >> t >> p;
         std::getline(ss, cols);
         if (!cols.empty() && cols[0] == ' ') cols = cols.substr(1);
-        if (!aclGranteeMatches(u, username)) continue;
         if (t != tablename && t != "*") continue;
-        if (p == "all" || p == target) {
+        if ((p == "all" || p == target) && grantees.matches(u)) {
             auto colList = parseColumns(cols);
             for (const auto& c : colList) {
                 if (c == GRANT_OPTION_MARK) return true;
@@ -75951,6 +76012,7 @@ bool StorageEngine::hasColumnPermission(const std::string& dbname, const std::st
     auto ppath = permPath(dbname);
     if (!std::filesystem::exists(ppath)) return false;
     std::string target = privToStr(priv);
+    AclGrantees grantees(username);
     std::set<std::string> allowedCols;
     bool hasTableLevel = false;
     bool hasDbLevel = false;
@@ -75964,8 +76026,9 @@ bool StorageEngine::hasColumnPermission(const std::string& dbname, const std::st
             ss >> u >> t >> p;
             std::getline(ss, cols);
             if (!cols.empty() && cols[0] == ' ') cols = cols.substr(1);
-            if (!aclGranteeMatches(u, username)) continue;
-            if (t == "*" && (p == "all" || p == target)) hasDbLevel = true;
+            if ((t != tablename && t != "*") || (p != "all" && p != target) ||
+                !grantees.matches(u)) continue;
+            if (t == "*") hasDbLevel = true;
             if (t != tablename) continue;
             if (p == "all") hasTableLevel = true;
             if (p == target) {
@@ -76004,6 +76067,7 @@ std::vector<std::string> StorageEngine::getUserPermissions(
     }
     auto ppath = permPath(dbname);
     if (!std::filesystem::exists(ppath)) return result;
+    AclGrantees grantees(username);
     std::ifstream ifs(ppath);
     std::string line;
     while (std::getline(ifs, line)) {
@@ -76011,7 +76075,7 @@ std::vector<std::string> StorageEngine::getUserPermissions(
         std::stringstream ss(line);
         std::string u, t, p;
         ss >> u >> t >> p;
-        if (t == tablename && aclGranteeMatches(u, username)) result.push_back(p);
+        if (t == tablename && grantees.matches(u)) result.push_back(p);
     }
     return result;
 }

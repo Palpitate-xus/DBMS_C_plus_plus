@@ -2021,6 +2021,9 @@ public:
                 const std::vector<std::string>& columns = {},
                 bool cascade = false,
                 bool grantOptionOnly = false);
+    enum class PrivilegeScope { None, Columns, Table };
+    PrivilegeScope privilegeScope(const std::string& dbname, const std::string& tablename,
+                                  const std::string& username, TablePrivilege priv) const;
     bool hasPermission(const std::string& dbname, const std::string& tablename,
                        const std::string& username, TablePrivilege priv) const;
     bool hasGrantOption(const std::string& dbname, const std::string& tablename,
@@ -2797,7 +2800,8 @@ private:
     friend class DdlTransaction;
     void lockDatabaseForDdl();
     bool recordCreateTableUndo(const std::string& dbname, const TableSchema& table);
-    bool ensureCreateUndoImage(const std::string& dbname, bool commentsOnly = false);
+    enum class UndoScope { Catalog, Comments, Privileges };
+    bool ensureCreateUndoImage(const std::string& dbname, UndoScope scope = UndoScope::Catalog);
     bool recoverCreateTableUndo(const std::string& dbname,
                                 const std::set<uint64_t>& committed,
                                 const std::set<uint64_t>& aborted,

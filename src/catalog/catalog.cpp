@@ -2553,7 +2553,9 @@ std::vector<std::string> CatalogManager::inheritedPrivilegeRoleNames(const std::
         for (const auto role : roles) {
             if (!seen.insert(role).second) continue;
             if (const auto* inherited = findAuthIdUnlocked(role)) {
-                pending.push_back(role);
+                // The member inherits this role's own grants. NOINHERIT
+                // stops traversal to the next role, not access to this one.
+                if (inherited->rolinherit) pending.push_back(role);
                 result.push_back(inherited->rolname);
             }
         }

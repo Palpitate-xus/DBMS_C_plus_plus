@@ -2,6 +2,7 @@
 
 #include "Session.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@ struct user {
 };
 
 dbms::CatalogManager& authCatalog();
+std::shared_ptr<const dbms::CatalogManager> readAuthCatalog();
 void persistAuthCatalog();
 
 // Authentication and role state is cluster-scoped and stored in the catalog

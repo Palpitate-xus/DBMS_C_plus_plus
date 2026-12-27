@@ -26,12 +26,15 @@ int main() {
     };
     bool valid = true;
     const auto read = [&](const std::set<std::string>& expected, const char* phase) {
-        std::set<std::string> actual, fromLease, fromExists, fromNames;
+        std::set<std::string> actual, fromLease, fromReadOnly, fromExists, fromNames;
         std::string state;
         std::thread backend([&] {
             try {
                 for (const auto& row : engine.catalogService().metadataSnapshot(database).namespaces)
                     if (observed.count(row.nspname)) actual.insert(row.nspname);
+                const auto snapshot = engine.catalogService().acquireReadOnly(database);
+                for (const auto& schema : observed)
+                    if (snapshot->findNamespaceByName(schema)) fromReadOnly.insert(schema);
                 const auto reader = engine.catalogService().acquire(database);
                 for (const auto& schema : observed)
                     if (reader->findNamespaceByName(schema)) fromLease.insert(schema);
@@ -44,7 +47,7 @@ int main() {
         });
         backend.join();
         const bool passed = state.empty() && actual == expected && fromLease == expected &&
-            fromExists == expected && fromNames == expected;
+            fromReadOnly == expected && fromExists == expected && fromNames == expected;
         std::cout << "[SAME ENGINE CATALOG] " << phase << " state=" << state
                   << " snapshot_count=" << actual.size() << " lease_count=" << fromLease.size()
                   << " exists_count=" << fromExists.size() << " names_count=" << fromNames.size()
@@ -52,8 +55,17 @@ int main() {
         valid = valid && passed;
     };
     assert(engine.beginTransaction(database, true) == DBStatus::OK);
+    // Merely reading a role or sequence while holding the DDL lock must
+    // not fork the current generation. The first mutable checkout must.
+    auto before = engine.catalogService().acquireReadOnly(database);
+    assert(before == committedLease);
+    auto writer = engine.catalogService().acquire(database);
+    assert(writer != before);
+    assert(engine.catalogService().acquireReadOnly(database) == writer);
     assert(engine.dropSchema(database, "committed_namespace", false) == DBStatus::OK);
     assert(engine.createSchema(database, "uncommitted_namespace") == DBStatus::OK);
+    assert(engine.catalogService().acquireReadOnly(database)->findNamespaceByName("uncommitted_namespace"));
+    assert(!before->findNamespaceByName("uncommitted_namespace"));
     read({"committed_namespace"}, "uncommitted writer");
     assert(engine.rollbackTransaction() == DBStatus::OK);
     read({"committed_namespace"}, "after full rollback");

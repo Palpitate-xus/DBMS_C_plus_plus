@@ -647,15 +647,19 @@ bool initializeCreatedDatabaseCatalog(const StorageEngine& engine,const std::str
 }
 
 CatalogManager& CatalogService::get(const std::string& dbname) {
-    return *acquireImpl(dbname, true);
+    return *acquireImpl(dbname, Checkout::Borrow);
 }
 
 std::shared_ptr<CatalogManager> CatalogService::acquire(const std::string& dbname) {
-    return acquireImpl(dbname, false);
+    return acquireImpl(dbname, Checkout::Lease);
+}
+
+std::shared_ptr<const CatalogManager> CatalogService::acquireReadOnly(const std::string& dbname) {
+    return acquireImpl(dbname, Checkout::ReadOnly);
 }
 
 std::shared_ptr<CatalogManager> CatalogService::acquireImpl(
-    const std::string& dbname, bool cacheCold) {
+    const std::string& dbname, Checkout mode) {
     // Actual database ownership precedes the service/model mutex. A durable
     // file publication during a foreign parent transaction is not COMMIT.
     const auto ownership = engine_.catalogReadOwnership(dbname);
@@ -664,7 +668,11 @@ std::shared_ptr<CatalogManager> CatalogService::acquireImpl(
         throw DbError("3D000", "catalog database does not exist");
     std::lock_guard<std::mutex> lock(mutex_);
     const auto selectOwnedGeneration = [&](CachedCatalog& cached) {
-        if (!ownership.writeTransaction) {
+        // An ACL or sequence lookup changes no catalog rows. Keep the
+        // current generation as the committed one until the first mutable
+        // checkout. Never discard an active writer's private generation.
+        if (!ownership.writeTransaction ||
+            (mode == Checkout::ReadOnly && cached.writeTransaction != ownership.writeTransaction)) {
             cached.committed.reset();
             cached.writeTransaction = 0;
         } else if (cached.writeTransaction != ownership.writeTransaction) {
@@ -706,7 +714,7 @@ std::shared_ptr<CatalogManager> CatalogService::acquireImpl(
         !replacement->persistAll())
         throw DbError("58030", "cannot publish initial catalog generation");
     // Copy-on-refresh preserves existing owned generations and their rows.
-    if (cacheCold || found != cache_.end()) {
+    if (mode == Checkout::Borrow || found != cache_.end()) {
         std::shared_ptr<CatalogManager> committed;
         if (found != cache_.end() && ownership.writeTransaction &&
             found->second.writeTransaction == ownership.writeTransaction)
