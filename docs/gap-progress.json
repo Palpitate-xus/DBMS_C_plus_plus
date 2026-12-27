@@ -2,6 +2,14 @@
   "source": "docs/postgresql-18-gap-audit.md",
   "recent_updates": [
     {
+      "issue": "2026-12-27 Sort a single projected value without duplicating the key",
+      "gap_ids": ["OPT-10"],
+      "status": "partial",
+      "evidence": ["src/executor/ExecutionPlan.cpp", "docs/test-report.md", "docs/compatibility-contract.md", "docs/postgresql-comparison.md", "docs/performance-report-2026-10-30.md"],
+      "tests": ["tests/integer_cast_range_protocol_e2e_test.py", "tests/typed_sort_operator_test.cpp", "tests/sort_spill_io_test.cpp"],
+      "verification": ["e50ad574 verified one-column sorting, ties, NULLs, long text, interleaved portals, restart and scratch-file errors. All 2,180 registered programs, 512 PostgreSQL comparisons and 1,840 extra SQL cases passed. The sort driver passed 27 checks with and without ASan and UBSan. Measured 21 queries for eight rounds against 8b1ff78e, 8ef3c92d and PostgreSQL 18.6.", "Other operators still need work_mem enforcement. A wide range can still require a heap scan."]
+    },
+    {
       "issue": "2026-12-27 Stream forward reads and keep only computed outputs and keys in eligible sorts",
       "gap_ids": ["OPT-10", "OPT-11"],
       "status": "partial",
@@ -18399,7 +18407,7 @@
     {"id":"OPT-07","status":"unverified","evidence":[]},
     {"id":"OPT-08","status":"unverified","evidence":[]},
     {"id":"OPT-09","status":"unverified","evidence":[]},
-    {"id":"OPT-10","status":"partial","evidence":["src/executor/ExecutionPlan.cpp","src/executor/GroupedRowSort.cpp","src/executor/BoundedSortRuns.h","docs/test-report.md","docs/performance-report-2026-10-30.md","src/expression/ExprEvaluator.cpp","docs/compatibility-contract.md","docs/postgresql-comparison.md","src/main.cpp"],"tests":["tests/sort_spill_memory_test.cpp","tests/sort_spill_io_test.cpp","tests/sort_spill_protocol_e2e_test.py","tests/typed_sort_spill_protocol_e2e_test.py","tests/work_mem_session_protocol_e2e_test.py","tests/grouped_row_sort_test.cpp","tests/grouped_row_sort_spill_test.cpp","tests/bounded_sort_runs_test.cpp","tests/inherited_group_sort_spill_protocol_e2e_test.py","tests/primary_key_catalog_protocol_e2e_test.py","tests/internal_char_comparison_protocol_e2e_test.py","tests/executor_sort_interrupt_test.cpp","tests/integer_cast_range_protocol_e2e_test.py","tests/set_sort_spill_protocol_e2e_test.py","tests/composed_group_spill_protocol_e2e_test.py","tests/typed_sort_operator_test.cpp"],"commits":["830c7cce","c9b0b938","781fa879","4261c205","3eb12871"]},
+    {"id":"OPT-10","status":"partial","evidence":["src/executor/ExecutionPlan.cpp","src/executor/GroupedRowSort.cpp","src/executor/BoundedSortRuns.h","docs/test-report.md","docs/performance-report-2026-10-30.md","src/expression/ExprEvaluator.cpp","docs/compatibility-contract.md","docs/postgresql-comparison.md","src/main.cpp"],"tests":["tests/sort_spill_memory_test.cpp","tests/sort_spill_io_test.cpp","tests/sort_spill_protocol_e2e_test.py","tests/typed_sort_spill_protocol_e2e_test.py","tests/work_mem_session_protocol_e2e_test.py","tests/grouped_row_sort_test.cpp","tests/grouped_row_sort_spill_test.cpp","tests/bounded_sort_runs_test.cpp","tests/inherited_group_sort_spill_protocol_e2e_test.py","tests/primary_key_catalog_protocol_e2e_test.py","tests/internal_char_comparison_protocol_e2e_test.py","tests/executor_sort_interrupt_test.cpp","tests/integer_cast_range_protocol_e2e_test.py","tests/set_sort_spill_protocol_e2e_test.py","tests/composed_group_spill_protocol_e2e_test.py","tests/typed_sort_operator_test.cpp"],"commits":["830c7cce","c9b0b938","781fa879","4261c205","3eb12871","e50ad574"]},
     {"id":"OPT-11","status":"partial","evidence":["src/main.cpp","src/executor/ExecutionPlan.cpp","docs/test-report.md","docs/compatibility-contract.md","docs/postgresql-comparison.md","docs/performance-report-2026-10-30.md"],"commits":["3eb12871"],"tests":["tests/integer_cast_range_protocol_e2e_test.py","tests/typed_sort_operator_test.cpp","tests/sort_spill_io_test.cpp"]},
     {"id":"OPT-12","status":"unverified","evidence":[]},
     {"id":"OPT-13","status":"unverified","evidence":[]},

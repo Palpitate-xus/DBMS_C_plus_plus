@@ -726,6 +726,21 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="datum-sort-20261227"></a>
+
+## 只查一列并按它排序
+
+例如，按编号取出前 1,900 条消息的编号。在空库执行[下面的建表示例](#forward-rows-20261227)，然后运行这两条查询。
+
+```sql
+EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+SELECT id FROM messages WHERE id < 1900 ORDER BY id;
+EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+SELECT id, body FROM messages WHERE id < 1900 ORDER BY id;
+```
+
+在第一条计划的 `TypedSort` 中，`sortPayload` 为 `single datum`，排序键也是结果列。第二条还要返回正文，不能只保存编号。其他查询中若出现 `keys and output`，表示排序保留了键和已经算好的输出列。是否使用临时文件要看 `sortMethod`，保存一列也可能超出工作内存。
+
 <a id="forward-rows-20261227"></a>
 
 ## 查看排序是否保留了整行
@@ -741,7 +756,7 @@ SELECT id FROM messages WHERE id < 1900 ORDER BY id;
 RESET work_mem;
 ```
 
-在本次测试中，`Table Input` 的 `retainedInputRows` 为 `0`，表示这个步骤没有留下读过的行。`TypedSort` 的 `sortPayload` 为 `keys and output`，表示它只保存排序键、结果列和排序需要的信息。`sortMethod` 为 `memory`，表示排序在内存中完成。
+在本次测试中，`Table Input` 的 `retainedInputRows` 为 `0`，表示这个步骤没有留下读过的行。`TypedSort` 的 `sortPayload` 为 `single datum`，表示编号只保存一份。`sortMethod` 为 `memory`，表示排序在内存中完成。
 
 如果查询还要显示正文，执行器可能需要保留原始行。看到 `external merge` 表示排序用到了临时文件。`work_mem` 限制单个排序步骤可用的工作内存，整个数据库进程还会占用其他内存。[测试结果](performance-report-2026-10-30.md#forward-rows-20261227)
 

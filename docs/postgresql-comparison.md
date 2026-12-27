@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="datum-sort-20261227"></a>
+
+## 2026-12-27 · 单列排序与索引读取
+
+[PostgreSQL 18.6 的排序执行器](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/nodeSort.c)能直接对单个值排序。[DuckDB 的排序实现](https://duckdb.org/2025/09/24/sorting-again)能从排序键还原部分结果，省去额外数据。[SQLite 的覆盖索引](https://www.sqlite.org/queryplanner.html#sorting_by_covering_index)可以同时满足查找和排序。三种做法减少的工作不同。
+
+本库 `e50ad574` 在[排序执行器](../src/executor/ExecutionPlan.cpp)里把唯一的结果列和排序键合并保存。取 9,000 个递增编号，4 MiB 下原来要分三批写临时文件，现在一批就能排完。与 PostgreSQL 18.6 相比，这条查询仍需约 1.66 倍的时间。
+
+本库的大范围查询仍会扫描表页。当前整数主键范围读取在涉及超过一半数据页时会回退，`VACUUM` 尚未证明页上每个版本对所有相关快照可见。[PostgreSQL 的仅索引扫描](https://www.postgresql.org/docs/18/indexes-index-only-scans.html)也需要根据可见性映射决定是否访问表页。本次没有改变这个判断。[性能对照](performance-report-2026-10-30.md#datum-sort-20261227)
+
 <a id="forward-rows-20261227"></a>
 
 ## 2026-12-27 · 何时需要保存输入行
