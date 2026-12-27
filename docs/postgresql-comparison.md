@@ -2,6 +2,18 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="role-access-20261227"></a>
+
+## 2026-12-27 · 权限继承与回滚开销
+
+[PostgreSQL 18 的角色成员关系](https://www.postgresql.org/docs/18/role-membership.html)允许逐条决定是否自动继承权限、是否可以切换角色。[18.6 的角色遍历代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/acl.c)分别计算成员关系、可继承权限和可切换的角色，目录变更时让缓存失效。[表与列授权代码](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/catalog/aclchk.c)更新相应的表和列目录记录。
+
+本库 `05c38498` 遇到禁止自动继承的中间角色时停止沿该路径查找。每次扫描权限文件只按需计算一次可继承的角色，下一次扫描会重新计算。仍按角色属性判断继承，尚未支持为每条成员关系分别设置选项，也不能在同一条语句中给多人分配角色。
+
+[SQLite 的原子提交](https://www.sqlite.org/atomiccommit.html)在修改前保存涉及的原始页。[DuckDB 的事务实现](https://duckdb.org/2024/10/30/analytics-optimized-concurrent-transactions)用版本信息支持回滚，并在提交时把预写日志同步到磁盘。本库单独授权时只保存两份权限文件的旧内容，后续建表或写注释才扩充恢复记录。提交和恢复仍执行原有同步和校验。
+
+同表另有 100 人获授权时，本库查询一列从 81.41 毫秒降到 3.62 毫秒，PostgreSQL 用时 0.43 毫秒。只有一名用户直接拥有列权限的短查询从 2.79 毫秒变为 2.77 毫秒。[完整计时和复现方法](performance-report-2026-10-30.md#role-access-20261227) · [正确性与已知差异](test-report.md#role-access-20261227)
+
 <a id="mixed-grants-20261226"></a>
 
 ## 2026-12-26 · 整表与列权限

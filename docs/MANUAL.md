@@ -154,6 +154,36 @@ WHERE relname IN ('books', 'titles', 'titles') AND relnamespace = 2200;
 
 这里的 `2200` 是默认模式 `public` 的编号。想查所有模式，可以去掉最后的 `AND relnamespace = 2200`。如果要按完整文本比较超长名称，把条件写成 `relname::text IN ('books', 'titles')`。只把列表里的某一项转成 `text`，多项比较时它仍可能被转换成 `name`。[查看类型转换示例](test-report.md#class-text-20261225)
 
+<a id="role-access-20261227"></a>
+
+## 团队成员能看到哪些列
+
+例如，财务角色可以查看发票金额，录入组只能查看编号。录入组也是财务角色的成员，但设有 `NOINHERIT`。管理员可以用以下语句验证录入员的权限。
+
+```sql
+CREATE ROLE finance;
+CREATE ROLE entry_team NOINHERIT;
+CREATE ROLE clerk;
+CREATE TABLE invoices (id int, amount int);
+INSERT INTO invoices VALUES (1, 80);
+GRANT SELECT(amount) ON invoices TO finance;
+GRANT SELECT(id) ON invoices TO entry_team;
+GRANT finance TO entry_team;
+GRANT entry_team TO clerk;
+SET ROLE clerk;
+SELECT id FROM invoices;
+SELECT amount FROM invoices;
+RESET ROLE;
+```
+
+请在事务外逐条执行。编号查询返回 `1`，金额查询返回权限错误 `42501`。最后一条命令恢复原角色。同一成员如果另外获得了金额列的读取权限，仍然能读取金额。`NOINHERIT` 限制自动继承，不能单独阻止有资格的用户使用 `SET ROLE` 切换角色。
+
+分配角色时请每次指定一个接收人。给多个人分配表权限可以使用[一条授权命令](#manage-table-privilege-lists)。
+
+### 升级或切回旧版
+
+新版缩小了授权过程中的临时回滚记录。正常提交后的权限文件格式没有变化。如果新版在授权事务中意外停止，请先用新版启动并完成恢复，再正常停止后切回旧版。旧版 `93f55ce0` 无法恢复新版未完成的单独授权记录。请保留 `.create_table_undo` 目录，手动删除会丢失恢复所需的原权限。
+
 <a id="mixed-grants-20261226"></a>
 
 ## 允许写入整张表，只能读取指定列
@@ -5739,6 +5769,8 @@ RESET ROLE;
 ---
 
 ## 12. 角色管理
+
+[查看团队成员的列权限示例](#role-access-20261227)，了解自动继承和切换角色的区别。
 
 ```sql
 -- 创建角色

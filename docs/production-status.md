@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#mixed-grants-20261226)使用代码 `c4f6a455` 和补充测试 `be4eb739`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、175 项部分实现、76 项待验证，没有暂停项。
+[本轮测试](test-report.md#role-access-20261227)使用版本 `05c38498`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、176 项部分实现、75 项待验证，没有暂停项。
+
+## 2026-12-27 · 角色继承与授权恢复
+
+修复了通过中间角色获得上级权限的问题。授权时减少了对无关目录的读写。若新版在权限事务中意外停止，应先用新版恢复再回退。[操作说明](MANUAL.md#role-access-20261227) · [当前限制](compatibility-contract.md#role-access-20261227) · [性能对照](performance-report-2026-10-30.md#role-access-20261227)
 
 ## 2026-12-26 · 整表授权和指定列授权
 
