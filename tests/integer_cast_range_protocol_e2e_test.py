@@ -217,6 +217,103 @@ def check_range_estimates(w):
     assert line.split().count("rows=2") == 2, line
 
 
+def check_forward_portals(w):
+    # Interleave two suspended portals over the same statement. Neither
+    # cursor can borrow a previous input row from the other after resume.
+    sql = "SELECT k FROM range_int8 WHERE k < $1 ORDER BY k"
+    w.command("BEGIN", "BEGIN", b"T")
+    w.command("SET LOCAL work_mem='64kB'", "SET", b"T")
+    packets = w.parse(sql, b"forward", (20,))
+    cases = [(b"text", 501, 0), (b"binary", 492, 1)]
+    for name, upper, fmt in cases:
+        param = struct.pack("!q", upper) if fmt else str(upper).encode()
+        body = name + b"\0forward\0" + struct.pack("!HHHi", 1, fmt, 1, len(param))
+        packets += w.packet(b"B", body + param + struct.pack("!HH", 1, fmt))
+    frames = w.exchange(packets + w.packet(b"S"))
+    assert frames == [(b"1", b""), (b"2", b""), (b"2", b""), (b"Z", b"T")], frames
+    start = -512
+    for chunk in (1, 63, 211, 0):
+        for name, upper, fmt in cases:
+            stop = start + chunk if chunk else upper
+            frames = w.exchange(w.packet(b"E", name + b"\0" + struct.pack("!I", chunk)) + w.packet(b"S"))
+            values = [[struct.pack("!q", i) if fmt else str(i).encode()] for i in range(start, stop)]
+            assert w.client.data_row_values(frames) == values, (name, start, stop)
+            end = (b"s", b"") if chunk else (b"C", f"SELECT {len(values)}\0".encode())
+            assert frames[-2:] == [end, (b"Z", b"T")], frames[-2:]
+        start += chunk
+    w.command("COMMIT", "COMMIT")
+    assert w.exchange(w.packet(b"C", b"Sforward\0") + w.packet(b"S")) == [(b"3", b""), (b"Z", b"I")]
+
+
+def check_forward_payload(w, local):
+    w.command("CREATE TABLE wide_rows(k integer PRIMARY KEY, n integer, payload text)", "CREATE TABLE")
+    for start in range(0, 2048, 128):
+        values = ",".join(f"({i},{i % 37 if i % 5 else 'NULL'},'{str(i % 10) * 640}')"
+                          for i in range(start, start + 128))
+        w.command("INSERT INTO wide_rows VALUES " + values, "INSERT 0 128")
+
+    def explain(sql):
+        statement = "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + sql
+        rows, state, message, _, tag = runner.decode_wire_result(w.send_statements(statement))
+        assert state is None and tag == "EXPLAIN", (statement, state, message)
+        pending = [json.loads(rows[0][0])["plan"]]
+        nodes = []
+        while pending:
+            node = pending.pop()
+            nodes.append(node)
+            pending.extend(node["children"])
+        return nodes
+
+    w.command("SET work_mem='4MB'", "SET")
+    base = " FROM wide_rows WHERE k < 1900"
+    sql = "SELECT k" + base + " ORDER BY k"
+    w.query(sql, rows=[(str(i),) for i in range(1900)], tag="SELECT 1900")
+    if local:
+        sort, = [n for n in explain(sql) if n["nodeType"] == "TypedSort"]
+        assert sort["sortMethod"] == "memory" and sort["sortPayload"] == "keys and output", sort
+        source, = [n for n in explain("SELECT k" + base) if n["nodeType"] == "Table Input"]
+        assert source["retainedInputRows"] == "0", source
+
+    w.command("SET work_mem='64kB'", "SET")
+    keys = sorted(range(1900), key=lambda i: (i % 5 == 0, i % 37 if i % 5 else 0, i))
+    sql = "SELECT k, n" + base + " ORDER BY n NULLS LAST, k"
+    w.query(sql, rows=[(str(i), str(i % 37) if i % 5 else None) for i in keys], tag="SELECT 1900")
+    if local:
+        sort, = [n for n in explain(sql) if n["nodeType"] == "TypedSort"]
+        assert sort["sortMethod"] == "external merge" and sort["sortPayload"] == "keys and output", sort
+
+    # Uncomputed output still needs the original row after the external merge.
+    sql = "SELECT k, payload" + base + " ORDER BY k"
+    w.query(sql, rows=[(str(i), str(i % 10) * 640) for i in range(1900)], tag="SELECT 1900")
+    if local:
+        sort, = [n for n in explain(sql) if n["nodeType"] == "TypedSort"]
+        assert sort["sortMethod"] == "external merge" and "sortPayload" not in sort, sort
+    w.command("CREATE SEQUENCE forward_calls", "CREATE SEQUENCE")
+    sql = "SELECT k, nextval('forward_calls')" + base + " ORDER BY n NULLS LAST, k LIMIT 5 OFFSET 20"
+    w.query(sql, rows=[(str(k), str(i)) for i, k in enumerate(keys[20:25], 21)], tag="SELECT 5")
+    w.query("SELECT nextval('forward_calls')", rows=[("26",)])
+
+    # The root moves forward, but each left row must see the same right rows.
+    w.command("CREATE TABLE replay(k integer)", "CREATE TABLE")
+    w.command("INSERT INTO replay VALUES (1),(1),(2),(NULL),(5)", "INSERT 0 5")
+    matches = [("1", "2"), ("1", "2"), ("1", "5"), ("1", "5"), ("2", "5")]
+    for kind, extra in (("JOIN", []), ("LEFT JOIN", [("5", None), (None, None)]),
+                        ("RIGHT JOIN", [(None, "1"), (None, "1"), (None, None)])):
+        sql = f"SELECT a.k,b.k FROM replay a {kind} replay b ON a.k < b.k ORDER BY a.k,b.k"
+        w.query(sql, rows=matches + extra, tag=f"SELECT {len(matches + extra)}")
+        if local:
+            join, = [n for n in explain(sql) if n["nodeType"] == "MaterializedNestedLoopJoin"]
+            assert join["retainedInputRows"] == "0", join
+            left, right = join["children"]
+            for source in (left, right):
+                assert source["nodeType"] == "Materialize" and source["retainedInputRows"] == "5", source
+                scan, = source["children"]
+                assert scan["nodeType"] == "TableScan" and scan["actualRows"] == 5, scan
+            assert right["actualRows"] >= 25, right
+    w.query("SELECT * FROM replay a FULL JOIN replay b ON a.k < b.k", state="0A000", tag=None)
+    w.command("RESET work_mem", "RESET")
+
+
 def check_range_sort(w, local, *, after_restart=False):
     # Full-range reads can fall back to heap order. Only compare evaluated
     # keys, never infer the input order from the presence of the index.
@@ -237,6 +334,8 @@ def check_range_sort(w, local, *, after_restart=False):
             nodes[node["nodeType"]] = node
             pending.extend(node["children"])
         assert nodes["IntegerPrimaryKeyRange"]["usedPrimaryKeyRange"] == "false", nodes
+        assert "Materialize" not in nodes and nodes["Table Input"]["retainedInputRows"] == "0", nodes
+        assert nodes["TypedSort"].get("sortPayload") == "keys and output", nodes["TypedSort"]
         sort = nodes["TypedSort"]
         assert "presortedInput" not in sort and sort["sortMethod"] == method, sort
         if counter:
@@ -301,6 +400,8 @@ def main():
                      ("bigint", "int8", 20, "!q")):
             check_width(w, review.server is not None, *args)
         check_bigint_edges(w)
+        check_forward_portals(w)
+        check_forward_payload(w, review.server is not None)
         check_range_sort(w, review.server is not None)
         check_snapshot(review, w)
         if review.server:

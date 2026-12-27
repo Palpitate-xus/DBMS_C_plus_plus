@@ -23018,10 +23018,13 @@ class PreparedWithDmlRuntime {
             // Rebind the same executing nodes. Rebuilding the graph loses
             // earlier correlated scan/join counters. Logical producer frames
             // still require their own parameterized lifetime contract.
-            // This cursor reads each output from a set source once. Join
-            // inputs still own any rows they need to revisit internally.
-            const bool retainSourceRows = !select->groupingClause && !streamResults_ &&
-                !hasSetQuerySource(select->fromClause.get());
+            // The root cursor pulls each result once, even when a portal
+            // suspends between pulls. Its current row is owned by the cursor.
+            // Join inputs and CTE producers manage their own replay caches.
+            const bool retainSourceRows = select != readRoot_ && !select->groupingClause &&
+                !streamResults_ && !hasSetQuerySource(select->fromClause.get());
+            if (!retainSourceRows && node->predicateSource && node->planName == "Materialize")
+                node->planName = "Table Input";
             source=make_unique<DmlSourceContextsOp>(std::move(node),
                 select->ctes.empty() && physicalSources(select->fromClause.get()), retainSourceRows);
         }

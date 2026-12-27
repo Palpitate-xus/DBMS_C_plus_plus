@@ -364,6 +364,35 @@ int main(){
     for(size_t id=0;id<64;++id)if(g_engine.insertRow(db,table.tablename,{{"id",std::to_string(id)},
         {"payload",std::string(id==0?32768:8192,'a'+id%23)}})!=DBStatus::OK)return 2;
     if(g_engine.commitTransaction()!=DBStatus::OK)return 2;
+    // The direct physical plan must save the same narrow rows as the
+    // logical plan used by EXPLAIN. Observe actual scratch files as well.
+    for (const bool spill : {false, true})
+        check(spill ? "physical key-only sort spills narrow rows" :
+                      "physical key-only sort ignores unused wide values", [&] {
+            session.workMem.assign(spill ? 64 : 256, false);
+            std::shared_ptr<PreparedQuery> query;
+            auto plan = actualPlan(db, "SELECT id FROM physical_rows WHERE id < 64 ORDER BY id DESC", query);
+            auto* sort = sorted(plan.get());
+            if (!sort || !plan->open()) return false;
+            std::string raw;
+            bool good = true;
+            for (int id = 63; id >= 0; --id) {
+                std::vector<ExprValue> values;
+                if (!plan->next(raw) || !plan->lastStructuredValues(values) || values.size() != 1 ||
+                    values.front().isNull || values.front().value != std::to_string(id)) {
+                    good = false;
+                    break;
+                }
+            }
+            good = good && !plan->next(raw) && !plan->hasError();
+            const auto attributes = sort->preparedPlanAttributes();
+            good = good && attributes.count("sortPayload") && attributes.at("sortPayload") == "keys and output";
+            if (spill) good = good && observed.creates > 0 && observed.reads > 0 && observed.writes > 0;
+            else good = good && observed.creates == 0;
+            plan->close();
+            session.workMem.assign(64, false);
+            return good && cleaned();
+        });
     // SQL nextval arguments bind genuine regclass catalog identities. The
     // legacy engine createSequence API alone creates no pg_class object.
     DdlExecutor ddl;
@@ -389,15 +418,23 @@ int main(){
             if(actual.size()==2)good=good && actual[0].value==std::to_string(59-i) && actual[1].value==std::to_string(6+i);}
         good=good && !plan->next(raw) && g_engine.nextval(db,"projection_calls")==9;plan->close();return good && cleaned();
     });
-    check("actual heap discarded TopN key error remains observable",[&]{
-        std::shared_ptr<PreparedQuery> query;auto plan=actualPlan(db,
-            "SELECT id FROM physical_rows ORDER BY 1/(id-37),id LIMIT 1",query);
-        bool exact=false;try{plan->open();}catch(const DbError& error){exact=error.sqlState()=="22012";}
-        plan->close();return exact && observed.creates>0 && cleaned();
-    });
+    // An unused long column no longer forces a spill before the failing
+    // key. Sort on it and return it to exercise scratch-file cleanup too.
+    for (const bool spill : {false, true})
+        check(spill ? "discarded TopN key error after spill" : "discarded TopN key error in memory", [&] {
+            std::shared_ptr<PreparedQuery> query;
+            auto plan = actualPlan(db, spill
+                ? "SELECT id,payload FROM physical_rows ORDER BY 1/(id-37),payload,id LIMIT 1"
+                : "SELECT id FROM physical_rows ORDER BY 1/(id-37),id LIMIT 1", query);
+            bool exact = false;
+            try { plan->open(); }
+            catch (const DbError& error) { exact = error.sqlState() == "22012"; }
+            plan->close();
+            return exact && (observed.creates > 0) == spill && cleaned();
+        });
     const bool dropped=g_engine.dropDatabase(db)==DBStatus::OK;
     g_config.workMemKb=originalBudget;setCurrentSession(previous);
-    assert(checked==21);
+    assert(checked==24);
     std::cout<<"TYPED_SORT_OPERATOR_COMPLETE "<<checked<<" FAILURES "<<failures+!dropped<<'\n';
     return failures || !dropped?1:0;
 }

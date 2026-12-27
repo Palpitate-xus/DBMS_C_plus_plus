@@ -2536,6 +2536,7 @@ struct TypedSortRowCodec {
     // borrow cells instead, so validate their independent cache descriptor.
     std::optional<size_t> integers = std::nullopt;
     size_t deferredColumns = 0;
+    bool outputsOnly = false;
     mutable std::shared_ptr<typed_sort_detail::InputRegistry> inputRegistry;
     struct Header { uint64_t raw=0,cells=0,keys=0,integers=0,targets=0,ordinal=0,deferredNulls=0; };
     size_t bytes(const TypedSortRow& row) const {
@@ -2565,9 +2566,11 @@ struct TypedSortRowCodec {
             writer.scalar(uint8_t(value.has_value()));if(value)writer.scalar(*value);
         }
         // BoundedRuns uses this same codec for all its writes/reads/merges.
-        if(row.context.hasAttachedInputs() && !inputRegistry)
-            inputRegistry=std::make_shared<typed_sort_detail::InputRegistry>();
-        typed_sort_detail::writeContext(writer,row.context,inputRegistry.get());
+        if (!outputsOnly) {
+            if(row.context.hasAttachedInputs() && !inputRegistry)
+                inputRegistry=std::make_shared<typed_sort_detail::InputRegistry>();
+            typed_sort_detail::writeContext(writer,row.context,inputRegistry.get());
+        }
         for(const auto& value:row.targets) {
             writer.scalar(uint8_t(value.has_value()));if(value)typed_sort_detail::writeValue(writer,*value);
         }
@@ -2600,7 +2603,7 @@ struct TypedSortRowCodec {
             const auto present=reader.scalar<uint8_t>();if(present>1)typed_sort_detail::invalid("integer cache flag");
             row.integerKeys.push_back(present?std::optional<int64_t>(reader.scalar<int64_t>()):std::nullopt);
         }
-        row.context=typed_sort_detail::readContext(reader,inputRegistry.get());
+        if (!outputsOnly) row.context=typed_sort_detail::readContext(reader,inputRegistry.get());
         if(header.targets>reader.remaining())typed_sort_detail::invalid("target cache count");
         row.targets.reserve(static_cast<size_t>(header.targets));
         for(uint64_t i=0;i<header.targets;++i) {
@@ -2911,6 +2914,7 @@ class PreparedSortOp final : public Operator {
     bool presortedInput_ = false, spilled_ = false, sortCompleted_ = false;
     uint64_t orderedBatches_ = 0, reversedBatches_ = 0, joinedBatches_ = 0;
     bool deferredPhysicalRows_ = false;
+    bool outputsOnly_ = false;
     Row current_;
     std::vector<ExprValue> previousDistinct_;
     mutable OrdinarySortComparisons comparisons_;
@@ -2934,6 +2938,32 @@ class PreparedSortOp final : public Operator {
     }
     bool fail(const char* message) {
         propagateChildError(child_.get(),message);try{close();}catch(...){}return false;
+    }
+    bool canDropInputContext() const {
+        // The direct Project consumes only cached output slots in this case.
+        // Keep contexts for joins, child plans, row locks, window/group state
+        // and any target whose evaluation waits for LIMIT or OFFSET.
+        const auto& select = state_->select();
+        // A direct SELECT can bind the physical table scan, while EXPLAIN
+        // uses a logical source for the same query. Neither needs replay.
+        // Preserve projected compound inputs and deferred partition tuples.
+        if (state_->sourceContexts) {
+            if (state_->visibleRanges.size() != 1) return false;
+        } else if (state_->sourceOrdinal == PreparedSelectState::noTarget ||
+                   state_->physicalProjection || !physicalKeyColumns_.empty() ||
+                   std::any_of(state_->schema.cols.begin(), state_->schema.cols.end(),
+                       [](const Column& column) { return column.isArray; })) {
+            return false;
+        }
+        if (state_->query->ast.get() != &select || !select.fromClause ||
+            select.fromClause->type != FromItem::Type::Table || !select.locking.empty() ||
+            select.distinct || select.having || !state_->groupSets.empty() ||
+            !state_->aggregates.empty() || !state_->windows.empty() ||
+            !state_->functionProjectionColumns.empty() || state_->executionProvider)
+            return false;
+        for (size_t i = 0; i < state_->targets.size(); ++i)
+            if (state_->targetOwners[i] == i && !state_->targetsBeforeSort[i]) return false;
+        return true;
     }
     void selectPhysicalKeyColumns() {
         const auto& schema = state_->schema;
@@ -3008,6 +3038,11 @@ class PreparedSortOp final : public Operator {
                 break;
             }
             if (row) {
+                if (outputsOnly_) {
+                    for (size_t i = 0; i < state_->targets.size(); ++i)
+                        if (state_->targetOwners[i] == i && !current().targets[i])
+                            typed_sort_detail::invalid("missing projected sort value");
+                }
                 if (budgeted_) materializeCurrent();
                 *row = current().raw;
                 available_ = true;
@@ -3067,8 +3102,9 @@ public:
         budgeted_=!state_->groupSets.empty() ||
             (state_->aggregates.empty() && !select.having && select.groupBy.empty() && select.groupByElems.empty());
         comparisons_.reset(budgeted_ && state_->groupSets.empty()?state_->keys.size():0);
+        outputsOnly_ = budgeted_ && canDropInputContext();
         if(budgeted_)runs_=std::make_unique<Runs>(sortWorkMemBytes(),TypedSortRowCodec{0,state_->keys.size(),state_->targets.size(),
-            std::nullopt,physicalKeyColumns_.empty()?0:state_->schema.len()},Less{this},bound_,
+            std::nullopt,physicalKeyColumns_.empty()?0:state_->schema.len(),outputsOnly_},Less{this},bound_,
             [](std::vector<Row>& rows,const Less& less){interruptibleStableSort(rows.begin(),rows.end(),less);});
         try {
             opened_=true;
@@ -3123,7 +3159,7 @@ public:
                             !row.context.projectedSource(state_->sourceOrdinal))
                         row.cells=state_->cells(*child_,raw);
                 }
-                row.raw = std::move(raw);
+                if (!outputsOnly_) row.raw = std::move(raw);
             row.targets.resize(state_->targets.size());
             const auto& context = row.context;
             // Keep required input values here. Delayed targets use the
@@ -3153,7 +3189,7 @@ public:
                 row.integerKeys.push_back(!enumRanks_.empty() && enumRanks_[i]
                     ? enumRanks_[i]->rank(row.keys[i]) : fixedSortKey(row.keys[i]));
             }
-                if (projection) row.context = {};
+                if (projection || outputsOnly_) row.context = {};
                 if (budgeted_) runs_->add(std::move(row));
                 else rows_.push_back(std::move(row));
                 // The matching physical scan also proved that the WHERE
@@ -3231,11 +3267,13 @@ public:
     bool peers(const std::vector<ExprValue>& left,const std::vector<ExprValue>& right) const {
         return peers(left, right, state_->distinctOnKeys ? state_->sqlOrderKeys : state_->keys.size());
     }
-    bool supportsPreparedContexts() const override {return true;}
-    bool lastPreparedContext(RowContext& row) const override {if(!available_)return false;row=current().context;return true;}
+    bool supportsPreparedContexts() const override {return !outputsOnly_;}
+    bool lastPreparedContext(RowContext& row) const override {if(!available_ || outputsOnly_)return false;row=current().context;return true;}
     // Only the direct Project parent can borrow this context until the
     // next pull. Parameter frames that need rebinding still go through context().
     const RowContext* projectionContext() const {
+        // No expression can consult parameters after all output slots are ready.
+        if (available_ && outputsOnly_) return &current().context;
         if (!available_ || current().context.parameterCount() || !state_->execution->query().parameters.empty())
             return nullptr;
         return &current().context;
@@ -3273,13 +3311,16 @@ public:
             {"sortMethod", spilled_ ? "external merge" : "memory"}};
         if (sortCompleted_ && !presortedInput_) {
             std::map<std::string, std::string> details{{"sortMethod", spilled_ ? "external merge" : "memory"}};
+            if (outputsOnly_) details.emplace("sortPayload", "keys and output");
             if (orderedBatches_) details.emplace("orderedBatches", std::to_string(orderedBatches_));
             if (reversedBatches_) details.emplace("reversedBatches", std::to_string(reversedBatches_));
             if (joinedBatches_) details.emplace("joinedBatches", std::to_string(joinedBatches_));
             return details;
         }
         if (!presortedInput_) return {};
-        return {{"presortedInput", "true"}, {"spilled", spilled_ ? "true" : "false"}};
+        std::map<std::string, std::string> details{{"presortedInput", "true"}, {"spilled", spilled_ ? "true" : "false"}};
+        if (outputsOnly_) details.emplace("sortPayload", "keys and output");
+        return details;
     }
     std::vector<Operator*> preparedPlanChildren() const override {return {child_.get()};}
 };
