@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="ordered-batches-20261227"></a>
+
+## 2026-12-27 · 有序数据如何减少排序开销
+
+[PostgreSQL](https://www.postgresql.org/docs/18/indexes-ordering.html)会在按索引顺序读取和扫描后排序之间选择。[SQLite](https://www.sqlite.org/queryplanner.html#partial_sorting_using_an_index_a_k_a_block_sorting)可以利用索引提供的部分顺序，对各组分别排序。[DuckDB](https://duckdb.org/2025/09/24/sorting-again)会在排序中检测已经有序的片段，减少重复工作。
+
+在[本轮测试](performance-report-2026-10-30.md#ordered-batches-20261227)的一万行表上，按主键升序取前 9,000 行，PostgreSQL 18.6 在计划中显示 `Index Only Scan`。本库的主键范围覆盖过多数据页，改用表扫描。`4261c205` 在读取时检查每批数据的实际顺序，已排序的批次可省掉比较排序。使用 4 MiB 工作内存时，这条查询的 5 批数据最终只需从临时文件读回一个有序段。仍要扫描、准备排序键、写入并读回结果。
+
+批次检查无法代替规划器对索引顺序、前缀顺序和查询成本的判断。单看 `ORDER BY` 也不能推断是否节省了工作，可以查看[实际执行计数](MANUAL.md#ordered-batches-20261227)。
+
 <a id="plain-key-ranges-20261227"></a>
 
 ## 2026-12-27 · 整数主键范围查询

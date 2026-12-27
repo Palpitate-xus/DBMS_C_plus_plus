@@ -726,6 +726,31 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="ordered-batches-20261227"></a>
+
+## 查看查询是否省去了重复排序
+
+以下例子让主键顺序和插入顺序一致，查询要返回 9,000 行。调低 `work_mem`，让排序分批处理。
+
+```sql
+CREATE TABLE ordered_stock(id integer PRIMARY KEY, qty integer);
+INSERT INTO ordered_stock SELECT i,i FROM generate_series(1,10000) AS g(i);
+SET work_mem = '64kB';
+EXPLAIN ANALYZE SELECT id FROM ordered_stock WHERE id <= 9000 ORDER BY id;
+EXPLAIN ANALYZE SELECT id FROM ordered_stock WHERE id <= 9000 ORDER BY id DESC;
+RESET work_mem;
+```
+
+在 `TypedSort` 一行查看执行后的计数。没有发生的操作会省略。批次数随行宽、内存预算和数据顺序变化。
+
+| 计数 | 含义 |
+|---|---|
+| `orderedBatches` | 检查后发现已经满足排序要求的批次数 |
+| `reversedBatches` | 严格逆序，可以直接反转的批次数 |
+| `joinedBatches` | 直接接在前一个有序段末尾的批次数，包含在 `orderedBatches` 中 |
+
+数据写入临时文件后仍可能显示 `external merge`。例如，若有 5 批已排序数据，后 4 批都能接到第一批后面，就只需读回一个有序段。需要固定的返回顺序时，请在 SQL 中写明 `ORDER BY`。
+
 <a id="plain-key-ranges-20261227"></a>
 
 ## 按整数主键取连续的记录

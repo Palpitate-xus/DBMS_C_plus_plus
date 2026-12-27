@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="ordered-batches-20261227"></a>
+
+## 2026-12-27 · 已排序的数据和临时文件
+
+`4261c205` 为 `OPT-10` 增加了按批检查顺序和合并相邻有序段的能力。测试覆盖有序、逆序、中途乱序和跨批重复值。排序仍可能需要临时文件。哈希、聚合、窗口和连接的内存预算、数据倾斜处理仍需分别验证，`OPT-10` 保持部分实现。
+
+273 项中有 **22 项完成、176 项部分实现、75 项待验证、0 项暂停**。
+
+[适用范围](compatibility-contract.md#ordered-batches-20261227) · [测试结果](test-report.md#ordered-batches-20261227) · [耗时对比](performance-report-2026-10-30.md#ordered-batches-20261227)
+
 <a id="plain-key-ranges-20261227"></a>
 
 ## 2026-12-27 · 整数主键的范围查询
