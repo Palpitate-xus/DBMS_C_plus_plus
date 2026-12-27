@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#sort-slots-20261227)使用版本 `bad4665c`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、177 项部分实现、74 项待验证，没有暂停项。
+[本轮测试](test-report.md#text-order-20261227)使用版本 `a9a9379c`。2,180 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、177 项部分实现、74 项待验证，没有暂停项。
+
+## 2026-12-27 · 自定义文本排序规则
+
+普通查询按文本列排序时，会使用列声明的 libc 规则。480 次专项对照中，旧版有 80 次与 PostgreSQL 18.6 不同，新版全部一致。能使用哪些语言环境取决于服务器。[使用条件](compatibility-contract.md#text-order-20261227) · [性能数据](performance-report-2026-10-30.md#text-order-20261227)
 
 ## 2026-12-27 · 多列排序
 

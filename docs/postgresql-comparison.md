@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="text-order-20261227"></a>
+
+## 文本排序如何选择比较方法
+
+[PostgreSQL 18.6](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L1885)为字节排序和语言排序选择不同的比较函数。[语言排序的实现](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/varlena.c#L2115)会先检查字节是否完全相同。[SQLite](https://www.sqlite.org/datatype3.html#collation)的 `BINARY` 按字节比较，`RTRIM` 则忽略末尾空格。[DuckDB](https://duckdb.org/docs/preview/sql/expressions/collations)默认采用 `BINARY`，可以在列或表达式上选择其他规则。
+
+本库 `a9a9379c` 在读表时保留已解析的规则。排序时，每个键复用自己的比较器。值的类型、排序规则或提供者改变时重新选择比较器。相同字符串在确认所需语言环境可用后直接判为相等，避免重复调用 libc。普通文本的默认语言排序与显式 `COLLATE "C"` 仍有区别。[示例](MANUAL.md#text-order-20261227) · [性能对照](performance-report-2026-10-30.md#text-order-20261227)
+
 <a id="sort-slots-20261227"></a>
 
 ## 多列排序如何避免重复存储

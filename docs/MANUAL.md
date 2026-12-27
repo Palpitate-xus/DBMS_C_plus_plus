@@ -726,6 +726,22 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="text-order-20261227"></a>
+
+## 按列的语言规则排序
+
+下面的例子需要服务器已安装 `en_US.UTF-8` 语言环境。在空库中执行以下语句。
+
+```sql
+CREATE COLLATION us_order (provider=libc, locale='en_US.UTF-8');
+CREATE TABLE tags(id integer PRIMARY KEY, label text COLLATE us_order);
+INSERT INTO tags VALUES (1,'Z'),(2,'a'),(3,'A'),(4,'á'),(5,'z');
+SELECT label FROM tags ORDER BY label;
+SELECT label FROM tags ORDER BY label COLLATE "C";
+```
+
+本次测试中，第一条查询按列声明的英文规则返回 `a, A, á, z, Z`。第二条只在本次查询里改用字节顺序，返回 `A, Z, a, z, á`。它不会改变表的定义。不同系统的 libc 版本可能影响语言排序结果。要在相同文本之间固定先后顺序，可以再加一个唯一编号，例如 `ORDER BY label, id`。
+
 <a id="sort-slots-20261227"></a>
 
 ## 查看排序时每行保存几个值
