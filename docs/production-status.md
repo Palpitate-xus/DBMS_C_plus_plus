@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#heap-ranges-20261228)使用版本 `999218d9`。2,182 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、177 项部分实现、74 项待验证，没有暂停项。
+[本轮测试](test-report.md#or-text-20261228)使用版本 `dbfeb059`。2,182 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、177 项部分实现、74 项待验证，没有暂停项。
+
+## 2026-12-28 · 排序前合并筛选条件
+
+修复了 `OR` 查询按列序号排序时部分负数顺序错误的问题。在 12,000 行的无索引表上，带单列排序的 `OR` 示例从 3 次扫描降到 1 次，耗时从 272.12 毫秒降到 10.38 毫秒。文本等值查找仍须逐行检查，示例耗时从 148.34 毫秒降到 10.00 毫秒。[使用示例](MANUAL.md#or-text-20261228) · [支持范围](compatibility-contract.md#or-text-20261228) · [性能对照](performance-report-2026-10-30.md#or-text-20261228)
 
 ## 2026-12-28 · 无索引表上的整数筛选
 

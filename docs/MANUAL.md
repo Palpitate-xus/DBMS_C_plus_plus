@@ -726,6 +726,23 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="or-text-20261228"></a>
+
+## 用 OR 查找多组数据并排序
+
+要同时查看指定编号和所有红色商品，可以直接用 `OR` 连接两个条件。
+
+```sql
+CREATE TABLE goods_demo (id integer, color text);
+INSERT INTO goods_demo VALUES (3, 'red'), (2, NULL), (1, 'red'), (4, 'NULL');
+SELECT id, color FROM goods_demo WHERE id <= 2 OR color = 'red' ORDER BY id;
+SELECT id FROM goods_demo WHERE color IS NULL OR color = 'NULL' ORDER BY id;
+```
+
+第一条查询按顺序返回 1、2、3。编号 1 同时满足两个条件，只返回一次。如果表里有两条内容相同的记录，查询仍会保留这两条记录。第二条查询返回 2 和 4，分别对应空值和四个字母组成的文本。
+
+本例在一次扫描中筛选记录，再对匹配的行排序。表上有合适的索引时，数据库也可以选择索引。[支持范围](compatibility-contract.md#or-text-20261228) · [实际耗时](performance-report-2026-10-30.md#or-text-20261228)
+
 <a id="heap-ranges-20261228"></a>
 
 ## 无索引表上的整数查询

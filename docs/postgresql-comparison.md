@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="or-text-20261228"></a>
+
+## 2026-12-28 · 先筛选，再排序
+
+[PostgreSQL 18](https://www.postgresql.org/docs/18/indexes-bitmap-scans.html)可以用位图合并多次索引扫描的结果，回表时索引顺序会丢失，`ORDER BY` 可能需要单独排序。[SQLite](https://www.sqlite.org/optoverview.html#or_optimizations)可以把同列等值的 `OR` 改写为 `IN`，也可以分别使用索引后合并候选记录。[DuckDB](https://duckdb.org/2024/11/14/optimizers)通过尽早筛选减少后续算子处理的数据量。
+
+本库旧版在受测查询中分别执行两个条件，再读取整表确定结果的全局顺序。`dbfeb059` 让无索引表在一次扫描中筛出符合任一条件的行，仅对这些行排序。有适用索引的查询还可以走已有的位图合并路径。文本等值比较只在列声明允许时直接比较字节，[排序规则](https://www.postgresql.org/docs/18/collation.html)影响比较的情况仍需单独处理。
+
+多列和表达式排序、各分支使用不同索引的成本选择，以及跨表条件推导仍需继续完善。[执行范围](compatibility-contract.md#or-text-20261228) · [三方实测](performance-report-2026-10-30.md#or-text-20261228)
+
 <a id="heap-ranges-20261228"></a>
 
 ## 2026-12-28 · 先判断筛选条件是否可能成立
