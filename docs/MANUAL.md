@@ -726,6 +726,35 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="cast-catalog-20261228"></a>
+
+## 怎样查询两种类型之间的转换规则
+
+要查整数转换成大整数的规则，可以按类型名查询。
+
+```sql
+SELECT castsource::regtype, casttarget::regtype, castcontext, castmethod
+FROM pg_catalog.pg_cast
+WHERE castsource='int4'::regtype AND casttarget='int8'::regtype;
+```
+
+返回 `integer`、`bigint`、`i`、`f`。第三列的 `i` 表示允许隐式转换，第四列的 `f` 表示通过函数转换。也可以按编号检查是否存在直接转换。
+
+```sql
+SELECT oid, castsource, casttarget, castfunc, castcontext, castmethod
+FROM pg_catalog.pg_cast WHERE castsource=23 AND casttarget=26;
+```
+
+该行的 `castfunc` 为 `0`，`castmethod` 为 `b`，表示这两个类型之间可直接复用二进制表示。要导出目录，使用查询形式的 `COPY`。
+
+```sql
+COPY (SELECT * FROM pg_catalog.pg_cast WHERE oid=10010) TO STDOUT;
+```
+
+旧库首次打开时会自动增加目录声明。如果已有名为 `pg_cast` 的用户表，默认搜索路径会先查系统表。使用 `public.pg_cast` 可明确指定用户表。查询结果只包含内置规则，用户自定义转换暂不显示。
+
+[字段含义与限制](compatibility-contract.md#cast-catalog-20261228) · [测试记录](test-report.md#cast-catalog-20261228)
+
 <a id="cast-input-20261228"></a>
 
 ## 避免把文本转成同名的自定义类型

@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="cast-catalog-20261228"></a>
+
+## 2026-12-28 · 能查到哪些转换规则
+
+[PostgreSQL 的 pg_cast](https://www.postgresql.org/docs/18/catalog-pg-cast.html)记录来源类型、目标类型、使用场合与执行方法。用户可以用 [CREATE CAST](https://www.postgresql.org/docs/18/sql-createcast.html) 增加转换规则。其他数据库也提供查询元数据的接口。例如 [DuckDB 的 duckdb_types()](https://www.duckdb.org/docs/current/sql/meta/duckdb_table_functions) 列出实例中的类型，[SQLite 的 PRAGMA function_list](https://www.sqlite.org/pragma.html#pragma_function_list) 按调用签名列出连接可见的函数。
+
+本项目通过普通系统表提供 [PostgreSQL 18.6 的内置规则](https://github.com/postgres/postgres/blob/REL_18_6/src/include/catalog/pg_cast.dat)，以便客户端按编号筛选或关联 `pg_type`。`87c9e9c5` 的 235 条记录与空白参考库一致。数组转换能按这份数据识别 64 对二进制兼容类型，函数式转换也从同一份数据判断转换方法。用户创建的转换、函数目录关联和完整的隐式转换选择仍有差距。
+
+[测试结果](test-report.md#cast-catalog-20261228) · [性能数据](performance-report-2026-10-30.md#cast-catalog-20261228)
+
 <a id="cast-input-20261228"></a>
 
 ## 2026-12-28 · 多行查询中的显式类型转换

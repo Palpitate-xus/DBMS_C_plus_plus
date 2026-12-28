@@ -1,5 +1,15 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="cast-catalog-20261228"></a>
+
+## 2026-12-28 · 内置类型转换目录
+
+`87c9e9c5` 增加 `pg_catalog.pg_cast` 的六列和 235 条内置记录。目录查询和部分表达式求值共享转换方法。`CAT-03` 仍缺用户定义的转换和其他系统目录。`SQL-08` 仍需补齐 `CREATE CAST` 的执行、赋值与隐式转换选择。两项均保留为部分实现。
+
+273 项中有 **22 项完成、177 项部分实现、74 项待验证、0 项暂停**。
+
+[支持范围](compatibility-contract.md#cast-catalog-20261228) · [测试记录](test-report.md#cast-catalog-20261228) · [性能对照](performance-report-2026-10-30.md#cast-catalog-20261228)
+
 <a id="cast-input-20261228"></a>
 
 ## 2026-12-28 · 显式转换的目标类型

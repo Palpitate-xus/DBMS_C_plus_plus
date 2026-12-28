@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>查询内置类型之间的转换规则 · 2026-12-28</summary>
+
+现在可以通过 <code>pg_cast</code> 查看 235 条内置规则，例如整数转成大整数是否需要显式转换。旧数据库首次打开时会自动补上这张系统表。
+
+[查询示例](docs/MANUAL.md#cast-catalog-20261228) · [测试结果](docs/test-report.md#cast-catalog-20261228) · [耗时对比](docs/performance-report-2026-10-30.md#cast-catalog-20261228)
+
+</details>
+
+<details>
 <summary>加快把整数转成文本的查询 · 2026-12-28</summary>
 
 把 2,400 行库存数量转成文本并按编号返回，查询时间从 249.7 毫秒降到 90.9 毫秒。每次执行先确定转换目标，仍逐行检查数据是否符合约束。
@@ -15,15 +24,6 @@
 列指定了英文排序规则时，按列排序曾把大写字母都放在小写字母前面。现在会按列的规则排序。显式指定同一规则的 1,800 行查询，耗时减少 93.3%。
 
 [查看示例](docs/MANUAL.md#text-order-20261227) · [测试结果](docs/test-report.md#text-order-20261227) · [耗时对比](docs/performance-report-2026-10-30.md#text-order-20261227)
-
-</details>
-
-<details>
-<summary>按多列排序时减少重复存储 · 2026-12-27</summary>
-
-按数量和编号排序时，数据库能直接用结果里的值排序。本机查询 9,000 行并返回这两列，耗时减少 28.9%。跳过 20 行、只取 50 行时，耗时减少 21.3%。
-
-[试一下](docs/MANUAL.md#sort-slots-20261227) · [测试结果](docs/test-report.md#sort-slots-20261227) · [耗时对比](docs/performance-report-2026-10-30.md#sort-slots-20261227)
 
 </details>
 
