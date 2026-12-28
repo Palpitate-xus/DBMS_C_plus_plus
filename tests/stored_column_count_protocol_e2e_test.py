@@ -99,6 +99,19 @@ def check_integer_reductions(wire, peer, *, check_plan):
     assert [(f[0].decode(), f[3], f[6]) for f in described] == [(n, oid, 1) for n, oid in fields]
     assert frames[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")]
 
+    # These calls must work on their own, without a SUM or COUNT target
+    # causing the frontend to prepare the whole query for them.
+    for expression, oid, fmt, expected in [
+            ("min(s)", 21, "!h", -32768), ("max(i)", 23, "!i", 2147483647),
+            ("max(b)", 20, "!q", 9223372036854775807)]:
+        query = f"SELECT {expression} AS answer FROM {table}"
+        frames = wire.exchange(wire.parse(query) + wire.bind(result_format=1) +
+                               wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+        assert wire.client.data_row_values(frames) == [[pack(fmt, expected)]], frames
+        assert [(f[0].decode(), f[3], f[6]) for f in wire.client.row_description_fields(frames)] == [
+            ("answer", oid, 1)]
+        assert frames[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")]
+
     if check_plan:
         for statement in (totals, totals + " WHERE i < 10", totals + " WHERE note='tag'"):
             frames = wire.send_statements("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) " + statement)
@@ -114,9 +127,13 @@ def check_integer_reductions(wire, peer, *, check_plan):
 
     wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
     wire.query(totals, rows=[initial], fields=fields, ready=b"T")
+    single = f"SELECT min(i) AS low FROM {table} WHERE id>=2"
+    wire.query(single, fields=[("low", 23)], rows=[("-2",)], ready=b"T")
     peer.command(f"UPDATE {table} SET i=-9 WHERE id=2", "UPDATE 1")
     wire.query(totals, rows=[initial], fields=fields, ready=b"T")
+    wire.query(single, fields=[("low", 23)], rows=[("-2",)], ready=b"T")
     wire.command("ROLLBACK", "ROLLBACK")
+    wire.query(single, fields=[("low", 23)], rows=[("-9",)])
     wire.query(totals, rows=[("5", "2147483636", "-32768", "2147483647")], fields=fields)
 
     wire.command("CREATE ROLE stored_aggregate_reader", "CREATE ROLE")
@@ -125,6 +142,9 @@ def check_integer_reductions(wire, peer, *, check_plan):
     wire.command(f"CREATE POLICY aggregate_visibility ON {table} FOR SELECT USING (id=3)", "CREATE POLICY")
     wire.command("SET ROLE stored_aggregate_reader", "SET")
     wire.query(totals, rows=[("1", "-2", "4", "-2")], fields=fields)
+    wire.query(f"SELECT min(s) AS low FROM {table}", fields=[("low", 21)], rows=[("4",)])
+    wire.query(f"SELECT max(b) AS high FROM {table}", fields=[("high", 20)], rows=[("-2",)])
+    wire.query(f"SELECT avg(i) AS mean FROM {table}", fields=[("mean", 1700)], rows=[("-2.0000000000000000",)])
     wire.command("RESET ROLE", "RESET")
 
 

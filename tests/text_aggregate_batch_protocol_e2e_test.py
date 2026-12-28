@@ -62,6 +62,23 @@ def check_values(w):
         w.query(QUERY + condition, fields=FIELDS, rows=[expected(ids)], tag="SELECT 1")
 
 
+def check_average(w, *, check_stats):
+    def scan_counts():
+        rows, state, *_ = runner.decode_wire_result(w.send_statements("SELECT * FROM pg_catalog.pg_stat_tables"))
+        assert state is None
+        row, = [r for r in rows if r[0] == TABLE]
+        return int(row[1]), int(row[2])
+
+    # EXPLAIN alone can report a batched scan while ordinary execution
+    # skips the scan counters. Measure the SELECT itself in both protocols.
+    if check_stats:
+        scans, visited = scan_counts()
+    w.query(f"SELECT avg(length(note)) AS mean FROM {TABLE}",
+            fields=[("mean", 1700)], rows=[("7.8719452590420332",)], tag="SELECT 1")
+    if check_stats:
+        assert scan_counts() == (scans + 1, visited + SIZE)
+
+
 def check_bind(w):
     name = b"measure_text"
     sql = QUERY + " WHERE id>=$1"
@@ -139,6 +156,9 @@ def check_missing_storage(review):
             for extended in (False, True):
                 wire = Wire(review.client, review.sock, extended)
                 wire.query(sql + " WHERE id=1", fields=[("bytes", 20)], rows=[("6",)], tag="SELECT 1")
+                # Computing an integer aggregate must not expand an unused text column.
+                wire.query(f"SELECT max(id) AS high FROM {TABLE} WHERE id>=1",
+                           fields=[("high", 23)], rows=[(str(SIZE - 1),)], tag="SELECT 1")
                 for query in [sql, f"SELECT count(*) FROM {TABLE} WHERE length(note)>1",
                               f"SELECT sum(id) FILTER (WHERE note='') FROM {TABLE}"]:
                     frames = wire.send_statements(query)
@@ -156,7 +176,9 @@ def main():
         w = Wire(review.client, review.sock)
         populate(w)
         for extended in (False, True):
-            check_values(Wire(review.client, review.sock, extended))
+            wire = Wire(review.client, review.sock, extended)
+            check_values(wire)
+            check_average(wire, check_stats=bool(review.server))
         check_bind(w)
         for extended in (False, True):
             check_single_integer(Wire(review.client, review.sock, extended))

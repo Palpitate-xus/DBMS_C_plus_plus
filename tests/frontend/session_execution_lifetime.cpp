@@ -203,6 +203,29 @@ int main() {
     assert(!g_engine.inTransaction());
     run("CREATE TABLE session_sink(id INT PRIMARY KEY,v INT CHECK(v >= 0))");
     run("INSERT INTO session_sink VALUES(1,5)");
+    // Exercise the ordinary statement receiver directly. An EXPLAIN plan
+    // can use the stored aggregate even if this receiver declines the SQL.
+    for (const std::string expression : {"min(v)", "max(v)", "avg(v)"}) {
+        const std::string sql = "SELECT " + expression + " AS aggregate_value FROM session_sink";
+        const StatementSyntax syntax(sql);
+        for (int i = 0; i < 2; ++i) {
+            dbms::setCurrentSession(&caller);
+            dbms::clearLastDmlResult();
+            bool handled = false;
+            std::ostringstream output;
+            {
+                dbms::ScopedOutputCapture capture(output);
+                assert(!handlePreparedCaseQuery(syntax, caller, handled));
+            }
+            assert(handled && dbms::currentSession() == &caller);
+            const auto result = dbms::takeLastDmlResult();
+            assert(result.available && !result.metadataOnly && result.rows.size() == 1);
+            assert(result.rows.front().size() == 1 && !result.nulls.at(0).at(0));
+            assert(result.rows.front().front() == (expression == "avg(v)" ? "5.0000000000000000" : "5"));
+            dbms::setCurrentSession(&parent);
+            ++checks;
+        }
+    }
     run("CREATE VIEW session_view AS SELECT id,v FROM session_sink");
     run("CREATE TRIGGER session_update INSTEAD OF UPDATE ON session_view FOR EACH ROW UPDATE session_sink SET v=NEW.v WHERE id=OLD.id");
     size_t calls = 0;

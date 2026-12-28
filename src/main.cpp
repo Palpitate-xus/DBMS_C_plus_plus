@@ -23201,6 +23201,22 @@ class PreparedWithDmlRuntime {
         }
     }
 public:
+    static bool runsStoredAggregate(const dbms::PreparedQuery& query, const Session& session) {
+        const auto& select = static_cast<const dbms::SelectStmt&>(*query.ast);
+        for (const auto& range : query.sourceRanges) {
+            if (range.owner != &select || range.source != select.fromClause.get()) continue;
+            if (!ordinaryPhysicalRange(range) || range.source->tableSample) return false;
+            const auto table = physical(range, session);
+            if (!canReadWholeTable(session, table) ||
+                (!range.source->only && !g_engine.getInheritedChildren(session.currentDB, table).empty()))
+                return false;
+            const auto schema = g_engine.getTableSchema(session.currentDB, table);
+            return schema.tablename == table && dbms::QueryPlanner::usesStoredHeapAggregateSource(
+                g_engine, session.currentDB, select, schema, range.ordinal);
+        }
+        return false;
+    }
+
     static bool runsIntegerJoin(const dbms::PreparedQuery& query, const Session& session) {
         const auto* select = dynamic_cast<const dbms::SelectStmt*>(query.ast.get());
         const auto* join = select ? select->fromClause.get() : nullptr;
@@ -24638,7 +24654,12 @@ static bool handlePreparedCaseQuery(const StatementSyntax& statementSyntax,Sessi
     const bool viewProbe = sourceProbe && viewSource;
     const bool generatedJoinProbe = !required && !comparisonCandidate && !viewProbe &&
         plainGeneratedJoinSourceProbe(*select,session);
-    if(!required && !comparisonCandidate && !generatedJoinProbe && !derivedProbe &&
+    // Standalone MIN, MAX and AVG can otherwise fall back to the row
+    // evaluator even when EXPLAIN builds a stored aggregate. The syntax
+    // only requests binding. Check the resolved source and overload below.
+    const bool aggregateProbe = !required && !select->groupingClause &&
+        dbms::QueryPlanner::supportsStoredHeapAggregateSelect(*select);
+    if(!required && !aggregateProbe && !comparisonCandidate && !generatedJoinProbe && !derivedProbe &&
        !inheritanceProbe && !integerJoinProbe && !viewProbe) {
         if(!sourceProbe || !usingSource)return false;
         // Avoid whole-query preparation for existing scalar-only physical
@@ -24705,6 +24726,7 @@ static bool handlePreparedCaseQuery(const StatementSyntax& statementSyntax,Sessi
     // A CTE can hide a catalog view with the same spelling.
     const bool viewRequired = viewProbe && any_of(query->sourceRanges.begin(), query->sourceRanges.end(),
         [](const auto& range) { return range.source && bool(range.viewQuery); });
+    if (aggregateProbe && PreparedWithDmlRuntime::runsStoredAggregate(*query, session)) required = true;
     const bool integerJoinRequired = integerJoinProbe && canRunPreparedIntegerJoin(*query, session);
     const auto& boundSelect = static_cast<const dbms::SelectStmt&>(*query->ast);
     const bool mixedTimeRequired = usesBoundCalendarComparison(boundSelect, session.currentDB);
