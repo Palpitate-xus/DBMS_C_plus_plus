@@ -14512,7 +14512,7 @@ static void validatePredicateTypes(const TableSchema& table,
     }
 }
 
-// Resolve plain integer comparisons once, against the locked physical layout.
+// Resolve integer ranges and bytewise text comparisons once, against the locked physical layout.
 // An empty branch set is a proof of no matches. A failed binding is different:
 // keep the original evaluator for the entire expression, including its errors.
 struct FilterOp::HeapFilter {
@@ -14522,7 +14522,19 @@ struct FilterOp::HeapFilter {
         StoredIntegerField storage;
         Range allowed;
     };
-    using Branch = std::vector<Field>;
+    struct TextTest {
+        enum class Op { Equal, NotEqual, IsNull, IsNotNull };
+        size_t ordinal;
+        size_t variableIndex;
+        Op op;
+        std::string literal;
+    };
+    struct Branch {
+        std::vector<Field> integers;
+        std::vector<TextTest> texts;
+    };
+    size_t fixedSize = 0;
+    size_t variableCount = 0;
     std::vector<Branch> branches;
 
     static std::optional<int64_t> integer(std::string_view input) {
@@ -14536,16 +14548,33 @@ struct FilterOp::HeapFilter {
     bool addBranch(const TableSchema& schema, const std::vector<StorageEngine::Condition>& conditions) {
         if (conditions.empty()) return false;
         Branch branch;
+        auto& integers = branch.integers;
+        const auto addText = [&](size_t ordinal, const std::string& op, const std::string& literal) {
+            if (ordinal >= schema.len()) return false;
+            const auto& column = schema.cols[ordinal];
+            if (!column.isVariableLength || compositeEqualityType(column) != "text" ||
+                column.resolvedCollationUsesLocale) return false;
+            TextTest::Op operation;
+            if (op == "=") operation = TextTest::Op::Equal;
+            else if (op == "!=" || op == "<>") operation = TextTest::Op::NotEqual;
+            else if (op == "isnull") operation = TextTest::Op::IsNull;
+            else if (op == "isnotnull") operation = TextTest::Op::IsNotNull;
+            else return false;
+            fixedSize = schema.fixedDataSize();
+            variableCount = schema.varColCount();
+            branch.texts.push_back({ordinal, schema.getVarColIndex(ordinal), operation, literal});
+            return true;
+        };
         const auto restrictField = [&](size_t ordinal, Range accepted) {
             if (ordinal >= schema.len()) return false;
-            auto field = std::find_if(branch.begin(), branch.end(),
+            auto field = std::find_if(integers.begin(), integers.end(),
                 [ordinal](const auto& item) { return item.ordinal == ordinal; });
-            if (field == branch.end()) {
+            if (field == integers.end()) {
                 const auto storage = storedIntegerField(schema, ordinal);
                 if (!storage) return false;
-                branch.push_back({ordinal, *storage,
+                integers.push_back({ordinal, *storage,
                     {{storedIntegerLimits(storage->width)}, schema.cols[ordinal].isNull}});
-                field = std::prev(branch.end());
+                field = std::prev(integers.end());
             }
             field->allowed.intersect(accepted);
             return true;
@@ -14572,6 +14601,8 @@ struct FilterOp::HeapFilter {
                         else if (term.operation != "BETWEEN") return false;
                         else if (bounds->first <= bounds->second) range.intervals.push_back(*bounds);
                         if (!restrictField(term.column, std::move(range))) return false;
+                    } else if (const auto* literal = std::get_if<std::string>(&term.value)) {
+                        if (!addText(term.column, term.operation, *literal)) return false;
                     } else {
                         const auto* value = std::get_if<int64_t>(&term.value);
                         if (!value) return false;
@@ -14620,6 +14651,7 @@ struct FilterOp::HeapFilter {
             }
             const auto ordinal = findColumn(condition.colName);
             if (condition.op == "isnull" || condition.op == "isnotnull") {
+                if (addText(ordinal, condition.op, {})) continue;
                 Range range{{}, condition.op == "isnull"};
                 if (!range.matchesNull) range.intervals.emplace_back(INT64_MIN, INT64_MAX);
                 if (!restrictField(ordinal, std::move(range))) return false;
@@ -14646,27 +14678,48 @@ struct FilterOp::HeapFilter {
                 continue;
             }
             if (!condition.decodedLiteralRhs) return false;
+            if (condition.patternType == "unknown" && addText(ordinal, condition.op, condition.value))
+                continue;
             const auto value = integer(condition.value);
             if (!value) return false;
             auto range = Range::comparison(condition.op, *value);
             if (!range || !restrictField(ordinal, std::move(*range))) return false;
         }
-        if (branch.empty()) return false;
-        for (const auto& field : branch)
+        if (integers.empty() && branch.texts.empty()) return false;
+        for (const auto& field : branch.integers)
             if (!field.allowed.matchesNull && field.allowed.intervals.empty()) return true;
         branches.push_back(std::move(branch));
         return true;
     }
 
     std::optional<bool> matches(std::string_view row, const std::vector<bool>& nulls) const {
+        std::optional<detail::VariableRowDirectory> directory;
         for (const auto& branch : branches) {
             bool match = true;
-            for (const auto& field : branch) {
+            for (const auto& field : branch.integers) {
                 if (nulls[field.ordinal]) match = field.allowed.matchesNull;
                 else {
                     const auto value = field.storage.read(row);
                     if (!value) return {};
                     match = matchesIntegerIntervals(field.allowed, *value);
+                }
+                if (!match) break;
+            }
+            if (!match) continue;
+            for (const auto& test : branch.texts) {
+                using Op = TextTest::Op;
+                if (nulls[test.ordinal]) match = test.op == Op::IsNull;
+                else if (test.op == Op::IsNull || test.op == Op::IsNotNull)
+                    match = test.op == Op::IsNotNull;
+                else {
+                    if (!directory) directory.emplace(row, fixedSize, variableCount);
+                    const auto span = directory->field(test.variableIndex);
+                    const auto value = row.substr(span.offset, span.length);
+                    // The scan can defer TOAST for unprojected fields. Never
+                    // compare a physical pointer or an escape as user text.
+                    constexpr std::string_view prefix(StorageEngine::TOAST_PREFIX);
+                    if (!span.resolved && value.compare(0, prefix.size(), prefix) == 0) return {};
+                    match = (value == test.literal) == (test.op == Op::Equal);
                 }
                 if (!match) break;
             }
@@ -14716,7 +14769,10 @@ bool FilterOp::open() {
             actual.isNull != planned.isNull || actual.dsize != planned.dsize ||
             actual.isVariableLength != planned.isVariableLength || actual.isArray != planned.isArray ||
             actual.generatedKind || actual.generatedKind != planned.generatedKind ||
-            actual.storageCodec != planned.storageCodec) return true;
+            actual.storageCodec != planned.storageCodec || actual.collation != planned.collation ||
+            actual.resolvedCollation != planned.resolvedCollation ||
+            actual.resolvedCollationIsBinary != planned.resolvedCollationIsBinary ||
+            actual.resolvedCollationUsesLocale != planned.resolvedCollationUsesLocale) return true;
     }
     auto filter = std::make_unique<HeapFilter>();
     if (branches_.empty()) {

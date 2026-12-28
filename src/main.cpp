@@ -321,6 +321,25 @@ static const dbms::ColumnRefExpr* queryDemandPhysicalOrderColumn(
     return dynamic_cast<const dbms::ColumnRefExpr*>(expression);
 }
 
+static bool supportsStructuredHeapFilter(const dbms::TableSchema& table,
+                                         const vector<string>& conditions,
+                                         bool integerPrimaryCast) {
+    if (table.partitionType!=dbms::TableSchema::PartitionType::None)return false;
+    for(const auto& condition:conditions)
+        if(condition=="typedexpr" || (condition.rfind("typedexpr ",0)==0 &&
+            !(integerPrimaryCast && conditions.size()==1)))return false;
+    for(size_t i=0;i<table.len();++i) {
+        const auto& column=table.cols[i];
+        // Preserve the existing enum/domain and compound/virtual
+        // source owners. Only genuine native builtin scalar declarations
+        // enter this ordinary base-heap bridge.
+        if(column.isArray || column.generatedKind=='v' || !column.enumValues.empty() ||
+           !column.domainName.empty() || !dbms::mapBuiltinTypeNameToOid(
+               dbms::ExprHelper::canonicalResultTypeName(column.dataType)))return false;
+    }
+    return true;
+}
+
 // Keep parser/AST temporaries out of executeInternal's large hot-path frame.
 // This is execution admission only, after the existing SQL preparation.
 [[gnu::noinline]] static bool lowerStructuredPhysicalSort(
@@ -332,7 +351,10 @@ static const dbms::ColumnRefExpr* queryDemandPhysicalOrderColumn(
     if (currentQueryRowDemand() || distinct || withTies || expressionOrder ||
         orders.size() != 1 || structuredOrders.size() != 1 ||
         orders.front().isExpression || !orders.front().collation.empty() ||
-        find(conditions.begin(),conditions.end(),"or") != conditions.end() ||
+        // Use the same disjunctive filter as an unordered heap query.
+        // One Sort then orders the qualifying physical rows across all arms.
+        (find(conditions.begin(),conditions.end(),"or") != conditions.end() &&
+         !supportsStructuredHeapFilter(table, conditions, false)) ||
         any_of(table.cols.begin(),table.cols.end(),
             [](const auto& column) { return column.generatedKind == 'v'; })) return false;
     dbms::SQLParser parser;
@@ -365,21 +387,8 @@ static const dbms::ColumnRefExpr* queryDemandPhysicalOrderColumn(
     const dbms::TableSchema& table,const vector<string>& conditions,
     const vector<dbms::StorageEngine::OrderBySpec>& orders,
     bool expressionOrder,bool distinct,bool withTies,bool integerPrimaryCast) {
-    if(currentQueryRowDemand() || expressionOrder || distinct || withTies || !orders.empty() ||
-       table.partitionType!=dbms::TableSchema::PartitionType::None)return false;
-    for(const auto& condition:conditions)
-        if(condition=="typedexpr" || (condition.rfind("typedexpr ",0)==0 &&
-            !(integerPrimaryCast && conditions.size()==1)))return false;
-    for(size_t i=0;i<table.len();++i) {
-        const auto& column=table.cols[i];
-        // Preserve the existing enum/domain and compound/virtual
-        // source owners. Only genuine native builtin scalar declarations
-        // enter this ordinary base-heap bridge.
-        if(column.isArray || column.generatedKind=='v' || !column.enumValues.empty() ||
-           !column.domainName.empty() || !dbms::mapBuiltinTypeNameToOid(
-               dbms::ExprHelper::canonicalResultTypeName(column.dataType)))return false;
-    }
-    return true;
+    return !currentQueryRowDemand() && !expressionOrder && !distinct && !withTies &&
+           orders.empty() && supportsStructuredHeapFilter(table, conditions, integerPrimaryCast);
 }
 
 static bool shouldPublishQueryMetadata() {
