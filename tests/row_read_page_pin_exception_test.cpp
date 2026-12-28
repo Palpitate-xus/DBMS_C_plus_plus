@@ -80,6 +80,54 @@ public:
 private:
  StorageEngine& engine_;std::string name_;dev_t device_{};ino_t inode_{};bool owned_=false;
 };
+static void checkExternalText(StorageEngine& engine, const std::string& db) {
+  TableSchema schema;
+  schema.tablename = "long_rows";
+  schema.formatVersion = DATA_FILE_FORMAT_VERSION;
+  schema.append(makeTextColumn("payload", false));
+  need(engine.createTable(db, schema) == DBStatus::OK, "create long_rows");
+  // Many distinct bytes keep even the compressed value larger than one chunk.
+  std::string text;
+  uint32_t seed = 42;
+  for (int i = 0; i < 18000; ++i) {
+    seed = 1664525u * seed + 1013904223u;
+    text.push_back(char('a' + (seed >> 16) % 26));
+  }
+  need(engine.insert(db, schema.tablename, {{"payload", text}}) == DBStatus::OK, "insert long text");
+  schema = engine.getTableSchema(db, schema.tablename);
+  uint64_t id = 0;
+  need(engine.forEachRow(db, schema.tablename, [&](uint32_t, uint16_t, const char* row, size_t len) {
+    const auto marker = StorageEngine::extractColumnValueStatic(std::string(row, len), schema, 0);
+    need(StorageEngine::parseToastMarker(marker, id), "long text marker");
+  }) && id, "read long text id");
+  {
+    auto scan = engine.beginHeapScan(db, schema.tablename, schema);
+    auto* cursor = dynamic_cast<BatchHeapScanCursor*>(scan.get());
+    HeapScanBatch batch(HeapScanBatch::Mode::Tuples);
+    need(cursor && cursor->nextPage(batch) && batch.visible == 1, "read long text page");
+    std::string value;
+    need(cursor->readExternalText(0, id, value) && value == text, "warm long text");
+    need(!cursor->readExternalText(1, id, value), "invalid external column");
+    // The first append from a pinned chunk allocates its bytes plus the terminator.
+    bool threw = false;
+    failSize = StorageEngine::TOAST_CHUNK_SIZE + 1;
+    try { cursor->readExternalText(0, id, value); } catch (const std::bad_alloc&) { threw = true; }
+    failSize = 0;
+    need(threw, "TOAST chunk allocation not reached");
+    need(engine.getLockManager().captureCheckpoint().pageModes.empty(), "TOAST chunk lock leaked");
+    need(cursor->readExternalText(0, id, value) && value == text, "retry after chunk allocation failure");
+    need(!cursor->nextPage(batch) && !cursor->readExternalText(0, id, value), "external read after EOF");
+  }
+  engine.deleteToast(db, schema.tablename, id);
+  auto scan = engine.beginHeapScan(db, schema.tablename, schema);
+  auto* cursor = dynamic_cast<BatchHeapScanCursor*>(scan.get());
+  HeapScanBatch batch(HeapScanBatch::Mode::Tuples);
+  need(cursor && cursor->nextPage(batch) && batch.visible == 1, "read missing long text page");
+  std::string value;
+  need(!cursor->readExternalText(0, id, value), "missing external chunks accepted");
+  need(engine.getLockManager().captureCheckpoint().pageModes.empty(), "missing chunk lock leaked");
+}
+
 int main(int argc,char** argv) {
  try {
   need(::setenv("DBMS_BUFFER_FRAMES","16",1)==0,"set buffer frames");
@@ -114,6 +162,7 @@ int main(int argc,char** argv) {
   need(sentinel=="unchanged" && nullSentinel==std::vector<bool>{true},"missing outputs");
   std::cout<<"normal_rows="<<expected.size()<<" distinct_pages="<<pages.size()<<" frames="<<pa->bufferPool()->getFrameInfo().size()<<std::endl;
   if (argc == 1) {
+   checkExternalText(engine, db);
    // Warm the first page before targeting the executor's page-sized copy.
    std::string warm;
    need(engine.readRowByRid(pa, expected.front().rid, warm, table), "warm batch page");

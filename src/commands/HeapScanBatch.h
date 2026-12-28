@@ -27,6 +27,10 @@ struct HeapScanBatch {
 class BatchHeapScanCursor : public HeapScanCursor {
 public:
     virtual bool nextPage(HeapScanBatch& batch) = 0;
+
+    // Only for plain text/varchar fields in the current visible page.
+    // Callers never retain storage handles across page or snapshot changes.
+    virtual bool readExternalText(size_t column, uint64_t id, std::string& value) = 0;
 };
 
 } // namespace dbms

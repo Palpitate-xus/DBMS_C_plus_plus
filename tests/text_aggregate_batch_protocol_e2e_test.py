@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cross-page text reductions with per-aggregate filters and crash recovery."""
 import re
+from pathlib import Path
 from struct import pack
 
 from compat.numeric_type_review import Review
@@ -88,6 +89,67 @@ def check_plan(w):
         assert any("TableScan" in line and f"actual rows={SIZE} " in line for line in plan), plan
 
 
+def check_single_integer(w):
+    w.command("CREATE TABLE batch_values (id integer, n smallint, v integer, b bigint)", "CREATE TABLE")
+    w.command("""INSERT INTO batch_values VALUES
+        (1,-32768,-2147483648,-9223372036854775808),
+        (2,32767,2147483647,9223372036854775807),
+        (3,NULL,NULL,NULL),(4,-1,-1,9007199254740993),(NULL,0,0,1)""", "INSERT 0 5")
+    for expr, condition, expected_value, oid in [
+            ("sum(n)", "id>=1", "-2", 20),
+            ("sum(v)", "id IN (1,2,3)", "-1", 20),
+            ("sum(b)", "id<>1", "9232379236109516800", 1700),
+            ("min(n)", "id NOT BETWEEN 2 AND 4", "-32768", 21),
+            ("max(v)", "id>0 AND id<=2", "2147483647", 23),
+            ("min(b)", "id<=2", "-9223372036854775808", 20),
+            ("avg(n)", "id=3", None, 1700),
+            ("sum(n)", "id IS NULL", "0", 20),
+            ("sum(b)", "id>4", None, 1700),
+            ("sum(v) FILTER (WHERE id>1)", "id<=4", "2147483646", 20)]:
+        sql = f"SELECT {expr} AS result FROM batch_values WHERE {condition}"
+        w.query(sql, fields=[("result", oid)], rows=[(expected_value,)], tag="SELECT 1")
+    w.command("DROP TABLE batch_values", "DROP TABLE")
+
+
+def check_long_pages(w):
+    w.command("CREATE TABLE long_values (id integer, payload text)", "CREATE TABLE")
+    for start in range(0, 512, 64):
+        rows = [f"({i},repeat('汉🙂',{1200+i}))" for i in range(start, start + 64)]
+        w.command("INSERT INTO long_values VALUES " + ",".join(rows), "INSERT 0 64")
+    for clause, ids in [("", range(512)), (" WHERE id>=256", range(256, 512))]:
+        total = sum(1200 + i for i in ids)
+        sql = "SELECT sum(octet_length(payload)) AS bytes, sum(length(payload)) AS chars FROM long_values"
+        w.query(sql + clause, fields=[("bytes", 20), ("chars", 20)],
+                rows=[(str(7 * total), str(2 * total))], tag="SELECT 1")
+    w.command("DROP TABLE long_values", "DROP TABLE")
+
+
+def check_missing_storage(review):
+    # Only touch the isolated server's test relation. Warm both owners, then
+    # require a fresh check on the next scan, even on the same connection.
+    sql = f"SELECT sum(octet_length(note)) AS bytes FROM {TABLE}"
+    w = Wire(review.client, review.sock)
+    for suffix in ("idx", "dt"):
+        w.query(sql + " WHERE id=511", fields=[("bytes", 20)], rows=[("18000",)], tag="SELECT 1")
+        path, = Path(review.server["dir"]).rglob(f"{TABLE}.toast.{suffix}")
+        held = path.with_suffix(".held")
+        assert path.is_file() and not path.is_symlink() and not held.exists()
+        path.rename(held)
+        try:
+            for extended in (False, True):
+                wire = Wire(review.client, review.sock, extended)
+                wire.query(sql + " WHERE id=1", fields=[("bytes", 20)], rows=[("6",)], tag="SELECT 1")
+                for query in [sql, f"SELECT count(*) FROM {TABLE} WHERE length(note)>1",
+                              f"SELECT sum(id) FILTER (WHERE note='') FROM {TABLE}"]:
+                    frames = wire.send_statements(query)
+                    _, state, message, _, _ = runner.decode_wire_result(frames)
+                    assert state == "58030" and "TOAST" in message, (query, state, message)
+                    assert frames[-1] == (b"Z", b"I"), frames
+        finally:
+            held.rename(path)
+        w.query(sql + " WHERE id=511", fields=[("bytes", 20)], rows=[("18000",)], tag="SELECT 1")
+
+
 def main():
     review = Review("text_aggregate_batch")
     try:
@@ -96,6 +158,9 @@ def main():
         for extended in (False, True):
             check_values(Wire(review.client, review.sock, extended))
         check_bind(w)
+        for extended in (False, True):
+            check_single_integer(Wire(review.client, review.sock, extended))
+        check_long_pages(w)
         w.command("BEGIN", "BEGIN", b"T")
         w.command(f"UPDATE {TABLE} SET note=NULL WHERE id=511", "UPDATE 1", b"T")
         w.query(QUERY + " WHERE length(note)>5000", fields=FIELDS, rows=[expected([])], ready=b"T")
@@ -108,6 +173,7 @@ def main():
         check_values(w)
         if review.server:
             check_plan(w)
+            check_missing_storage(review)
         w.command(f"DROP TABLE {TABLE}", "DROP TABLE")
         print("TEXT_AGGREGATE_BATCH_COMPLETE")
     finally:

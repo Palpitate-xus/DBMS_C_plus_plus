@@ -11687,16 +11687,25 @@ bool StorageEngine::forEachRowUsingSchema(
         }, sample, tbl.physicalRelationId);
 }
 
+static bool readToastChunks(LockManager& locks, PageAllocator& pages, BPTree& index,
+                            const std::string& dbname, const std::string& table,
+                            uint64_t toastId, size_t maxSize, std::string& data);
+
 namespace {
 class PageHeapScanCursor final : public BatchHeapScanCursor {
     using Reader = std::function<bool(std::vector<HeapScanRow>&, HeapScanBatch*)>;
+    using ToastReader = std::function<bool(size_t, uint64_t, std::string&)>;
     Reader readPage_;
+    ToastReader readToast_;
     std::vector<HeapScanRow> rows_;
     size_t position_ = 0;
     bool eof_ = false;
 public:
-    explicit PageHeapScanCursor(Reader reader)
-        : readPage_(std::move(reader)) {}
+    explicit PageHeapScanCursor(Reader reader, ToastReader toast = {})
+        : readPage_(std::move(reader)), readToast_(std::move(toast)) {}
+    bool readExternalText(size_t column, uint64_t id, std::string& value) override {
+        return !eof_ && readToast_ && readToast_(column, id, value);
+    }
     bool nextPage(HeapScanBatch& batch) override {
         checkForQueryInterrupt();
         if (position_ != rows_.size())
@@ -11752,6 +11761,8 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
         return std::make_unique<PageHeapScanCursor>([](auto&, auto*) { return false; });
     struct State {
         std::shared_ptr<PageAllocator> allocator;
+        std::shared_ptr<PageAllocator> toastPages;
+        std::shared_ptr<BPTree> toastIndex;
         TableSchema schema;
         ReadView view;
         uint32_t page = 1, end = 0;
@@ -11800,6 +11811,8 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
          sample = sample ? std::optional<HeapSample>(*sample) : std::nullopt](
                 std::vector<HeapScanRow>& rows, HeapScanBatch* batch) {
             checkForQueryInterrupt();
+            state->toastPages.reset();
+            state->toastIndex.reset();
             if (state->limited) {
                 while (state->range < state->ranges.size() &&
                        state->page > state->ranges[state->range].second) ++state->range;
@@ -11878,6 +11891,22 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
                 rows.push_back(std::move(row));
             });
             return true;
+        },
+        [this, state, dbname, tablename](size_t column, uint64_t id, std::string& value) {
+            if (!id || column >= state->schema.len()) return false;
+            // Under the scan's relation lock, resolve the two file generations
+            // lazily once per heap page. Retain owners, never pins or locks.
+            if (!state->toastPages) {
+                std::lock_guard<std::recursive_mutex> lock(cacheMutex_);
+                if (!getToastPageAllocator(dbname, tablename) || !getToastIndex(dbname, tablename))
+                    return false;
+                const auto key = dbname + ":" + tablename;
+                state->toastPages = toastPageAllocators_.at(key);
+                state->toastIndex = toastIndexes_.at(key);
+            }
+            return readToastChunks(lockManager_, *state->toastPages, *state->toastIndex,
+                                   dbname, tablename, id,
+                                   variableColumnByteLimit(state->schema.cols[column]), value);
         });
 }
 
@@ -24790,12 +24819,19 @@ bool StorageEngine::readToast(const std::string& dbname,
                               std::string& data) {
     data.clear();
     if (toastId == 0 || maxSize == 0) return false;
-    maxSize = std::min(
-        maxSize, static_cast<size_t>(std::numeric_limits<int32_t>::max()));
     PageAllocator* pa = getToastPageAllocator(dbname, tablename);
     BPTree* idx = getToastIndex(dbname, tablename);
     if (!pa || !idx) return false;
+    return readToastChunks(lockManager_, *pa, *idx, dbname, tablename, toastId, maxSize, data);
+}
 
+static bool readToastChunks(LockManager& locks, PageAllocator& pages, BPTree& index,
+                            const std::string& dbname, const std::string& table,
+                            uint64_t toastId, size_t maxSize, std::string& data) {
+    data.clear();
+    if (!toastId || !maxSize) return false;
+    maxSize = std::min(maxSize, static_cast<size_t>(std::numeric_limits<int32_t>::max()));
+    const auto toastTable = table + ".toast";
     std::string result;
     uint8_t flags = 0;
     uint64_t originalSize = 0;
@@ -24803,28 +24839,24 @@ bool StorageEngine::readToast(const std::string& dbname,
     size_t previousPayloadSize = 0;
     for (uint32_t seq = 0;; ++seq) {
         int64_t rid = -1;
-        if (!idx->search(toastIndexKey(toastId, seq), rid)) {
+        if (!index.search(toastIndexKey(toastId, seq), rid)) {
             if (seq == 0) return false;
             break;
         }
-        if (seq > 0 && previousPayloadSize != TOAST_CHUNK_SIZE) return false;
+        if (seq > 0 && previousPayloadSize != StorageEngine::TOAST_CHUNK_SIZE) return false;
         uint32_t pid = 0;
         uint16_t slotId = 0;
-        decodeRid(rid, pid, slotId);
+        StorageEngine::decodeRid(rid, pid, slotId);
 
-        if (!lockManager_.pageLockShared(dbname, tablename + ".toast", pid))
-            return false;
-        char* buf = pa->fetchPage(pid);
-        if (!buf) {
-            lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
-            return false;
-        }
-        PageWrapper page(buf, pa->pageSize(), DATA_FILE_FORMAT_VERSION);
+        HeapPageGuard guard{locks, pages, dbname, toastTable, pid};
+        if (!guard.acquireShared()) return false;
+        char* buf = pages.fetchPage(pid);
+        if (!buf) return false;
+        guard.pinned = true;
+        PageWrapper page(buf, pages.pageSize(), DATA_FILE_FORMAT_VERSION);
         const char* row = nullptr;
         size_t rowLen = 0;
         if (!page.read(slotId, row, rowLen) || rowLen < TOAST_CHUNK_HEADER_SIZE) {
-            pa->unpinPage(pid);
-            lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
             return false;
         }
         uint64_t storedToastId = 0;
@@ -24838,48 +24870,37 @@ bool StorageEngine::readToast(const std::string& dbname,
                     row + sizeof(storedToastId) + sizeof(storedSeq) + sizeof(storedFlags),
                     sizeof(storedOriginalSize));
         if (storedToastId != toastId || storedSeq != seq) {
-            pa->unpinPage(pid);
-            lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
             return false;
         }
         if (seq == 0) {
             if (storedFlags != 0 && storedFlags != TOAST_FLAG_COMPRESSED) {
-                pa->unpinPage(pid);
-                lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
                 return false;
             }
             flags = storedFlags;
             originalSize = storedOriginalSize;
             if (originalSize == 0 || originalSize > maxSize ||
                 originalSize > std::numeric_limits<size_t>::max()) {
-                pa->unpinPage(pid);
-                lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
                 return false;
             }
-            maxChunks = static_cast<size_t>(originalSize / TOAST_CHUNK_SIZE) +
-                        (originalSize % TOAST_CHUNK_SIZE != 0 ? 1 : 0);
+            maxChunks = static_cast<size_t>(originalSize / StorageEngine::TOAST_CHUNK_SIZE) +
+                        (originalSize % StorageEngine::TOAST_CHUNK_SIZE != 0 ? 1 : 0);
         } else if (storedFlags != flags || storedOriginalSize != originalSize) {
-            pa->unpinPage(pid);
-            lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
             return false;
         }
         const size_t payloadSize = rowLen - TOAST_CHUNK_HEADER_SIZE;
-        if (payloadSize == 0 || payloadSize > TOAST_CHUNK_SIZE ||
+        if (payloadSize == 0 || payloadSize > StorageEngine::TOAST_CHUNK_SIZE ||
             seq >= maxChunks || payloadSize > originalSize - result.size()) {
-            pa->unpinPage(pid);
-            lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
             return false;
         }
         result.append(row + TOAST_CHUNK_HEADER_SIZE, payloadSize);
         previousPayloadSize = payloadSize;
-        pa->unpinPage(pid);
-        lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
+        guard.release();
 
         if (flags == 0) {
             if (result.size() == originalSize) {
                 int64_t unexpectedRid = -1;
                 if (seq != std::numeric_limits<uint32_t>::max() &&
-                    idx->search(toastIndexKey(toastId, seq + 1), unexpectedRid)) {
+                    index.search(toastIndexKey(toastId, seq + 1), unexpectedRid)) {
                     return false;
                 }
                 data = std::move(result);

@@ -8184,20 +8184,19 @@ class PreparedStoredAggregateOp final : public Operator {
         std::optional<size_t> characters;
     };
 
-    // A tuple owns no page memory. Borrow inline bytes only until the next
-    // tuple and materialize a row/bitmap only for an unresolved TOAST marker.
+    // Borrow inline bytes only until the next tuple. A heap batch can
+    // resolve a marker directly, without reconstructing the row and bitmap.
     struct TextReader {
         const PreparedSelectState& state;
         const TableSchema& schema;
         PagePredicateLayout layout;
+        BatchHeapScanCursor* cursor;
         std::vector<TextValue> values;
         std::vector<size_t> used;
         std::optional<detail::VariableRowDirectory> directory;
-        std::string copy;
-        std::vector<bool> bitmap;
 
-        TextReader(const PreparedSelectState& state, const TableSchema& schema)
-            : state(state), schema(schema), layout(schema), values(schema.len()) {}
+        TextReader(const PreparedSelectState& state, const TableSchema& schema, BatchHeapScanCursor* cursor)
+            : state(state), schema(schema), layout(schema), cursor(cursor), values(schema.len()) {}
 
         void reset() {
             for (auto column : used) {
@@ -8206,7 +8205,6 @@ class PreparedStoredAggregateOp final : public Operator {
             }
             used.clear();
             directory.reset();
-            copy.clear();
         }
 
         template<class Nulls>
@@ -8216,14 +8214,21 @@ class PreparedStoredAggregateOp final : public Operator {
             used.push_back(column);
             value.logical = layout.inlineText(column, row, directory);
             if (!value.logical) {
-                if (copy.empty()) {
-                    copy.assign(row);
-                    bitmap.resize(schema.len());
-                    for (size_t i = 0; i < bitmap.size(); ++i) bitmap[i] = nulls[i];
+                if constexpr (std::is_same_v<Nulls, PageTupleNulls>) {
+                    const auto span = directory->field(layout.indexes[column]);
+                    const auto marker = row.substr(span.offset, span.length);
+                    uint64_t id = 0;
+                    if (!StorageEngine::parseToastMarker(std::string(marker), id)) {
+                        value.logical = marker;
+                        return value;
+                    }
+                    if (!cursor->readExternalText(column, id, value.expanded))
+                        throw DbError("58030", "TOAST value read failed");
+                } else {
+                    detail::ScopedStoredRowNullBitmap owner(schema, nulls);
+                    value.expanded = detail::readStoredProjectionText(
+                        *state.engine, state.dbname, schema, column, std::string(row));
                 }
-                detail::ScopedStoredRowNullBitmap owner(schema, bitmap);
-                value.expanded = detail::readStoredProjectionText(
-                    *state.engine, state.dbname, schema, column, copy);
                 value.logical = value.expanded;
             }
             return value;
@@ -8288,7 +8293,43 @@ class PreparedStoredAggregateOp final : public Operator {
         }
     }
 
+    // A single stored integer with no explicit FILTER only needs its
+    // argument's null check after WHERE. Resolve its field and kind once
+    // for the scan, outside the per-row aggregate and expression dispatch.
+    struct IntegerReduction {
+        StoredIntegerField field;
+        size_t column;
+        StoredHeapAggregateKind kind;
+
+        void add(std::string_view row, const PageTupleNulls& nulls, const StoredPredicates& where,
+                 Reduction& reduction) const {
+            for (const auto& predicate : where) {
+                auto match = matchesFixedPredicate(predicate, row, nulls[predicate.column]);
+                if (!match) throw DbError("XX001", "could not read stored aggregate predicate");
+                if (!*match) return;
+            }
+            if (nulls[column]) return;
+            const auto value = field.read(row);
+            if (!value) throw DbError("XX001", "could not read stored integer aggregate input");
+            accumulateValue(reduction, kind, *value);
+            reduction.increment();
+        }
+    };
+
+    std::optional<IntegerReduction> singleIntegerReduction() const {
+        if (!storedInputsOnly_ || aggregates_.size() != 1 || impossibleFilters_[0]) return {};
+        const auto& aggregate = aggregates_.front();
+        if (!aggregate.input || aggregate.filter.size() != 1) return {};
+        const auto& input = *aggregate.input;
+        const auto& filter = aggregate.filter.front();
+        const auto* field = std::get_if<StoredIntegerField>(&input.read);
+        if (!field || filter.column != input.ordinal || filter.input != StoredPredicate::Input::IsNotNull)
+            return {};
+        return IntegerReduction{*field, input.ordinal, aggregate.kind};
+    }
+
     void reducePages(BatchHeapScanCursor& cursor, std::vector<Reduction>& reductions, TextReader* texts) {
+        const auto single = singleIntegerReduction();
         const bool plainCount = countOnly_ && where_.empty() &&
             std::all_of(aggregates_.begin(), aggregates_.end(),
                         [](const auto& aggregate) { return aggregate.filter.empty(); });
@@ -8325,8 +8366,10 @@ class PreparedStoredAggregateOp final : public Operator {
                 const char* bytes = batch.page.data() + item.offset;
                 ++scan_->pos_;
                 if (instrument) recordRow();
-                reduceTuple({bytes + item.payload, item.length - item.payload},
-                            {scan_->tbl_, castHeapHeader(bytes)}, reductions, texts);
+                const std::string_view row(bytes + item.payload, item.length - item.payload);
+                const PageTupleNulls nulls{scan_->tbl_, castHeapHeader(bytes)};
+                if (single) single->add(row, nulls, where_, reductions.front());
+                else reduceTuple(row, nulls, reductions, texts);
             }
         }
         NextInstrument eof(scan_);
@@ -8429,7 +8472,7 @@ public:
             auto* batch = !emptyInput_ && !indexed && pageInputs_ && !scan_->groupedIntegerFiltersActive_
                 ? dynamic_cast<BatchHeapScanCursor*>(scan_->cursor_.get()) : nullptr;
             std::optional<TextReader> reader;
-            if (measuresText_ || (batch && !storedInputsOnly_)) reader.emplace(*state_, schema);
+            if (measuresText_ || (batch && !storedInputsOnly_)) reader.emplace(*state_, schema, batch);
             auto* texts = reader ? &*reader : nullptr;
             if (batch) reducePages(*batch, reductions, texts);
             while (!batch && !emptyInput_ && nextRow()) {
