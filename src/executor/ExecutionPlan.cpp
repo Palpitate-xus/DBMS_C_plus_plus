@@ -6270,8 +6270,19 @@ struct PagePredicateLayout {
             if (schema.cols[i].isVariableLength) indexes[i] = schema.getVarColIndex(i);
     }
 
-    std::optional<bool> matches(const StoredPredicates& tests, std::string_view row,
-            const PageTupleNulls& nulls, std::optional<detail::VariableRowDirectory>& directory) const {
+    std::optional<std::string_view> inlineText(size_t column, std::string_view row,
+            std::optional<detail::VariableRowDirectory>& directory) const {
+        if (!directory) directory.emplace(row, fixedSize, variableCount);
+        const auto span = directory->field(indexes[column]);
+        const auto text = row.substr(span.offset, span.length);
+        constexpr std::string_view prefix(StorageEngine::TOAST_PREFIX);
+        if (!span.resolved && text.compare(0, prefix.size(), prefix) == 0) return {};
+        return text;
+    }
+
+    template<class ReadText>
+    static std::optional<bool> matches(const StoredPredicates& tests, std::string_view row,
+            const PageTupleNulls& nulls, const ReadText& readText) {
         using Input = StoredPredicate::Input;
         for (const auto& test : tests) {
             const bool isNull = nulls[test.column];
@@ -6281,24 +6292,28 @@ struct PagePredicateLayout {
                 continue;
             }
             if (isNull) return false;
-            if ((test.input != Input::Text && test.input != Input::TextLength) ||
-                indexes[test.column] >= variableCount) return {};
-            if (!directory) directory.emplace(row, fixedSize, variableCount);
-            const auto span = directory->field(indexes[test.column]);
-            const auto text = row.substr(span.offset, span.length);
-            constexpr std::string_view prefix(StorageEngine::TOAST_PREFIX);
-            if (!span.resolved && text.compare(0, prefix.size(), prefix) == 0) return {};
+            if (test.input != Input::Text && test.input != Input::TextLength) return {};
+            const auto text = readText(test.column);
+            if (!text) return {};
             if (test.input == Input::Text) {
-                if (!matchesStoredComparison(test.comparison, text.compare(std::get<std::string>(test.constant))))
+                if (!matchesStoredComparison(test.comparison, text->compare(std::get<std::string>(test.constant))))
                     return false;
             } else {
-                const auto length = static_cast<int64_t>(utf8CharCount(text));
+                const auto length = static_cast<int64_t>(utf8CharCount(*text));
                 const auto expected = std::get<int64_t>(test.constant);
                 if (!matchesStoredComparison(test.comparison, (length > expected) - (length < expected)))
                     return false;
             }
         }
         return true;
+    }
+
+    std::optional<bool> matches(const StoredPredicates& tests, std::string_view row,
+            const PageTupleNulls& nulls, std::optional<detail::VariableRowDirectory>& directory) const {
+        return matches(tests, row, nulls, [&](size_t column) -> std::optional<std::string_view> {
+            if (indexes[column] >= variableCount) return {};
+            return inlineText(column, row, directory);
+        });
     }
 };
 
@@ -8052,13 +8067,9 @@ static std::unique_ptr<StoredIntegerExpression> bindStoredIntegerExpression(cons
 }
 
 struct StoredHeapAggregate {
-    struct TextInput {
-        StoredTextMeasure measure;
-        size_t slot = 0;
-    };
     struct Input {
         size_t ordinal;
-        std::variant<StoredIntegerField, TextInput> read;
+        std::variant<StoredIntegerField, StoredTextMeasure> read;
     };
     StoredHeapAggregateKind kind;
     StoredPredicates filter;
@@ -8107,7 +8118,7 @@ static std::optional<StoredHeapAggregate> bindStoredHeapAggregate(StorageEngine&
     if (column) {
         const auto ordinal = column->binding->columnOrdinal;
         if (length) {
-            input = StoredHeapAggregate::Input{ordinal, StoredHeapAggregate::TextInput{length->measure}};
+            input = StoredHeapAggregate::Input{ordinal, length->measure};
         } else if (*kind != StoredHeapAggregateKind::Count) {
             if (!boundStoredPredicateColumn(column, schema, source)) return {};
             const auto field = storedIntegerField(schema, ordinal);
@@ -8159,7 +8170,7 @@ class PreparedStoredAggregateOp final : public Operator {
     std::shared_ptr<PreparedSelectState> state_;
     StoredPredicates where_;
     std::vector<StoredHeapAggregate> aggregates_;
-    std::vector<size_t> textColumns_;
+    bool measuresText_, pageInputs_;
     bool countOnly_, nullChecksOnly_, storedInputsOnly_;
     std::optional<HeapScanBatch::Mode> batchMode_;
     size_t heapBatches_ = 0;
@@ -8173,31 +8184,64 @@ class PreparedStoredAggregateOp final : public Operator {
         std::optional<size_t> characters;
     };
 
-    int64_t readInput(const StoredHeapAggregate::Input& input, const TableSchema& schema,
-                      const std::string& row, const std::vector<bool>& bitmap,
-                      std::vector<TextValue>& texts) const {
+    // A tuple owns no page memory. Borrow inline bytes only until the next
+    // tuple and materialize a row/bitmap only for an unresolved TOAST marker.
+    struct TextReader {
+        const PreparedSelectState& state;
+        const TableSchema& schema;
+        PagePredicateLayout layout;
+        std::vector<TextValue> values;
+        std::vector<size_t> used;
+        std::optional<detail::VariableRowDirectory> directory;
+        std::string copy;
+        std::vector<bool> bitmap;
+
+        TextReader(const PreparedSelectState& state, const TableSchema& schema)
+            : state(state), schema(schema), layout(schema), values(schema.len()) {}
+
+        void reset() {
+            for (auto column : used) {
+                values[column].logical.reset();
+                values[column].characters.reset();
+            }
+            used.clear();
+            directory.reset();
+            copy.clear();
+        }
+
+        template<class Nulls>
+        TextValue& read(size_t column, std::string_view row, const Nulls& nulls) {
+            auto& value = values[column];
+            if (value.logical) return value;
+            used.push_back(column);
+            value.logical = layout.inlineText(column, row, directory);
+            if (!value.logical) {
+                if (copy.empty()) {
+                    copy.assign(row);
+                    bitmap.resize(schema.len());
+                    for (size_t i = 0; i < bitmap.size(); ++i) bitmap[i] = nulls[i];
+                }
+                detail::ScopedStoredRowNullBitmap owner(schema, bitmap);
+                value.expanded = detail::readStoredProjectionText(
+                    *state.engine, state.dbname, schema, column, copy);
+                value.logical = value.expanded;
+            }
+            return value;
+        }
+    };
+
+    template<class Nulls>
+    static int64_t readInput(const StoredHeapAggregate::Input& input, std::string_view row,
+                             const Nulls& nulls, TextReader* texts) {
         if (const auto* field = std::get_if<StoredIntegerField>(&input.read)) {
             if (const auto value = field->read(row)) return *value;
             throw DbError("XX001", "could not read stored integer aggregate input");
         }
-
-        const auto& source = std::get<StoredHeapAggregate::TextInput>(input.read);
-        auto& selected = texts[source.slot];
-        if (!selected.logical) {
-            const auto span = detail::variableFieldSpan(
-                row, schema.fixedDataSize(), schema.varColCount(), schema.getVarColIndex(input.ordinal));
-            selected.logical = std::string_view(row).substr(span.offset, span.length);
-            constexpr std::string_view prefix(StorageEngine::TOAST_PREFIX);
-            if (!span.resolved && selected.logical->compare(0, prefix.size(), prefix) == 0) {
-                detail::ScopedStoredRowNullBitmap owner(schema, bitmap);
-                selected.expanded = detail::readStoredProjectionText(
-                    *state_->engine, state_->dbname, schema, input.ordinal, row);
-                selected.logical = selected.expanded;
-            }
-        }
-        if (source.measure == StoredTextMeasure::Characters && !selected.characters)
+        auto& selected = texts->read(input.ordinal, row, nulls);
+        const auto measure = std::get<StoredTextMeasure>(input.read);
+        if (measure == StoredTextMeasure::Characters && !selected.characters)
             selected.characters = utf8CharCount(*selected.logical);
-        const auto length = source.measure == StoredTextMeasure::Bytes
+        const auto length = measure == StoredTextMeasure::Bytes
             ? selected.logical->size() : *selected.characters;
         if (length > INT32_MAX) throw DbError("22003", "text length out of range");
         return static_cast<int64_t>(length);
@@ -8219,14 +8263,15 @@ class PreparedStoredAggregateOp final : public Operator {
         }
     }
 
-    void reduceTuple(std::string_view row, const PageTupleNulls& nulls, std::vector<Reduction>& reductions) const {
+    void reduceTuple(std::string_view row, const PageTupleNulls& nulls,
+                     std::vector<Reduction>& reductions, TextReader* texts) const {
+        if (texts) texts->reset();
         const auto matches = [&](const StoredPredicates& predicates) {
-            for (const auto& predicate : predicates) {
-                const auto match = matchesFixedPredicate(predicate, row, nulls[predicate.column]);
-                if (!match) throw DbError("XX001", "could not read stored aggregate predicate");
-                if (!*match) return false;
-            }
-            return true;
+            const auto match = PagePredicateLayout::matches(predicates, row, nulls, [&](size_t column) {
+                return texts->read(column, row, nulls).logical;
+            });
+            if (!match) throw DbError("XX001", "could not read stored aggregate predicate");
+            return *match;
         };
         if (!matches(where_)) return;
         for (size_t i = 0; i < aggregates_.size(); ++i) {
@@ -8237,15 +8282,13 @@ class PreparedStoredAggregateOp final : public Operator {
                 if (!value) continue;
                 accumulateValue(reductions[i], aggregate.kind, *value);
             } else if (aggregate.input) {
-                const auto value = std::get<StoredIntegerField>(aggregate.input->read).read(row);
-                if (!value) throw DbError("XX001", "could not read stored integer aggregate input");
-                accumulateValue(reductions[i], aggregate.kind, *value);
+                accumulateValue(reductions[i], aggregate.kind, readInput(*aggregate.input, row, nulls, texts));
             }
             reductions[i].increment();
         }
     }
 
-    void reducePages(BatchHeapScanCursor& cursor, std::vector<Reduction>& reductions) {
+    void reducePages(BatchHeapScanCursor& cursor, std::vector<Reduction>& reductions, TextReader* texts) {
         const bool plainCount = countOnly_ && where_.empty() &&
             std::all_of(aggregates_.begin(), aggregates_.end(),
                         [](const auto& aggregate) { return aggregate.filter.empty(); });
@@ -8283,7 +8326,7 @@ class PreparedStoredAggregateOp final : public Operator {
                 ++scan_->pos_;
                 if (instrument) recordRow();
                 reduceTuple({bytes + item.payload, item.length - item.payload},
-                            {scan_->tbl_, castHeapHeader(bytes)}, reductions);
+                            {scan_->tbl_, castHeapHeader(bytes)}, reductions, texts);
             }
         }
         NextInstrument eof(scan_);
@@ -8297,15 +8340,9 @@ public:
                           std::vector<StoredHeapAggregate> aggregates)
         : fallback_(std::move(fallback)), scan_(scan), index_(index), state_(std::move(state)),
           where_(std::move(where)), aggregates_(std::move(aggregates)) {
-        for (auto& aggregate : aggregates_) {
-            if (!aggregate.input) continue;
-            auto* text = std::get_if<StoredHeapAggregate::TextInput>(&aggregate.input->read);
-            if (!text) continue;
-            const auto ordinal = aggregate.input->ordinal;
-            const auto found = std::find(textColumns_.begin(), textColumns_.end(), ordinal);
-            text->slot = static_cast<size_t>(found - textColumns_.begin());
-            if (found == textColumns_.end()) textColumns_.push_back(ordinal);
-        }
+        measuresText_ = std::any_of(aggregates_.begin(), aggregates_.end(), [](const auto& aggregate) {
+            return aggregate.input && std::holds_alternative<StoredTextMeasure>(aggregate.input->read);
+        });
         countOnly_ = std::all_of(aggregates_.begin(), aggregates_.end(), [](const auto& aggregate) {
             return aggregate.kind == StoredHeapAggregateKind::Count && !aggregate.input && !aggregate.integerExpression;
         });
@@ -8319,8 +8356,14 @@ public:
         nullChecksOnly_ = countOnly_ && matchInputs([](const auto& predicate) {
             return predicate.readsOnlyNullness();
         });
-        storedInputsOnly_ = matchInputs([](const auto& predicate) {
+        const auto fixed = [](const auto& predicate) {
             return predicate.readsOnlyNullness() || predicate.integer.has_value();
+        };
+        storedInputsOnly_ = matchInputs(fixed);
+        pageInputs_ = storedInputsOnly_ || matchInputs([&](const auto& predicate) {
+            using Input = StoredPredicate::Input;
+            return fixed(predicate) || ((predicate.input == Input::Text || predicate.input == Input::TextLength) &&
+                storedTextLengthColumn(state_->schema, predicate.column));
         });
     }
 
@@ -8375,7 +8418,6 @@ public:
         if (emitted_) return false;
         if (stored_) {
             std::vector<integer_reduction_detail::State> reductions(aggregates_.size());
-            std::vector<TextValue> texts(textColumns_.size());
             std::string row;
             const bool indexed = index_ && index_->hasIndexRows();
             const auto& schema = indexed ? state_->schema : scan_->tbl_;
@@ -8383,12 +8425,13 @@ public:
                 return indexed ? index_->next(row) :
                     scan_->nextRow(row, nullptr, nullptr, nullptr, nullChecksOnly_, storedInputsOnly_);
             };
-            // A page copy is sufficient for fixed-width fields and null tests.
-            // Text, policy, grouped and index inputs retain their own readers.
-            auto* batch = !emptyInput_ && !indexed && storedInputsOnly_ && textColumns_.empty() &&
-                    !scan_->groupedIntegerFiltersActive_
+            // Index, grouped and nonphysical inputs retain their own readers.
+            auto* batch = !emptyInput_ && !indexed && pageInputs_ && !scan_->groupedIntegerFiltersActive_
                 ? dynamic_cast<BatchHeapScanCursor*>(scan_->cursor_.get()) : nullptr;
-            if (batch) reducePages(*batch, reductions);
+            std::optional<TextReader> reader;
+            if (measuresText_ || (batch && !storedInputsOnly_)) reader.emplace(*state_, schema);
+            auto* texts = reader ? &*reader : nullptr;
+            if (batch) reducePages(*batch, reductions, texts);
             while (!batch && !emptyInput_ && nextRow()) {
                 checkForQueryInterrupt();
                 const auto& bitmap = indexed ? index_->storedNulls() : scan_->lastNulls_;
@@ -8413,10 +8456,7 @@ public:
                     where = !value.isNull && value.asBool();
                 }
                 if (!*where) continue;
-                for (auto& text : texts) {
-                    text.logical.reset();
-                    text.characters.reset();
-                }
+                if (texts) texts->reset();
                 for (size_t i = 0; i < aggregates_.size(); ++i) {
                     if (impossibleFilters_[i]) continue;
                     const auto& aggregate = aggregates_[i];
@@ -8436,7 +8476,7 @@ public:
                     auto& reduction = reductions[i];
                     if (aggregate.input || aggregate.integerExpression) {
                         const auto value = aggregate.integerExpression ? aggregate.integerExpression->read(row, bitmap) :
-                            std::optional<int64_t>(readInput(*aggregate.input, schema, row, bitmap, texts));
+                            std::optional<int64_t>(readInput(*aggregate.input, row, bitmap, texts));
                         if (!value) continue;
                         accumulateValue(reduction, aggregate.kind, *value);
                     }
@@ -8486,13 +8526,14 @@ public:
         return true;
     }
     std::string preparedPlanNodeName() const override {
-        if (!textColumns_.empty()) return "StoredTextLengthAggregate";
+        if (measuresText_) return "StoredTextLengthAggregate";
         return countOnly_ ? "StoredCount" : "StoredIntegerAggregate";
     }
     std::map<std::string, std::string> preparedPlanAttributes() const override {
         if (emptyInput_) return {{"emptyInput", "true"}};
         if (batchMode_) return {
-            {"batchMode", *batchMode_ == HeapScanBatch::Mode::Count ? "visibleCount" : "fixedFields"},
+            {"batchMode", *batchMode_ == HeapScanBatch::Mode::Count ? "visibleCount" :
+                measuresText_ || !storedInputsOnly_ ? "textFields" : "fixedFields"},
             {"heapBatches", std::to_string(heapBatches_)}
         };
         return {};
