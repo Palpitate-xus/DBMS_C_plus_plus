@@ -726,6 +726,23 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="text-batch-20261228"></a>
+
+## 一次查询统计文本的字符数、字节数和出现次数
+
+```sql
+CREATE TABLE labels(id integer, label text);
+INSERT INTO labels VALUES (1, '青木'), (2, 'abc'), (3, ''), (4, NULL);
+
+SELECT sum(length(label)) AS chars, sum(octet_length(label)) AS bytes,
+       count(*) FILTER (WHERE label='青木') AS matches
+FROM labels WHERE id>=1;
+```
+
+在 UTF-8 下，结果依次是 5、9、1。“青木”有两个字符，占 6 个字节。空字符串贡献 0，求和时跳过空值。`WHERE` 限定整条查询，`FILTER` 只影响最后一项计数。
+
+在 `SELECT` 前加上 `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)` 可以查看执行计划。本例在本库显示 `batchMode=textFields` 和 `heapBatches=1`，说明聚合从一个数据页的可见行中读取需要的字段。表更大时可以有多个批次。[支持范围](compatibility-contract.md#text-batch-20261228) · [性能报告](performance-report-2026-10-30.md#text-batch-20261228)
+
 <a id="page-filter-20261228"></a>
 
 ## 查看顺序扫描在复制前排除了多少行
@@ -1685,9 +1702,9 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT sum(qty) FROM shelf;
 
 第一条查询得到 3。第二条得到 `2、14、1`，表示两个商品有库存记录，合计 14 件，还有一个商品的库存未知。
 
-查看本库的执行计划时，`batchMode=visibleCount` 表示只统计可见行。`batchMode=fixedFields` 表示按页检查空值或读取定长整数。`heapBatches` 是至少有一行可见的批次数，包括后来被筛选条件排除的行所在的批次。它不表示磁盘读取次数。
+查看本库的执行计划时，`batchMode=visibleCount` 表示只统计可见行。`batchMode=fixedFields` 表示按页检查空值或读取定长整数。[`batchMode=textFields`](#text-batch-20261228) 表示聚合还可以直接取用文本。`heapBatches` 是至少有一行可见的批次数，包括后来被筛选条件排除的行所在的批次。它不表示磁盘读取次数。
 
-这项优化适用于可以直接读取普通表的部分无分组查询。按文本内容筛选、读取长文本长度、启用行级安全策略、分区或使用其他索引读取方式时，查询可以走其他执行路径。统计仍要判断每个版本对当前事务是否可见。
+这项优化适用于可以直接读取普通表的部分无分组查询。启用行级安全策略、分区或使用其他索引读取方式时，查询可以走其他执行路径。统计仍要判断每个版本对当前事务是否可见。
 
 [计时和复测步骤](performance-report-2026-10-30.md#heap-batches-20261224) · [事务与重启验证](test-report.md#heap-batches-20261224)
 

@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="text-batch-20261228"></a>
+
+## 2026-12-28 · 文本聚合按页读取
+
+`04d13e4c` 验证了普通表的无分组文本聚合、独立的 `FILTER` 条件和执行计划中的 `batchMode=textFields`。`OPT-07`、`OPT-10` 和 `OPT-16` 保持部分实现。其他扫描节点、通用内存限制及临时文件处理、完整执行计划选项仍待补齐。
+
+273 项中 22 项完成、178 项部分实现、73 项待验证、0 项暂停。[支持范围](compatibility-contract.md#text-batch-20261228) · [回归测试](test-report.md#text-batch-20261228) · [耗时对照](performance-report-2026-10-30.md#text-batch-20261228)
+
 <a id="page-filter-20261228"></a>
 
 ## 2026-12-28 · 验证顺序扫描和执行统计

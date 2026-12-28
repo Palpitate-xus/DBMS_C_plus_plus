@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="text-batch-20261228"></a>
+
+## 2026-12-28 · 聚合中如何处理文本长度
+
+[PostgreSQL 18 的字符串函数](https://www.postgresql.org/docs/18/functions-string.html)区分字符数和字节数。[字符长度的实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/varlena.c)在多字节编码下会检查字符边界。[SQLite 的 octet_length](https://sqlite.org/lang_corefunc.html#octet_length)能从列的存储信息取得字节数，省去读取整个值的开销。[DuckDB 的 FILTER 示例](https://duckdb.org/docs/2.0/sql/query_syntax/filter.html)说明了为何同一行可以参加一项聚合，又被另一项排除。
+
+本库 `04d13e4c` 对行内文本直接使用字段长度计算字节数，字符数按 UTF-8 计算。每项聚合独立判断条件，共享同一行已经读取的文本。遇到需要解析的行外引用仍要读取相应的长文本，仅算字节数也一样。当前[长文本读取实现](../src/commands/TableManage.cpp)逐块核对编号、顺序和原始大小，压缩数据还要解压并校验。只读取首块长度会跳过这些检查。[复测方法与耗时](performance-report-2026-10-30.md#text-batch-20261228)
+
 <a id="page-filter-20261228"></a>
 
 ## 2026-12-28 · 先判断一页中哪些行需要继续处理
