@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check PostgreSQL 18.6 built-in cast identities, protocol metadata and recovery."""
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 from struct import pack
@@ -78,6 +79,58 @@ def lookups(w, rows):
     w.query("SELECT missing FROM pg_cast LIMIT 0", state="42703", tag=None)
 
 
+def check_plans(w, reference):
+    def plan(select, analyze):
+        options = "ANALYZE, TIMING OFF, " if analyze else ""
+        sql = f"EXPLAIN ({options}COSTS OFF, FORMAT JSON) {select}"
+        frames = w.send_statements(sql)
+        values = w.client.data_row_values(frames)
+        assert len(values) == 1 and len(values[0]) == 1, (sql, frames)
+        text = values[0][0].decode()
+        w.check(sql, frames, rows=[(text,)], fields=[("QUERY PLAN", 114)], tag="EXPLAIN")
+        doc = json.loads(text)
+        root = doc[0]["Plan"] if reference else doc["plan"]
+        pending, scans = [root], []
+        while pending:
+            node = pending.pop()
+            pending.extend(node.get("Plans" if reference else "children", []))
+            if node.get("Relation Name" if reference else "relation") == "pg_cast":
+                scans.append(node)
+        assert len(scans) == 1, root
+        if not reference:
+            assert scans[0]["nodeType"] == "Catalog Scan", scans
+        actual = "Actual Rows" if reference else "actualRows"
+        assert (actual in root) == analyze and (actual in scans[0]) == analyze, root
+        return root.get(actual), scans[0].get(actual)
+
+    select = "SELECT 300/(castsource::integer-23) FROM pg_catalog.pg_cast WHERE oid=10010"
+    assert plan(select, False) == (None, None)
+    w.query(f"EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF) {select}", state="22012", tag=None)
+    for predicate, expected, scanned in [
+            ("oid=10010", 1, 1), ("oid=9999", 0, 0), ("castfunc=0", 69, 69),
+            ("castsource=23 AND casttarget=20", 1, 22),
+            ("castsource=23 OR casttarget=20", 41, 235),
+            ("castmethod='b' AND castsource=23", 12, 235)]:
+        sql = f"SELECT * FROM pg_cast WHERE {predicate} ORDER BY oid"
+        output, source = plan(sql, True)
+        assert output == expected, (sql, output)
+        if not reference:
+            assert source == scanned, (sql, source)
+    grouped = ("SELECT castmethod,castcontext,count(*) FROM pg_catalog.pg_cast "
+               "GROUP BY castmethod,castcontext ORDER BY castmethod,castcontext")
+    assert plan(grouped, False) == (None, None)
+    output, source = plan(grouped, True)
+    assert output == 7 and (reference or source == 235), (output, source)
+    via_view = "SELECT oid,count(*) FROM public.cast_view GROUP BY oid ORDER BY oid"
+    assert plan(via_view, False) == (None, None)
+    assert plan(via_view, True)[0] == 1
+    sql = "EXPLAIN (COSTS OFF) SELECT * FROM pg_catalog.pg_cast WHERE oid=10010"
+    frames = w.send_statements(sql)
+    rows = [(v.decode(),) for v, in w.client.data_row_values(frames)]
+    w.check(sql, frames, rows=rows, fields=[("QUERY PLAN", 25)], tag="EXPLAIN")
+    assert any("pg_cast" in row and "Scan" in row for row, in rows), rows
+
+
 def check_catalog_version(review, rows):
     # The runner owns this private cluster. Edit only its offline version marker.
     server = review.server
@@ -112,11 +165,15 @@ def main():
         w = Wire(review.client, review.sock)
         rows = snapshot(w)
         binary_portal(w, rows)
+        w.command("CREATE VIEW public.cast_view AS SELECT oid FROM pg_catalog.pg_cast WHERE oid=10010",
+                  "CREATE VIEW")
         copy = w.send_statements("COPY (SELECT * FROM pg_catalog.pg_cast WHERE oid=10010) TO STDOUT")
         assert copy == [(b"H", pack("!BH", 0, 6) + bytes(12)), (b"d", b"10010\t23\t20\t481\ti\tf\n"),
                         (b"c", b""), (b"C", b"COPY 1\0"), (b"Z", b"I")], copy
         for extended in (False, True):
-            lookups(Wire(review.client, review.sock, extended), rows)
+            wire = Wire(review.client, review.sock, extended)
+            lookups(wire, rows)
+            check_plans(wire, review.server is None)
         w.command("CREATE ROLE cast_reader", "CREATE ROLE")
         w.command("SET ROLE cast_reader", "SET")
         w.query("SELECT count(*) FROM pg_catalog.pg_cast", rows=[("235",)])
@@ -167,6 +224,8 @@ def main():
         assert snapshot(w) == rows
         if review.server:
             w = check_catalog_version(review, rows)
+        check_plans(w, review.server is None)
+        w.command("DROP VIEW public.cast_view", "DROP VIEW")
         w.command("DROP TABLE public.pg_cast", "DROP TABLE")
         print("PG_CAST_CATALOG_COMPLETE")
     finally:

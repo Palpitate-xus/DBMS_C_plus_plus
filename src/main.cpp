@@ -5861,6 +5861,7 @@ static bool explainPreparedDmlQuery(Session&,const string&,
 
 static bool canRunPreparedIntegerJoin(const dbms::PreparedQuery&, const Session&);
 static bool usesDemandedLogicalRead(const dbms::PreparedQuery&);
+static bool hasBoundViewSource(const dbms::PreparedQuery&);
 static bool hasPreparedViewSource(const dbms::PreparedQuery&);
 static bool usesForwardViewInputs(const dbms::PreparedQuery&);
 
@@ -6146,6 +6147,28 @@ static bool handleExplain(const string& sql, Session& s) {
     auto* explainedSelect = explained.success ? dynamic_cast<dbms::SelectStmt*>(explained.stmt.get()) : nullptr;
     if (dbms::usesComposedGrouping(explainedSelect) || dbms::SQLParser::hasTableSampleClause(inner))
         return explainPreparedReadQuery(s, inner, opts, isJson);
+    const auto readsVirtualCatalog = [](const dbms::PreparedQuery& query) {
+        return any_of(query.sourceRanges.begin(), query.sourceRanges.end(), [](const auto& range) {
+            return range.relationSchema == "pg_catalog" &&
+                (range.relationName == dbms::description_catalog::name ||
+                 range.relationName == dbms::cast_catalog::name) &&
+                !range.cteStatement && !range.viewQuery;
+        });
+    };
+    // Heap grouping probes physical storage. A catalog or view must be
+    // planned from its bound source, respecting search_path and shadowing.
+    if (explainedSelect && explainedSelect->groupingClause && explainedSelect->fromClause) {
+        const bool catalog = dbms::pgOwnedCatalogSourceCandidate(explainedSelect);
+        bool view = false;
+        if (!catalog && explainedSelect->ctes.empty() &&
+            explainedSelect->fromClause->type == dbms::FromItem::Type::Table)
+            resolveTableName(s, explainedSelect->fromClause->tableName, true, &view);
+        if (catalog || view) {
+            auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(s.currentDB, inner));
+            if (readsVirtualCatalog(*query) || hasBoundViewSource(*query))
+                return explainPreparedReadQuery(s, inner, opts, isJson, std::move(query));
+        }
+    }
     if (auto query = prepareHeapGrouping(s, inner, explainedSelect))
         return explainPreparedReadQuery(s, inner, opts, isJson, std::move(query));
     if (explainedSelect && dbms::groupingUsesTimestampComparison(*explainedSelect, false)) {
@@ -6202,14 +6225,8 @@ static bool handleExplain(const string& sql, Session& s) {
         // including queries that yield no rows and plain EXPLAIN cache hits.
         auto prepared = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(s.currentDB, inner));
         auto* select = static_cast<dbms::SelectStmt*>(prepared->ast.get());
-        const bool readsDescriptions = any_of(prepared->sourceRanges.begin(), prepared->sourceRanges.end(),
-            [](const auto& range) {
-                return range.relationSchema == "pg_catalog" &&
-                    range.relationName == dbms::description_catalog::name &&
-                    !range.cteStatement && !range.viewQuery;
-            });
         if (select->selectList.empty() || usesDemandedLogicalRead(*prepared) || hasPreparedViewSource(*prepared) ||
-            readsDescriptions || (integerJoinProbe && canRunPreparedIntegerJoin(*prepared, s)) ||
+            readsVirtualCatalog(*prepared) || (integerJoinProbe && canRunPreparedIntegerJoin(*prepared, s)) ||
             usesBoundCalendarComparison(*select, s.currentDB))
             return explainPreparedReadQuery(s,inner,opts,isJson,std::move(prepared));
         if (select->whereClause && select->fromClause && select->fromClause->type == dbms::FromItem::Type::Table &&
@@ -22541,8 +22558,12 @@ class PreparedWithDmlRuntime {
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::access_method_catalog::name) {
                 virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::access_method_catalog::rows());
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::cast_catalog::name) {
-                virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::cast_catalog::rows(
-                    catalogFilter(1), catalogFilter(2), catalogFilter(3), catalogFilter(4)));
+                const auto oid = catalogFilter(1);
+                node->planName = "Catalog Scan";
+                node->planAttributes["relation"] = dbms::cast_catalog::name;
+                if (oid) node->planAttributes["objectOid"] = to_string(*oid);
+                virtualRows = make_shared<dbms::PreparedQueryRows>(planOnly_ ? dbms::PreparedQueryRows{} :
+                    dbms::cast_catalog::rows(oid, catalogFilter(2), catalogFilter(3), catalogFilter(4)));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::collation_catalog::name) {
                 collationRows = true;
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::foreign_key_catalog::name) {
@@ -23616,12 +23637,16 @@ static bool usesForwardViewInputs(const dbms::PreparedQuery& query) {
     }) && supportsPreparedViewRead(query);
 }
 
-static bool hasPreparedViewSource(const dbms::PreparedQuery& query) {
+static bool hasBoundViewSource(const dbms::PreparedQuery& query) {
     const auto* select = dynamic_cast<const dbms::SelectStmt*>(query.ast.get());
     return select && select->fromClause && select->fromClause->type == dbms::FromItem::Type::Table &&
         any_of(query.sourceRanges.begin(), query.sourceRanges.end(), [&](const auto& range) {
             return range.owner == select && range.source == select->fromClause.get() && range.viewQuery;
-        }) && supportsPreparedViewRead(query);
+        });
+}
+
+static bool hasPreparedViewSource(const dbms::PreparedQuery& query) {
+    return hasBoundViewSource(query) && supportsPreparedViewRead(query);
 }
 
 static bool bindExecutedRowCounts(dbms::SelectStmt& select, const dbms::PreparedQuery& query,
