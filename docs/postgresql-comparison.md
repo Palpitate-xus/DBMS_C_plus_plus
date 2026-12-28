@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="heap-ranges-20261228"></a>
+
+## 2026-12-28 · 先判断筛选条件是否可能成立
+
+[PostgreSQL 的约束排除](https://www.postgresql.org/docs/18/runtime-config-query.html#GUC-CONSTRAINT-EXCLUSION)会比较表约束和查询条件。[SQLite 的常量传播](https://www.sqlite.org/optoverview.html#the_constant_propagation_optimization)要求相等关系两端的类型规则兼容。[DuckDB 的筛选下推](https://duckdb.org/2024/11/14/optimizers)尽量让无关数据在读取阶段被排除。
+
+本库在 `999218d9` 中用有符号整数的实际宽度和取值范围检查同一列上的条件，遇到重复编号只建立一次匹配区间。仍然先取得表锁，再检查本次读到的表结构。没有证明条件矛盾时，需要继续读取。跨表推导、利用任意 `CHECK` 约束和完整连接简化仍待实现。[测试记录](test-report.md#heap-ranges-20261228) · [与 PostgreSQL 18.6 比较](performance-report-2026-10-30.md#heap-ranges-20261228)
+
 <a id="cast-plan-20261228"></a>
 
 ## 2026-12-28 · 查看类型转换规则的查询计划

@@ -726,6 +726,24 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="heap-ranges-20261228"></a>
+
+## 无索引表上的整数查询
+
+可以用 `IN` 一次查询多个编号。数据库会把能识别的整数列表整理成有序区间，重复编号不会让结果重复。
+
+```sql
+CREATE TABLE orders_demo (id integer NOT NULL, qty smallint);
+INSERT INTO orders_demo VALUES (1, 2), (2, NULL), (3, 5);
+SELECT id FROM orders_demo WHERE id IN (3, 1, 3) ORDER BY id;
+EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF)
+SELECT id FROM orders_demo WHERE qty > 1 AND qty < 2;
+```
+
+第一条查询返回编号 1 和 3。第二条查询的条件没有符合要求的整数，`TableScan` 不取行。把它改成 `qty > 10 AND qty < 20`，虽然结果仍为空，但有可能存在数量为 11 的订单，需要读表确认。`qty IS NULL` 仍能选中编号 2。
+
+这项优化自动生效。执行时仍打开表并取得关系锁，统计里可能有一次扫描记录而读取行数为零。查看 `EXPLAIN ANALYZE` 时，未取行的 `TableScan` 节点可能省略实际行数。[支持范围](compatibility-contract.md#heap-ranges-20261228) · [测试结果](test-report.md#heap-ranges-20261228)
+
 <a id="cast-plan-20261228"></a>
 
 ## 怎么看转换规则查了多少行
