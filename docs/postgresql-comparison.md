@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="cast-input-20261228"></a>
+
+## 2026-12-28 · 多行查询中的显式类型转换
+
+PostgreSQL 18.6 在[分析类型转换](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/parser/parse_expr.c#L2566)时确定目标类型和修饰参数，在[准备输入输出转换](https://github.com/postgres/postgres/blob/REL_18_6/src/backend/executor/execExpr.c#L1516)时建立执行步骤。搜索路径变化时，[预备语句需要重新分析](https://www.postgresql.org/docs/18/sql-prepare.html)。[SQLite](https://github.com/sqlite/sqlite/blob/master/src/expr.c#L5463) 把目标类型的亲和性写入转换指令。[DuckDB](https://github.com/duckdb/duckdb/blob/main/src/planner/binder/expression/bind_cast_expression.cpp#L15) 在绑定表达式时解析目标类型。
+
+本项目只在一次执行中复用已解析的目标名称。`qty::text` 返回 2,400 行，`698246a2`、`12ec7b1a`、PostgreSQL 18.6 分别用时 249.68、90.89、31.06 毫秒。本次查询的耗时仍为 PostgreSQL 的 2.93 倍，包含读取、排序和网络往返。完整自定义转换规则仍待补齐。
+
+[完整计时方法](performance-report-2026-10-30.md#cast-input-20261228) · [结果核对](test-report.md#cast-input-20261228)
+
 <a id="text-order-20261227"></a>
 
 ## 文本排序如何选择比较方法

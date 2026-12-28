@@ -726,6 +726,31 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="cast-input-20261228"></a>
+
+## 避免把文本转成同名的自定义类型
+
+如果只想转成系统内置的文本类型，可明确写 `pg_catalog.text`。下面在空库中创建一个也叫 `text` 的域，它不接受字符串 `deny`。请逐条执行，倒数第三条语句会按预期报错。
+
+```sql
+CREATE SCHEMA masks;
+CREATE DOMAIN masks.text AS pg_catalog.text CHECK (VALUE <> 'deny');
+CREATE TABLE public.words(id integer PRIMARY KEY, v pg_catalog.text);
+INSERT INTO public.words VALUES (1,'ok'),(2,'deny'),(3,NULL);
+
+SET search_path=pg_catalog,public;
+SELECT v::text, CAST(v AS varchar(2)) FROM public.words ORDER BY id;
+
+SET search_path=masks,pg_catalog,public;
+SELECT CAST(v AS text) FROM public.words WHERE id=2;
+SELECT v::pg_catalog.text FROM public.words WHERE id=2;
+RESET search_path;
+```
+
+第一条查询的第二行返回 `deny` 和 `de`，第三行两列都是空值。把 `masks` 放在前面后，`CAST(v AS text)` 触发域约束错误 `23514`。写明 `pg_catalog.text` 后仍能读到 `deny`。
+
+[已验证的范围](compatibility-contract.md#cast-input-20261228) · [性能数据](performance-report-2026-10-30.md#cast-input-20261228)
+
 <a id="text-order-20261227"></a>
 
 ## 按列的语言规则排序
