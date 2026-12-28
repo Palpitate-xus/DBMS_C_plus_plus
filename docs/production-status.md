@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#or-text-20261228)使用版本 `dbfeb059`。2,182 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、177 项部分实现、74 项待验证，没有暂停项。
+[本轮测试](test-report.md#boolean-filter-20261228)使用版本 `4ecd2f13`。2,183 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、177 项部分实现、74 项待验证，没有暂停项。
+
+## 2026-12-28 · 在读表时判断多组条件
+
+无索引表上的文本和整数混合筛选示例按两列排序，耗时从 178.83 毫秒降到 12.77 毫秒。两个版本都读取 12,000 行，新版只把命中的 2 行交给后续步骤。仍有部分查询需要逐行计算完整表达式。[支持范围](compatibility-contract.md#boolean-filter-20261228) · [性能对照](performance-report-2026-10-30.md#boolean-filter-20261228)
 
 ## 2026-12-28 · 排序前合并筛选条件
 

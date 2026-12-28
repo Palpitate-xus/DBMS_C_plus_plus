@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="boolean-filter-20261228"></a>
+
+## 2026-12-28 · 减少排序前需要处理的行
+
+[PostgreSQL 的布尔逻辑](https://www.postgresql.org/docs/18/functions-logical.html)区分真、假和未知。[多列排序](https://www.postgresql.org/docs/18/queries-order.html)在前一列相等时才比较后一列。[SQLite 的 OR 优化](https://www.sqlite.org/optoverview.html#or_optimizations)可以把同列等值条件转为 `IN`，或分别用索引查找并合并结果。[DuckDB 的筛选下推](https://duckdb.org/2024/11/14/optimizers)通过尽早过滤减少后续计算。
+
+本库多列排序的样本在旧版只扫描一次，开销主要来自逐行计算跨列的混合条件。`4ecd2f13` 保留已有的同列整数区间合并，对其他可完整识别的 `AND` 和 `OR` 条件按原结构逐步判断，让不匹配的行在构造完整表达式输入前就被排除。排序仍按各列的类型、方向和空值顺序执行。跨表条件推导仍未补全。[测试结果](test-report.md#boolean-filter-20261228) · [同机耗时](performance-report-2026-10-30.md#boolean-filter-20261228)
+
 <a id="or-text-20261228"></a>
 
 ## 2026-12-28 · 先筛选，再排序

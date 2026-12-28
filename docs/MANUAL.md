@@ -726,6 +726,23 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="boolean-filter-20261228"></a>
+
+## 同时按多列筛选和排序
+
+要列出所有红色商品和编号为 3 的商品，并优先显示库存少的商品，可以这样写。
+
+```sql
+CREATE TABLE stock_demo (id integer, color text, qty smallint);
+INSERT INTO stock_demo VALUES (1, 'red', 5), (2, 'blue', 2), (3, NULL, 1), (4, 'red', 1);
+SELECT id FROM stock_demo WHERE color = 'red' OR id = 3 ORDER BY qty, id;
+SELECT count(*), sum(qty) FROM stock_demo WHERE color = 'red' OR id = 3;
+```
+
+第一条查询依次返回 3、4、1。同样只剩一件时，编号小的商品排在前面。编号 3 的颜色为空，但它满足编号条件，仍会被选中。第二条查询返回 3 种商品，库存合计 7 件。
+
+在查询前加上 `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)`，可以查看 `TableScan` 读了多少行，`StoredFilter` 留下多少行。只有能安全判断的条件才会使用这条路径。[适用条件](compatibility-contract.md#boolean-filter-20261228) · [测试结果](test-report.md#boolean-filter-20261228)
+
 <a id="or-text-20261228"></a>
 
 ## 用 OR 查找多组数据并排序

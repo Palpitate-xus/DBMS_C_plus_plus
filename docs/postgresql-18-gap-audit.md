@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="boolean-filter-20261228"></a>
+
+## 2026-12-28 · 判断跨列条件与空分支
+
+`4ecd2f13` 将部分嵌套 `AND` 和 `OR` 条件提前到普通表扫描阶段判断。排序和聚合仅处理匹配行。`OPT-03` 仍为部分实现，复杂条件间的推导、跨表常量传播和连接简化尚未全部覆盖。
+
+273 项中 22 项完成、177 项部分实现、74 项待验证、0 项暂停。[支持范围](compatibility-contract.md#boolean-filter-20261228) · [测试结果](test-report.md#boolean-filter-20261228) · [性能对照](performance-report-2026-10-30.md#boolean-filter-20261228)
+
 <a id="or-text-20261228"></a>
 
 ## 2026-12-28 · 带单列排序的 OR 查询
