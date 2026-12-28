@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="aggregate-read-20261228"></a>
+
+## 2026-12-28 · 整数求和与行外文本
+
+[PostgreSQL 的聚合执行代码](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/executor/execExpr.c)在执行前安排筛选、求值和聚合状态更新。[DuckDB 的求和实现](https://github.com/duckdb/duckdb/blob/main/extension/core_functions/aggregate/distributive/sum.cpp)根据输入类型选择求和操作。本库 `257be631` 在单列整数聚合开始前确定字段与运算，沿用现有整数累加、溢出处理和结果类型规则。
+
+[PostgreSQL 的 textoctetlen](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/utils/adt/varlena.c)通过存储的原始大小计算字节数。[SQLite 的 octet_length](https://sqlite.org/lang_corefunc.html#octet_length)也能用列的存储信息得到字节数。本库行内的长文本引用只记录编号。当前实现复用一页内的文件对象，仍读取和核对各个分块，压缩值仍会解压。[实测耗时](performance-report-2026-10-30.md#aggregate-read-20261228)
+
 <a id="text-batch-20261228"></a>
 
 ## 2026-12-28 · 聚合中如何处理文本长度

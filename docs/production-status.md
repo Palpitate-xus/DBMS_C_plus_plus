@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#text-batch-20261228)使用版本 `04d13e4c`。2,185 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、178 项部分实现、73 项待验证，没有暂停项。
+[本轮测试](test-report.md#aggregate-read-20261228)使用版本 `257be631`。2,185 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、178 项部分实现、73 项待验证，没有暂停项。
+
+## 2026-12-28 · 复查整数求和与长文本统计
+
+上轮变慢的两条查询已重新测量。与上一版相比，整数求和的耗时从 7.813 毫秒变为 7.932 毫秒，增加 1.5%。统计所有长文本字节数的耗时从 14.780 毫秒变为 10.159 毫秒，减少 31.3%。长文本仍要读取各个分块并验证压缩数据。[使用示例](MANUAL.md#aggregate-read-20261228) · [同机对照](performance-report-2026-10-30.md#aggregate-read-20261228)
 
 ## 2026-12-28 · 按需读取文本再做统计
 

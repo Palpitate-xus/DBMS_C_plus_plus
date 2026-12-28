@@ -1,6 +1,15 @@
 # 更新日志
 
 <details>
+<summary>减少统计长文本时的重复文件检查 · 2026-12-28</summary>
+
+在 256 行长文本表上统计总字节数时，文件状态检查从 768 次减到 6 次。查询耗时从 14.780 毫秒变为 10.159 毫秒，减少 31.3%。
+
+[查询示例](docs/MANUAL.md#aggregate-read-20261228) · [测试结果](docs/test-report.md#aggregate-read-20261228) · [耗时对比](docs/performance-report-2026-10-30.md#aggregate-read-20261228)
+
+</details>
+
+<details>
 <summary>更快地筛选文本和统计长度 · 2026-12-28</summary>
 
 在 12,000 行里统计“青木”出现的次数，用时从 12.0 毫秒降到 5.5 毫秒。一起计算字符数、字节数和平均长度时，同一行的文本只需读取一次。整数求和和读取全部长文本字节数的用时有所增加。
@@ -15,15 +24,6 @@
 从 12,000 行中按编号筛出 4 行，耗时从 11.2 毫秒降至 5.5 毫秒。现在还能在查询计划里看到读取的页数，以及有多少行在复制前就被排除了。
 
 [查询示例](docs/MANUAL.md#page-filter-20261228) · [测试结果](docs/test-report.md#page-filter-20261228) · [耗时对比](docs/performance-report-2026-10-30.md#page-filter-20261228)
-
-</details>
-
-<details>
-<summary>加快按多个条件筛选后再排序的查询 · 2026-12-28</summary>
-
-在 12,000 行中同时按名称和编号筛选，再按两列排序，耗时从 178.8 毫秒降到 12.8 毫秒。如果能确认每组条件都无法成立，数据库可以直接返回空结果。
-
-[查询示例](docs/MANUAL.md#boolean-filter-20261228) · [测试结果](docs/test-report.md#boolean-filter-20261228) · [耗时对比](docs/performance-report-2026-10-30.md#boolean-filter-20261228)
 
 </details>
 

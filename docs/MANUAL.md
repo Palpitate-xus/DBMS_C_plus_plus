@@ -726,6 +726,21 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="aggregate-read-20261228"></a>
+
+## 合计数量和长文本的字节数
+
+```sql
+CREATE TABLE parcels(id integer, qty smallint, note text);
+INSERT INTO parcels VALUES (1, 3, '青木'), (2, -2, repeat('汉🙂', 1600)), (3, NULL, NULL);
+SELECT sum(qty) AS total FROM parcels WHERE id>=1;
+SELECT sum(octet_length(note)) AS total FROM parcels;
+```
+
+第一条查询返回 `1`。第二条在 UTF-8 下返回 `11206`。“青木”占 6 个字节，每组“汉🙂”占 7 个字节。两次求和都跳过空值。
+
+在任意一条 `SELECT` 前加 `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)` 可以查看读取方式。本例中整数求和显示 `batchMode=fixedFields`，字节统计显示 `batchMode=textFields`。如果某个必需的行外文本已经丢失，查询会报告 `58030`，不会把它算成空串。[处理范围](compatibility-contract.md#aggregate-read-20261228) · [性能对照](performance-report-2026-10-30.md#aggregate-read-20261228)
+
 <a id="text-batch-20261228"></a>
 
 ## 一次查询统计文本的字符数、字节数和出现次数

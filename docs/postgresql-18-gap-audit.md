@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="aggregate-read-20261228"></a>
+
+## 2026-12-28 · 单列整数统计和长文本分块读取
+
+`257be631` 增加单列整数聚合的直接读取方式，并让普通表按页聚合复用当前页的长文本文件和索引。`OPT-07`、`OPT-10`、`STO-04` 和 `STO-06` 仍为部分实现。尚未覆盖全部扫描节点、通用内存限制与溢写、缓冲区管理及 PostgreSQL 行外存储格式和压缩策略。
+
+273 项中 22 项完成、178 项部分实现、73 项待验证、0 项暂停。[支持范围](compatibility-contract.md#aggregate-read-20261228) · [测试](test-report.md#aggregate-read-20261228) · [性能对照](performance-report-2026-10-30.md#aggregate-read-20261228)
+
 <a id="text-batch-20261228"></a>
 
 ## 2026-12-28 · 文本聚合按页读取
