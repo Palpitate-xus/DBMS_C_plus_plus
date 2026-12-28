@@ -6,7 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#aggregate-read-20261228)使用版本 `257be631`。2,185 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、178 项部分实现、73 项待验证，没有暂停项。
+[本轮测试](test-report.md#aggregate-dispatch-20261228)使用版本 `531db2a2`。2,185 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、178 项部分实现、73 项待验证，没有暂停项。
+
+## 2026-12-28 · 单独计算最小值、最大值和平均值
+
+在无索引的 12,000 行表上，按编号筛选后计算平均数量的耗时从 181.282 毫秒降至 5.880 毫秒。在普通表上单独计算文本平均长度时，`pg_stat_tables` 现在也能记录本次扫描。[使用示例](MANUAL.md#aggregate-dispatch-20261228) · [完整测量](performance-report-2026-10-30.md#aggregate-dispatch-20261228)
 
 ## 2026-12-28 · 复查整数求和与长文本统计
 

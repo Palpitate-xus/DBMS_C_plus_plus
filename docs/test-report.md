@@ -2,6 +2,20 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="aggregate-dispatch-20261228"></a>
+
+## 2026-12-28 · 直接执行最小值、最大值和平均值查询
+
+`531db2a2` 通过 1,231 个原生程序、4 个前端程序和 950 个 Python 程序，合计 2,185 个。原有 24 个失败程序逐项复核通过。4 个 TLS 超时场景实际执行。与 PostgreSQL 18.6 对照的 512 条 SQL 全部通过。
+
+- [前端测试](../tests/frontend/session_execution_lifetime.cpp)分别对 `min`、`max` 和 `avg` 使用同一份解析结果执行两次，检查请求由预期的处理函数接收、返回值正确，且会话未被切换。
+- [协议测试](../tests/stored_column_count_protocol_e2e_test.py)核对单独返回的 16、32、64 位整数的二进制内容及列类型。并发更新后，处于可重复读事务中的连接仍能看见原来的最小值，退出事务后能读取新值。行级策略只允许读取一行时，三个函数均只计算该行。
+- [文本聚合测试](../tests/text_aggregate_batch_protocol_e2e_test.py)在旧版复现了 `avg(length(note))` 漏记扫描次数的问题。新版在两种协议下都记录一次扫描、访问 1,024 行。测试还检查了重启后的数据，以及缺失长文本数据或索引时，`max(id)` 能否正常返回。
+- 两种协议各覆盖 5 种数据来源、7 组聚合和 3 种查询条件，共 210 次。来源包括普通继承查询、`ONLY`、子表、视图和子查询，条件包括 `LIMIT 0` 和没有匹配行的查询。[手册示例](MANUAL.md#aggregate-dispatch-20261228)另执行 10 次。均与 PostgreSQL 18.6 一致。
+- 另有 960 次整数聚合、800 次文本聚合、4,000 次筛选和聚合、960 次排序及 80 次较长条件组合，共 6,800 次对照通过。给 `main.cpp`、`ExecutionPlan.cpp` 和 `TableManage.cpp` 启用 AddressSanitizer 和 UBSan，重跑 6 个协议程序及前述 5,760 次聚合与筛选，未报告内存错误或未定义行为。
+
+[支持范围](compatibility-contract.md#aggregate-dispatch-20261228) · [同机对照](performance-report-2026-10-30.md#aggregate-dispatch-20261228)
+
 <a id="aggregate-read-20261228"></a>
 
 ## 2026-12-28 · 单列整数聚合与长文本读取失败

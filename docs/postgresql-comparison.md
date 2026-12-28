@@ -2,6 +2,16 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="aggregate-dispatch-20261228"></a>
+
+## 2026-12-28 · 执行计划和实际请求
+
+[PostgreSQL 18](https://www.postgresql.org/docs/18/sql-explain.html) 和 [DuckDB](https://duckdb.org/docs/2.0/guides/meta/explain_analyze.html) 的 `EXPLAIN ANALYZE` 都会执行查询并提供运行统计。旧版本库在解释 `avg(qty)` 时已经使用按页聚合，客户端直接发送同一条查询时却可能逐行计算。`531db2a2` 修正了符合条件的单表聚合，并增加直接执行测试。
+
+在 12,000 行里筛选 9,000 行求平均值，本库用时从 181.282 毫秒降至 5.880 毫秒，同机 PostgreSQL 18.6 为 2.033 毫秒。[SQLite 的最小值和最大值优化](https://www.sqlite.org/optoverview.html#the_min_max_optimization)在参数为索引首列等条件下可以只查一次索引。本次测试表没有索引，仍须扫描数据。结果不能推算有索引时的耗时。
+
+[测量方法](performance-report-2026-10-30.md#aggregate-dispatch-20261228) · [适用范围](compatibility-contract.md#aggregate-dispatch-20261228)
+
 <a id="aggregate-read-20261228"></a>
 
 ## 2026-12-28 · 整数求和与行外文本

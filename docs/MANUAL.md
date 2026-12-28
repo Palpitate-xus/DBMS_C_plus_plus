@@ -726,6 +726,25 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="aggregate-dispatch-20261228"></a>
+
+## 统计包裹的重量和标签长度
+
+```sql
+CREATE TABLE parcels(id integer, weight integer, label text);
+INSERT INTO parcels VALUES (1, 4, '小盒'), (2, 8, 'A'), (3, NULL, NULL);
+
+SELECT min(id) FROM parcels WHERE weight>=5;
+SELECT max(weight) FROM parcels;
+SELECT avg(weight) FROM parcels;
+SELECT avg(length(label)) FROM parcels;
+SELECT min(id), max(weight), avg(weight) FROM parcels WHERE weight>10;
+```
+
+前四条查询依次得到 2、8、6 和 1.5。“小盒”有两个字符，第三件包裹的重量和标签为空，不计入对应的平均值。最后一条没有符合条件的包裹，返回一行，三列都是 `NULL`。
+
+在支持按页统计的普通表上，可直接使用 `min`、`max` 和 `avg`，无需同时查询行数或总和。[适用条件](compatibility-contract.md#aggregate-dispatch-20261228) · [性能报告](performance-report-2026-10-30.md#aggregate-dispatch-20261228)
+
 <a id="aggregate-read-20261228"></a>
 
 ## 合计数量和长文本的字节数

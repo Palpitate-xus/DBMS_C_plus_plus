@@ -1,5 +1,13 @@
 # PostgreSQL 18 功能差距审计
 
+<a id="aggregate-dispatch-20261228"></a>
+
+## 2026-12-28 · 普通查询使用按页聚合
+
+`531db2a2` 让符合条件的独立 `min`、`max`、`avg` 查询使用已有的按页统计方式，并补上文本平均长度查询的扫描统计。`OPT-07` 和 `OPT-10` 仍为部分实现。完整扫描节点、按内存预算转存临时文件等要求仍待验证。
+
+273 项中 22 项完成、178 项部分实现、73 项待验证、0 项暂停。[测试](test-report.md#aggregate-dispatch-20261228) · [性能](performance-report-2026-10-30.md#aggregate-dispatch-20261228)
+
 <a id="aggregate-read-20261228"></a>
 
 ## 2026-12-28 · 单列整数统计和长文本分块读取
