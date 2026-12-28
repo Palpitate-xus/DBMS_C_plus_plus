@@ -1101,7 +1101,7 @@ class PreparedFilterOp final : public Operator {
     OpPtr child_;
     std::shared_ptr<PreparedSelectState> state_;
     std::optional<StorageEngine::Condition> storedTextPredicate_;
-    bool childOpened_ = false, empty_ = false;
+    bool childOpened_ = false, empty_ = false, hasNullBranch_ = false;
     size_t storedWhereRows_ = 0;
 
     std::optional<StorageEngine::Condition> bindStoredTextPredicate() const {
@@ -1172,6 +1172,9 @@ public:
         storedWhereRows_ = 0;
         storedTextPredicate_.reset();
         if(!(preparedWhereTruths(state_->select().whereClause.get())&1)) { empty_=true;return true; }
+        // The bound tree is fixed for this open. Only expressions with a
+        // pruned NULL branch require the special three-valued evaluator.
+        hasNullBranch_ = preparedNullWhereBranch(state_->select().whereClause.get());
         if (PreparedSelectState::rowIndependent(state_->select().whereClause.get())) {
             auto row = state_->execution->context(state_->outerRow);
             const auto value = state_->evaluate(state_->select().whereClause.get(), row);
@@ -1206,7 +1209,9 @@ public:
                 return true;
             }
             auto context = state_->context(*child_, row);
-            const auto value = evaluatePreparedWhere(*state_, state_->select().whereClause.get(), context);
+            const auto* where = state_->select().whereClause.get();
+            const auto value = hasNullBranch_ ? evaluatePreparedWhere(*state_, where, context)
+                                              : state_->evaluate(where, context);
             if (!value.isNull && value.asBool()) {
                 if (accepted && !context.hasAttachedInputs() &&
                     (child_->supportsPreparedContexts() || typeid(*child_) == typeid(PreparedSourceRowsOp)))
@@ -4871,6 +4876,11 @@ static bool storedPredicatesContradict(const TableSchema& schema, const StoredPr
         return true;
     };
     if (!apply(where) || !apply(filter)) return true;
+    // Equality fixes the bytes, so it also fixes the character count used
+    // by the bound builtin length(text) predicate, including non-ASCII text.
+    for (const auto& [column, rules] : columns)
+        if (rules.text && rules.numbers && !matchesIntegerIntervals(*rules.numbers,
+                static_cast<int64_t>(utf8CharCount(*rules.text)))) return true;
     const auto excludesText = [&](const StoredPredicates& predicates) {
         return std::any_of(predicates.begin(), predicates.end(), [&](const auto& predicate) {
             if (predicate.input != Input::Text || predicate.comparison != StoredComparison::NotEqual) return false;
@@ -6110,7 +6120,7 @@ class StoredFilterScanOp final : public Operator {
     OpPtr scan_;
     TableSchema schema_;
     std::vector<bool> nulls_;
-    bool opened_ = false, active_ = false, rejected_ = false;
+    bool opened_ = false, active_ = false, rejected_ = false, empty_ = false;
     bool matchedWhere_ = false;
     size_t initialMatches_ = 0;
 
@@ -6130,18 +6140,20 @@ public:
         OpenInstrument instrument(this);
         clearError();
         opened_ = true;
-        active_ = rejected_ = matchedWhere_ = false;
+        active_ = rejected_ = matchedWhere_ = empty_ = false;
         initialMatches_ = 0;
         if (!scan_->open()) return propagateChildError(scan_.get(), "stored filter scan failed");
         schema_ = engine_.getTableSchema(database_, table_);
         active_ = schema_.physicalRelationId == relationId_ && supportsStoredHeapPredicate(schema_) &&
             !engine_.rlsAppliesTo(database_, table_) && storedPredicateSchemaMatches(predicates_, schema_);
+        empty_ = active_ && storedPredicatesContradict(schema_, predicates_, {});
         return true;
     }
 
     bool next(std::string& row) override {
         NextInstrument instrument(this);
         matchedWhere_ = false;
+        if (empty_) return false;
         while (scan_->next(row)) {
             if (active_) {
                 const auto matches = scan_->lastStoredNullBitmap(nulls_) && nulls_.size() == schema_.len()
@@ -14500,6 +14512,172 @@ static void validatePredicateTypes(const TableSchema& table,
     }
 }
 
+// Resolve plain integer comparisons once, against the locked physical layout.
+// An empty branch set is a proof of no matches. A failed binding is different:
+// keep the original evaluator for the entire expression, including its errors.
+struct FilterOp::HeapFilter {
+    using Range = StorageEngine::IntegerPartitionFilter;
+    struct Field {
+        size_t ordinal;
+        StoredIntegerField storage;
+        Range allowed;
+    };
+    using Branch = std::vector<Field>;
+    std::vector<Branch> branches;
+
+    static std::optional<int64_t> integer(std::string_view input) {
+        int64_t value = 0;
+        const auto* end = input.data() + input.size();
+        const auto parsed = std::from_chars(input.data(), end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+        return value;
+    }
+
+    bool addBranch(const TableSchema& schema, const std::vector<StorageEngine::Condition>& conditions) {
+        if (conditions.empty()) return false;
+        Branch branch;
+        const auto restrictField = [&](size_t ordinal, Range accepted) {
+            if (ordinal >= schema.len()) return false;
+            auto field = std::find_if(branch.begin(), branch.end(),
+                [ordinal](const auto& item) { return item.ordinal == ordinal; });
+            if (field == branch.end()) {
+                const auto storage = storedIntegerField(schema, ordinal);
+                if (!storage) return false;
+                branch.push_back({ordinal, *storage,
+                    {{storedIntegerLimits(storage->width)}, schema.cols[ordinal].isNull}});
+                field = std::prev(branch.end());
+            }
+            field->allowed.intersect(accepted);
+            return true;
+        };
+        const auto findColumn = [&](const std::string& name) {
+            size_t ordinal = 0;
+            while (ordinal < schema.len() && schema.cols[ordinal].dataName != name) ++ordinal;
+            return ordinal;
+        };
+        const auto literalInteger = [](const Expr* expr) -> std::optional<int64_t> {
+            const auto* literal = dynamic_cast<const LiteralExpr*>(expr);
+            if (!literal || !literal->typeName.empty() || literal->preparedSubquery ||
+                literal->parenthesizedQuery() || literal->arraySubquery) return {};
+            return integer(literal->value);
+        };
+        for (const auto& condition : conditions) {
+            if (condition.columnComparison || condition.patternIsNull) return false;
+            if (condition.literalComparisons) {
+                for (const auto& term : *condition.literalComparisons) {
+                    if (const auto* bounds = std::get_if<IntegerInterval>(&term.value)) {
+                        Range range;
+                        if (term.operation == "NOT BETWEEN")
+                            range = outsideIntegerInterval(bounds->first, bounds->second);
+                        else if (term.operation != "BETWEEN") return false;
+                        else if (bounds->first <= bounds->second) range.intervals.push_back(*bounds);
+                        if (!restrictField(term.column, std::move(range))) return false;
+                    } else {
+                        const auto* value = std::get_if<int64_t>(&term.value);
+                        if (!value) return false;
+                        auto range = Range::comparison(term.operation, *value);
+                        if (!range || !restrictField(term.column, std::move(*range))) return false;
+                    }
+                }
+                continue;
+            }
+            if (condition.op == "typedexpr") {
+                // Simple Query can retain an IN list as one SQL expression
+                // while EXPLAIN supplies decoded conditions. Accept only
+                // literal integer lists and total comparisons on this heap.
+                auto parsed = SQLParser{}.parseForBinding("SELECT " + condition.value);
+                const auto* select = parsed.success ? dynamic_cast<const SelectStmt*>(parsed.stmt.get()) : nullptr;
+                if (!select || select->fromClause || select->selectList.size() != 1) return false;
+                for (const auto* term : storedWhereConjuncts(select->selectList.front().expr.get())) {
+                    const auto* binary = dynamic_cast<const BinaryOpExpr*>(term);
+                    if (!binary || binary->preparedSubquery || binary->comparison ||
+                        binary->rowComparison || binary->predicateCollation) return false;
+                    const auto* column = dynamic_cast<const ColumnRefExpr*>(binary->left.get());
+                    if (!column || column->preparedSubquery || !column->schema.empty() ||
+                        !column->table.empty()) return false;
+                    const auto ordinal = findColumn(column->column);
+                    if (binary->op == "IN") {
+                        const auto* list = dynamic_cast<const RowExpr*>(binary->right.get());
+                        if (!list || list->constructor || list->preparedSubquery || list->elements.empty())
+                            return false;
+                        Range points;
+                        for (const auto& item : list->elements) {
+                            const auto value = literalInteger(item.get());
+                            if (!value) return false;
+                            points.intervals.emplace_back(*value, *value);
+                        }
+                        Range range;
+                        range.unite(points);
+                        if (!restrictField(ordinal, std::move(range))) return false;
+                    } else {
+                        const auto value = literalInteger(binary->right.get());
+                        if (!value) return false;
+                        auto range = Range::comparison(binary->op, *value);
+                        if (!range || !restrictField(ordinal, std::move(*range))) return false;
+                    }
+                }
+                continue;
+            }
+            const auto ordinal = findColumn(condition.colName);
+            if (condition.op == "isnull" || condition.op == "isnotnull") {
+                Range range{{}, condition.op == "isnull"};
+                if (!range.matchesNull) range.intervals.emplace_back(INT64_MIN, INT64_MAX);
+                if (!restrictField(ordinal, std::move(range))) return false;
+                continue;
+            }
+            if (!condition.patternType.empty() && condition.patternType != "unknown") return false;
+            if (condition.op == "in") {
+                std::istringstream list(condition.value);
+                Range points;
+                for (std::string item; list >> item;) {
+                    const auto value = integer(item);
+                    if (!value) return false;
+                    // Undecoded tokens can still refer to a column, even one
+                    // with a quoted numeric name. Leave those to the evaluator.
+                    if (!condition.decodedLiteralRhs &&
+                        std::any_of(schema.cols.begin(), schema.cols.end(),
+                            [&](const auto& col) { return col.dataName == item; })) return false;
+                    points.intervals.emplace_back(*value, *value);
+                }
+                if (points.intervals.empty()) return false;
+                Range range;
+                range.unite(points);
+                if (!restrictField(ordinal, std::move(range))) return false;
+                continue;
+            }
+            if (!condition.decodedLiteralRhs) return false;
+            const auto value = integer(condition.value);
+            if (!value) return false;
+            auto range = Range::comparison(condition.op, *value);
+            if (!range || !restrictField(ordinal, std::move(*range))) return false;
+        }
+        if (branch.empty()) return false;
+        for (const auto& field : branch)
+            if (!field.allowed.matchesNull && field.allowed.intervals.empty()) return true;
+        branches.push_back(std::move(branch));
+        return true;
+    }
+
+    std::optional<bool> matches(std::string_view row, const std::vector<bool>& nulls) const {
+        for (const auto& branch : branches) {
+            bool match = true;
+            for (const auto& field : branch) {
+                if (nulls[field.ordinal]) match = field.allowed.matchesNull;
+                else {
+                    const auto value = field.storage.read(row);
+                    if (!value) return {};
+                    match = matchesIntegerIntervals(field.allowed, *value);
+                }
+                if (!match) break;
+            }
+            if (match) return true;
+        }
+        return false;
+    }
+};
+
+FilterOp::~FilterOp() = default;
+
 FilterOp::FilterOp(OpPtr child, const TableSchema& tbl,
                     const std::vector<StorageEngine::Condition>& conds)
     : child_(std::move(child)), tbl_(tbl), conds_(prepareCompactPredicateInputs(tbl, conds)) {}
@@ -14513,19 +14691,49 @@ FilterOp::FilterOp(
 }
 
 bool FilterOp::open() {
+    heapFilter_.reset();
     validatePredicateTypes(tbl_, conds_);
     for (auto& condition : conds_) StorageEngine::bindStoredComparison(condition, tbl_);
     for (auto& branch : branches_) {
         validatePredicateTypes(tbl_, branch);
         for (auto& condition : branch) StorageEngine::bindStoredComparison(condition, tbl_);
     }
-    return child_->open();
+    if (!child_->open()) return false;
+    if (typeid(*child_) != typeid(TableScanOp)) return true;
+    const auto& scan = static_cast<const TableScanOp&>(*child_);
+    const auto& schema = scan.tbl_;
+    // Policy-aware scans do not expose a raw heap cursor. Check the
+    // declaration again on every open, including reused plans.
+    if (!scan.cursor_ || scan.sample_ || scan.readVisibleRowsOnly_ ||
+        schema.partitionType != TableSchema::PartitionType::None ||
+        schema.formatVersion != DATA_FILE_FORMAT_VERSION || !tbl_.physicalRelationId ||
+        schema.physicalRelationId != tbl_.physicalRelationId || schema.tablename != tbl_.tablename ||
+        schema.len() != tbl_.len()) return true;
+    for (size_t i = 0; i < schema.len(); ++i) {
+        const auto& actual = schema.cols[i];
+        const auto& planned = tbl_.cols[i];
+        if (actual.dataName != planned.dataName || actual.dataType != planned.dataType ||
+            actual.isNull != planned.isNull || actual.dsize != planned.dsize ||
+            actual.isVariableLength != planned.isVariableLength || actual.isArray != planned.isArray ||
+            actual.generatedKind || actual.generatedKind != planned.generatedKind ||
+            actual.storageCodec != planned.storageCodec) return true;
+    }
+    auto filter = std::make_unique<HeapFilter>();
+    if (branches_.empty()) {
+        if (!filter->addBranch(schema, conds_)) return true;
+    } else {
+        for (const auto& branch : branches_)
+            if (!filter->addBranch(schema, branch)) return true;
+    }
+    heapFilter_ = std::move(filter);
+    return true;
 }
 
 bool FilterOp::next(std::string& outRow) {
     NextInstrument rtInstr_(this);  // EXPLAIN ANALYZE per-node stats
     const auto* scan = dynamic_cast<const TableScanOp*>(child_.get());
     const bool sameTable = scan && scan->tableName() == tbl_.tablename;
+    if (heapFilter_ && heapFilter_->branches.empty()) return false;
     std::vector<bool> storedNulls;
     const auto matchesBranch = [&](
         const std::vector<StorageEngine::Condition>& conditions) {
@@ -14558,6 +14766,13 @@ bool FilterOp::next(std::string& outRow) {
         return true;
     };
     while (child_->next(outRow)) {
+        if (heapFilter_ && scan->lastNulls_.size() == tbl_.len()) {
+            if (const auto match = heapFilter_->matches(outRow, scan->lastNulls_)) {
+                if (!*match) continue;
+                rtInstr_.emitted = true;
+                return true;
+            }
+        }
         std::vector<bool> partitionNulls;
         std::optional<detail::ScopedStoredRowNullBitmap> partitionNullOwner;
         if (sameTable && tbl_.partitionType != TableSchema::PartitionType::None &&
@@ -14587,6 +14802,7 @@ bool FilterOp::next(std::string& outRow) {
 }
 
 void FilterOp::close() {
+    heapFilter_.reset();
     child_->close();
 }
 

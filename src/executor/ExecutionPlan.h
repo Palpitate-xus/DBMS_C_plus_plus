@@ -343,6 +343,7 @@ public:
     }
 
 private:
+    friend class FilterOp;
     friend class ProjectOp;
     friend class PreparedSortOp;
     friend class PreparedStoredAggregateOp;
@@ -618,6 +619,7 @@ private:
 // ========================================================================
 class FilterOp : public Operator {
 public:
+    ~FilterOp() override;
     FilterOp(OpPtr child, const TableSchema& tbl,
              const std::vector<StorageEngine::Condition>& conds);
     FilterOp(OpPtr child, const TableSchema& tbl,
@@ -650,6 +652,9 @@ private:
     TableSchema tbl_;
     std::vector<StorageEngine::Condition> conds_;
     std::vector<std::vector<StorageEngine::Condition>> branches_;
+    // Bound only while the underlying heap scan holds its relation lock.
+    struct HeapFilter;
+    std::unique_ptr<HeapFilter> heapFilter_;
     bool indexConditionRecheck_ = false;
 };
 

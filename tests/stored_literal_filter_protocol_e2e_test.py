@@ -126,7 +126,11 @@ def main():
         prepare(b"length_scan", f"SELECT ord FROM {table} WHERE shop=$1 AND ord>=$2 AND $3>=ord "
                 "AND length(shop)>1 ORDER BY ord")
         assert probe("青木", 0, 10, [9], b"length_scan") == [1, 7, 0, 0]
-        assert probe("", -(2**63), 10, [], b"length_scan") == [1, 7, 0, 0]
+        # An empty string cannot satisfy length(shop)>1. The scan still
+        # acquires the relation lock, but need not fetch any row.
+        assert probe("", -(2**63), 10, [], b"length_scan") == [1, 0, 0, 0]
+        assert probe("青", 0, 10, [], b"length_scan") == [1, 0, 0, 0]
+        assert probe("青木", 10, 0, [], b"length_scan") == [1, 0, 0, 0]
         assert probe("O'Brien", 9007199254740993, 9007199254740993,
                      [9007199254740993], b"length_scan") == [1, 7, 0, 0]
         assert simple(f"SELECT count(*) FROM {table} WHERE shop IS NULL AND ord>0", "SELECT 1") == [["1"]]
