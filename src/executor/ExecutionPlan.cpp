@@ -6110,12 +6110,85 @@ static bool allowsEarlyGroupFilter(StorageEngine& engine, const std::string& dat
     return predicates && storedIntegerOrNullTests(*predicates);
 }
 
+// A WHERE condition needs only the set of rows on which it is true.
+// For AND and OR, both NULL and false take the non-matching edge. Never
+// extend this rule through NOT or a value-producing expression.
+class StoredWhereBranches {
+    static constexpr size_t reject = 0, accept = 1;
+    struct Step {
+        StoredPredicates tests;
+        size_t yes, no;
+        bool impossible = false;
+    };
+    // Build continuations first. Every edge points to a smaller index or
+    // one of the two exits, so nested AND/OR need no product of clauses.
+    std::vector<Step> steps_;
+
+public:
+    static std::unique_ptr<StoredWhereBranches> bind(StorageEngine& engine,
+            const std::string& database, const TableSchema& schema, size_t source,
+            const Expr* where) {
+        auto result = std::make_unique<StoredWhereBranches>();
+        size_t remaining = maxRangePredicateNodes;
+        const auto compile = [&](auto&& self, const Expr* term, size_t yes, size_t no) -> size_t {
+            if (!term || term->preparedSubquery || !remaining) return reject;
+            --remaining;
+            // The caller already tried binding the entire predicate. Keep
+            // single-column range unions and conjunctive proofs within arms.
+            if (term != where) {
+                auto tests = bindStoredWhere(engine, database, schema, source, term);
+                if (tests && !tests->empty()) {
+                    result->steps_.push_back({std::move(*tests), yes, no});
+                    return result->steps_.size() + 1;
+                }
+            }
+            const auto* op = dynamic_cast<const BinaryOpExpr*>(term);
+            if (!op || (op->op != "AND" && op->op != "OR") ||
+                op->comparison || op->rowComparison || op->predicateCollation) return reject;
+            const size_t right = self(self, op->right.get(), yes, no);
+            if (!right) return reject;
+            return op->op == "AND" ? self(self, op->left.get(), right, no)
+                                   : self(self, op->left.get(), yes, right);
+        };
+        if (!compile(compile, where, accept, reject)) return {};
+        return result;
+    }
+
+    bool open(const TableSchema& schema, bool& empty) {
+        std::vector<bool> reachable{false, true};
+        for (auto& step : steps_) {
+            if (!storedPredicateSchemaMatches(step.tests, schema)) return false;
+            step.impossible = storedPredicatesContradict(schema, step.tests, {});
+            reachable.push_back(reachable[step.no] || (!step.impossible && reachable[step.yes]));
+        }
+        empty = !reachable.back();
+        return true;
+    }
+
+    std::optional<bool> matches(StorageEngine& engine, const std::string& database,
+            const TableSchema& schema, const std::string& row, const std::vector<bool>& nulls) const {
+        size_t pc = steps_.size() + 1;
+        while (pc > accept) {
+            const auto& step = steps_[pc - 2];
+            if (step.impossible) {
+                pc = step.no;
+                continue;
+            }
+            const auto matched = storedPredicatesMatch(step.tests, engine, database, schema, row, nulls);
+            if (!matched) return {};
+            pc = *matched ? step.yes : step.no;
+        }
+        return pc == accept;
+    }
+};
+
 class StoredFilterScanOp final : public Operator {
     StorageEngine& engine_;
     std::string database_, table_;
     uint64_t relationId_;
     const Expr* where_;
     StoredPredicates predicates_;
+    std::unique_ptr<StoredWhereBranches> branches_;
     bool sampleSelectivity_;
     OpPtr scan_;
     TableSchema schema_;
@@ -6126,10 +6199,11 @@ class StoredFilterScanOp final : public Operator {
 
 public:
     StoredFilterScanOp(StorageEngine& engine, std::string database, const TableSchema& schema,
-                       const Expr* where, StoredPredicates predicates, OpPtr scan)
+                       const Expr* where, StoredPredicates predicates, OpPtr scan,
+                       std::unique_ptr<StoredWhereBranches> branches = {})
         : engine_(engine), database_(std::move(database)), table_(schema.tablename),
           relationId_(schema.physicalRelationId), where_(where), predicates_(std::move(predicates)),
-          sampleSelectivity_(std::any_of(predicates_.begin(), predicates_.end(), [](const auto& predicate) {
+          branches_(std::move(branches)), sampleSelectivity_(std::any_of(predicates_.begin(), predicates_.end(), [](const auto& predicate) {
               using Input = StoredPredicate::Input;
               return !predicate.integer && predicate.input != Input::IsNull && predicate.input != Input::IsNotNull;
           })), scan_(std::move(scan)) {}
@@ -6146,7 +6220,8 @@ public:
         schema_ = engine_.getTableSchema(database_, table_);
         active_ = schema_.physicalRelationId == relationId_ && supportsStoredHeapPredicate(schema_) &&
             !engine_.rlsAppliesTo(database_, table_) && storedPredicateSchemaMatches(predicates_, schema_);
-        empty_ = active_ && storedPredicatesContradict(schema_, predicates_, {});
+        if (active_ && branches_) active_ = branches_->open(schema_, empty_);
+        else empty_ = active_ && storedPredicatesContradict(schema_, predicates_, {});
         return true;
     }
 
@@ -6156,9 +6231,12 @@ public:
         if (empty_) return false;
         while (scan_->next(row)) {
             if (active_) {
-                const auto matches = scan_->lastStoredNullBitmap(nulls_) && nulls_.size() == schema_.len()
-                    ? storedPredicatesMatch(predicates_, engine_, database_, schema_, row, nulls_)
-                    : std::nullopt;
+                std::optional<bool> matches;
+                if (scan_->lastStoredNullBitmap(nulls_) && nulls_.size() == schema_.len()) {
+                    matches = branches_
+                        ? branches_->matches(engine_, database_, schema_, row, nulls_)
+                        : storedPredicatesMatch(predicates_, engine_, database_, schema_, row, nulls_);
+                }
                 if (matches && !*matches) {
                     rejected_ = true;
                     continue;
@@ -6181,7 +6259,8 @@ public:
     bool lastStoredNullBitmap(std::vector<bool>& bitmap) const override { return scan_->lastStoredNullBitmap(bitmap); }
     const Expr* lastSatisfiedWhere() const override { return matchedWhere_ ? where_ : nullptr; }
     TableScanOp* tableScan() const { return static_cast<TableScanOp*>(scan_.get()); }
-    const StoredPredicates& predicates() const { return predicates_; }
+    // Direct reductions bypass this operator and can consume only a conjunction.
+    const StoredPredicates* conjunction() const { return branches_ ? nullptr : &predicates_; }
     std::string preparedPlanNodeName() const override { return "StoredFilter"; }
     std::vector<Operator*> preparedPlanChildren() const override { return {scan_.get()}; }
     double estimatedRows() const override { return scan_->estimatedRows(); }
@@ -6204,9 +6283,14 @@ static OpPtr prefilterPreparedHeap(StorageEngine& engine, const std::string& dat
     });
     if (range == query.sourceRanges.end()) return {};
     auto predicates = bindStoredWhere(engine, database, schema, range->ordinal, select.whereClause.get());
-    if (!predicates || predicates->empty()) return {};
+    std::unique_ptr<StoredWhereBranches> branches;
+    if (!predicates) {
+        branches = StoredWhereBranches::bind(engine, database, schema, range->ordinal, select.whereClause.get());
+        if (!branches) return {};
+        predicates.emplace();
+    } else if (predicates->empty()) return {};
     return std::make_unique<StoredFilterScanOp>(engine, database, schema, select.whereClause.get(),
-                                                std::move(*predicates), std::move(scan));
+                                                std::move(*predicates), std::move(scan), std::move(branches));
 }
 
 static OpPtr preparedCompositePrimarySource(StorageEngine* engine, const std::string& database,
@@ -11314,8 +11398,10 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
         if (auto* range = dynamic_cast<IntegerKeyReadOp*>(countInput))
             countInput = range->heapFallback();
         if (auto* filtered = dynamic_cast<StoredFilterScanOp*>(countInput)) {
-            aggregateScan = filtered->tableScan();
-            aggregateWhere = filtered->predicates();
+            if (const auto* conjunction = filtered->conjunction()) {
+                aggregateScan = filtered->tableScan();
+                aggregateWhere = *conjunction;
+            }
         } else if (typeid(*countInput) == typeid(TableScanOp)) {
             if (auto where = bindStoredWhere(*engine, dbname, sourceSchema, state->sourceOrdinal,
                                              select->whereClause.get(), nullptr, true)) {

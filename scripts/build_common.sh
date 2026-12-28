@@ -711,6 +711,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/composite_primary_range_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/stored_literal_filter_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/integer_heap_filter_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/stored_boolean_filter_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/composite_primary_mutation_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/dml_returning_describe_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/plan_cache_invalidation_protocol_e2e_test.py)
