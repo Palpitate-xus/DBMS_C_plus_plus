@@ -8,6 +8,7 @@
 #include "catalog/CatalogClassScan.h"
 #include "catalog/PgDefaultCatalog.h"
 #include "catalog/PgAccessMethodCatalog.h"
+#include "catalog/PgCastCatalog.h"
 #include "catalog/PgCollationCatalog.h"
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgIndexCatalog.h"
@@ -12665,7 +12666,8 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                 });
         } else if(found->relationSchema=="pg_catalog" &&
                   (found->relationName=="pg_class" || found->relationName=="pg_attribute" ||
-                   found->relationName==access_method_catalog::name || found->relationName==collation_catalog::name)) {
+                   found->relationName==cast_catalog::name || found->relationName==access_method_catalog::name ||
+                   found->relationName==collation_catalog::name)) {
             for(const auto& output:found->columns) {
                 Column column;column.dataName=output.name;column.dataType=output.type;
                 column.isVariableLength=true;schema.append(column);
@@ -12678,6 +12680,19 @@ OpPtr QueryPlanner::buildPreparedQueryPlan(StorageEngine* engine,const std::stri
                 source = std::make_unique<PreparedSourceRowsOp>(found->columns,
                     [engine,database,query,rows](size_t index,std::vector<ExprValue>& row) {
                         return rows->read(*engine,database,query->parameters,index,row);
+                    });
+            } else if (found->relationName == cast_catalog::name) {
+                auto rows = std::make_shared<std::optional<PreparedQueryRows>>();
+                source = std::make_unique<PreparedSourceRowsOp>(found->columns,
+                    [rows, oid = catalogOidLiteralFilter(*found, true, 1),
+                     from = catalogOidLiteralFilter(*found, true, 2),
+                     to = catalogOidLiteralFilter(*found, true, 3),
+                     function = catalogOidLiteralFilter(*found, true, 4)]
+                    (size_t index, std::vector<ExprValue>& row) {
+                        if (!*rows) *rows = cast_catalog::rows(oid, from, to, function);
+                        if (index >= (**rows).size()) return false;
+                        row = (**rows)[index];
+                        return true;
                     });
             } else {
                 auto rows=std::make_shared<std::optional<PreparedQueryRows>>();

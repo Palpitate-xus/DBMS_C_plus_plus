@@ -20,6 +20,7 @@
 #include "catalog/CatalogClassScan.h"
 #include "catalog/PgInheritanceCatalog.h"
 #include "catalog/PgAccessMethodCatalog.h"
+#include "catalog/PgCastCatalog.h"
 #include "catalog/PgCollationCatalog.h"
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgIndexCatalog.h"
@@ -7513,7 +7514,7 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
     }
 
     const string& table = qualified.name;
-    const bool orderedCatalogPath = table == "pg_type" || s.tempNamespaceCreated;
+    const bool orderedCatalogPath = table == "pg_type" || table == "pg_cast" || s.tempNamespaceCreated;
     std::vector<std::string> entries;
     std::string temporarySchema;
     if (orderedCatalogPath) {
@@ -22539,6 +22540,9 @@ class PreparedWithDmlRuntime {
                 virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::inheritance_catalog::rows(g_engine, session_.currentDB));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::access_method_catalog::name) {
                 virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::access_method_catalog::rows());
+            } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::cast_catalog::name) {
+                virtualRows = make_shared<dbms::PreparedQueryRows>(dbms::cast_catalog::rows(
+                    catalogFilter(1), catalogFilter(2), catalogFilter(3), catalogFilter(4)));
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::collation_catalog::name) {
                 collationRows = true;
             } else if (range.relationSchema == "pg_catalog" && range.relationName == dbms::foreign_key_catalog::name) {
@@ -35231,7 +35235,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             queryDb == s.currentDB && !g_engine.tableExists(queryDb, tname) &&
             !g_engine.viewExists(queryDb, tname);
         static const std::set<std::string> unimplementedCatalogRelations = {
-            "pg_auth_members", "pg_authid", "pg_cast",
+            "pg_auth_members", "pg_authid",
             "pg_default_acl",
             "pg_namespace", "pg_opclass", "pg_operator", "pg_policy",
             "pg_publication",

@@ -28,8 +28,13 @@ inline CopyRelation resolveCopyRelation(
         return CopyRelation{std::move(physical), temporary, false};
     };
 
-    if (name.name != "pg_type") return physicalRelation(spelling);
-    if (name.schema == "pg_catalog") return {{}, false, true};
+    if (name.name != "pg_type" && name.name != "pg_cast") return physicalRelation(spelling);
+    const auto systemRelation = [&]() -> CopyRelation {
+        if (name.name == "pg_cast")
+            throw DbError("0A000", "use COPY (SELECT ... FROM pg_catalog.pg_cast) TO for cast metadata");
+        return {{}, false, true};
+    };
+    if (name.schema == "pg_catalog") return systemRelation();
     if (!name.schema.empty()) {
         const bool temporarySchema = name.schema == "pg_temp" ||
                                      name.schema == sessionTempSchemaName(session);
@@ -42,7 +47,7 @@ inline CopyRelation resolveCopyRelation(
     const std::string temporarySchema = sessionTempSchemaName(session);
     const auto quotedName = SQLParser::quoteIdentifier(name.name);
     for (const auto& schema : effectiveRelationSearchPath(&session)) {
-        if (schema == "pg_catalog") return {{}, false, true};
+        if (schema == "pg_catalog") return systemRelation();
         if (schema == temporarySchema) {
             if (hasTemporary) return physicalRelation("pg_temp." + quotedName);
             continue;

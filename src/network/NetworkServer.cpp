@@ -2056,7 +2056,7 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
     if (!source.schema.empty()) {
         schemas.push_back(source.schema == "pg_temp"
             ? sessionTempSchemaName(session) : source.schema);
-    } else if (source.name == "pg_type") {
+    } else if (source.name == "pg_type" || source.name == "pg_cast") {
         schemas = effectiveRelationSearchPath(&session);
     } else {
         schemas.push_back(sessionTempSchemaName(session));
@@ -2069,7 +2069,7 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
     std::string actualSchema;
     for (auto schema : schemas) {
         if (schema == "pg_temp") schema = sessionTempSchemaName(session);
-        if (schema == "pg_catalog" && source.name == "pg_type") {
+        if (schema == "pg_catalog" && (source.name == "pg_type" || source.name == "pg_cast")) {
             if (describeWriteTarget) requireWritableBuiltinRelation(schema, source.name);
             return result;
         }
@@ -6108,7 +6108,7 @@ bool describePreparedResultShape(const ProtocolQuerySyntax& syntax, Session& ses
     if (!sourceName.empty()) {
         CatalogManager::QualifiedName target;
         if (!select && CatalogManager::parseQualifiedName(sourceName, target, true) &&
-            target.name == "pg_type")
+            (target.name == "pg_type" || target.name == "pg_cast"))
             (void)protocolPhysicalSourceFromQuery(sql, session, true);
         relation = resolveTableName(session, sourceName);
         if (g_engine.tableExists(session.currentDB, relation)) {

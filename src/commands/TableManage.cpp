@@ -46,6 +46,7 @@
 #include "commands/SessionTemporaryRelation.h"
 #include "catalog/PgInheritanceCatalog.h"
 #include "catalog/PgAccessMethodCatalog.h"
+#include "catalog/PgCastCatalog.h"
 #include "catalog/PgCollationCatalog.h"
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/PgIndexCatalog.h"
@@ -51105,7 +51106,8 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             const Session* session = currentSession();
             if (!requested.schema.empty()) schemas.push_back(requested.schema);
             else if (requested.name == "pg_type" || requested.name == inheritance_catalog::name ||
-                     requested.name == access_method_catalog::name || requested.name == collation_catalog::name ||
+                     requested.name == access_method_catalog::name || requested.name == cast_catalog::name ||
+                     requested.name == collation_catalog::name ||
                      requested.name == foreign_key_catalog::name || requested.name == roles_catalog::name ||
                      requested.name == publication_tables::name || requested.name == sequence_view::name ||
                      requested.name == index_catalog::name || requested.name == description_catalog::name)
@@ -51154,6 +51156,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                         {"pg_depend", default_catalog::dependencyDescriptor()},
                         {"pg_inherits", inheritance_catalog::descriptor()},
                         {access_method_catalog::name, access_method_catalog::descriptor()},
+                        {cast_catalog::name, cast_catalog::descriptor()},
                         {collation_catalog::name, collation_catalog::descriptor()},
                         {foreign_key_catalog::name, foreign_key_catalog::descriptor()},
                         {index_catalog::name, index_catalog::descriptor()},
@@ -51184,6 +51187,9 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                         if (requested.name == access_method_catalog::name)
                             default_catalog::validate(catalog, access_method_catalog::relationOid,
                                 access_method_catalog::name, access_method_catalog::fields);
+                        if (requested.name == cast_catalog::name)
+                            default_catalog::validate(catalog, cast_catalog::relationOid,
+                                cast_catalog::name, cast_catalog::fields);
                         if (requested.name == collation_catalog::name)
                             default_catalog::validate(catalog, collation_catalog::relationOid,
                                 collation_catalog::name, collation_catalog::fields, 7);

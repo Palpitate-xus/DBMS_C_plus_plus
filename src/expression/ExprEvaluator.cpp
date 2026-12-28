@@ -33,6 +33,7 @@
 #include "expression/StoredRegtypeValue.h"
 #include "utils/numeric_type.h"
 #include "expression/ArrayCastPolicy.h"
+#include "catalog/PgCastCatalog.h"
 #include "expression/ArrayPushType.h"
 #include "arithmetic_type.h"
 #include "IntegerArithmetic.h"
@@ -6945,6 +6946,21 @@ ExprValue ExprEvaluator::convertArrayDomainBase(const std::string& declaration, 
 }
 
 namespace {
+// Index the same immutable rows exposed by pg_cast. Absence of a row
+// does not preclude a generic string I/O conversion.
+char builtinCastMethod(Oid source, Oid target) {
+    const auto key = [](Oid from, Oid to) { return (uint64_t(from) << 32) | to; };
+    static const auto methods = [key] {
+        std::unordered_map<uint64_t, char> index;
+        index.reserve(std::size(cast_catalog::builtins));
+        for (const auto& cast : cast_catalog::builtins)
+            index.emplace(key(cast.source, cast.target), cast.method);
+        return index;
+    }();
+    const auto found = methods.find(key(source, target));
+    return found == methods.end() ? '\0' : found->second;
+}
+
 // Resolve the scalar declaration once per array, but evaluate its CHECKs
 // once per converted element in input order. Nothing survives this cast.
 struct ScalarDomainArrayInput {
@@ -7314,7 +7330,7 @@ ExprValue ExprEvaluator::evalResolvedCast(const Expr* inputExpression, const Exp
         bool preserveBitmap=true; // retain preexisting policy for undeclared/user type routes
         if(known) {
             preserveBitmap=sourceOid==targetOid ||
-                compound_value_detail::binaryBuiltinArrayElementCast(sourceOid,targetOid);
+                builtinCastMethod(sourceOid, targetOid) == 'b';
             const auto targetSyntax=SQLParser::parseTypeSpecification(target);
             auto modifiers=targetSyntax.typeMods;
             const auto originalSyntax=SQLParser::parseTypeSpecification(targetTypeName);
@@ -8731,26 +8747,13 @@ std::string scalarArgumentType(const Expr* argument, const std::string& database
 // A one-argument type name is considered after exact routines and before
 // implicit overloads. The lookup uses the routine path, which excludes
 // implicit temporary schemas. Function-based casts still need a real routine.
-bool functionCastToString(Oid source, Oid target) {
-    // Function-based edges touching the string category in PG 18 pg_cast.
-    // A binary or I/O cast may use function notation directly. These edges
-    // instead require selection of an actual routine of the requested name.
-    if (source == 25 || source == 1043)
-        return target == 2205 || target == 18 || target == 19 || target == 142;
-    if (source == 1042)
-        return target == 25 || target == 1043 || target == 18 || target == 19 || target == 142;
-    if (source == 18 || source == 19 || source == 650 || source == 869 || source == 16)
-        return target == 25 || target == 1042 || target == 1043;
-    return false;
-}
-
 std::string functionalTextTarget(const std::string& base, const Expr* argument,
                                  const std::vector<std::string>& path, StorageEngine& engine,
                                  const std::string& database, std::string& literalBaseInput) {
     if (path.empty()) return {};
     const auto sourceOid = mapBuiltinTypeNameToOid(base);
     if (path.front() == "pg_catalog" && (sourceOid || base == "unknown"))
-        return sourceOid == 2249 || functionCastToString(sourceOid, 25) ? std::string{} : "pg_catalog.text";
+        return sourceOid == 2249 || builtinCastMethod(sourceOid, 25) == 'f' ? std::string{} : "pg_catalog.text";
 
     const auto catalog = regtype_detail::metadata(engine, database);
     const DeclaredTypeNamespace namespaces{path, {}};
@@ -8784,12 +8787,13 @@ std::string functionalTextTarget(const std::string& base, const Expr* argument,
     }
     const auto* source = row(sourceOid ? sourceOid : resolveDeclaredTypeName(base, &catalog, currentSession()).typeOid);
     if (!source) return {};
-    if (source->oid == type->oid || compound_value_detail::binaryBuiltinArrayElementCast(source->oid, type->oid))
+    const char method = builtinCastMethod(source->oid, type->oid);
+    if (source->oid == type->oid || method == 'b')
         return declaration;
     if (source->oid == 2249 || source->typrelid || source->typcategory == 'C') return {};
     if ((source->typcategory == 'S' || type->typcategory == 'S') &&
-        !functionCastToString(source->oid, type->oid)) return declaration;
-    if ((source->oid == 114 && type->oid == 3802) || (source->oid == 3802 && type->oid == 114))
+        method != 'f') return declaration;
+    if (method == 'i')
         return declaration;
     return {};
 }

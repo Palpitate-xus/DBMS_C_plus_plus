@@ -64,6 +64,11 @@ PostgreSQL REL_18_6 src/backend/utils/adt/numeric.c:
 https://github.com/postgres/postgres/blob/REL_18_6/src/backend/utils/adt/numeric.c
 Portions Copyright (c) 1998-2025, PostgreSQL Global Development Group.
 
+src/catalog/PgCastCatalog.h uses the built-in type conversion definitions
+from PostgreSQL REL_18_6 src/include/catalog/pg_cast.dat, resolved by initdb.
+Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
+Portions Copyright (c) 1994, Regents of the University of California
+
 PostgreSQL project license accompanying the adapted portions
 Source: https://raw.githubusercontent.com/postgres/postgres/REL_18_6/COPYRIGHT
 

@@ -580,7 +580,7 @@ std::string resolveTable(Session& s, const std::string& name,
     if (!CatalogManager::parseQualifiedName(name, qualified,
                                             foldUnquoted)) return name;
     const bool checkCatalogTarget = writeTarget &&
-        (qualified.name == "pg_type" || qualified.name == "pg_description");
+        (qualified.name == "pg_type" || qualified.name == "pg_cast" || qualified.name == "pg_description");
     if (!qualified.schema.empty()) {
         const std::string& schema = qualified.schema;
         const std::string& table = qualified.name;

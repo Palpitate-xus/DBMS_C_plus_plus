@@ -18,6 +18,7 @@
 #include "common/DatabaseMetadataWrite.h"
 #include "catalog/PgInheritanceCatalog.h"
 #include "catalog/PgAccessMethodCatalog.h"
+#include "catalog/PgCastCatalog.h"
 #include "catalog/PgCollationCatalog.h"
 #include "catalog/PgForeignKeyCatalog.h"
 #include "catalog/KeyName.h"
@@ -429,6 +430,15 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     const bool initializedAccessMethods = default_catalog::bootstrapOne(*catalog,
         access_method_catalog::relationOid, access_method_catalog::name, access_method_catalog::fields,
         publishedAccessMethods);
+    const auto castMarker = directory / ".cast_catalog_version";
+    const bool publishedCasts = catalogVersionPublished(castMarker, cast_catalog::version);
+    if (default_catalog::bootstrapOne(*catalog, cast_catalog::relationOid, cast_catalog::name,
+                                      cast_catalog::fields, publishedCasts)) {
+        auto declaration = catalog->getClass(cast_catalog::relationOid).value();
+        declaration.relam = access_method_catalog::heapOid;
+        if (!catalog->updateClass(declaration.oid, declaration))
+            throw DbError("XX001", "could not publish cast catalog relation");
+    }
     const auto collationMarker = directory / ".collation_catalog_version";
     const bool publishedCollations = catalogVersionPublished(collationMarker, collation_catalog::version);
     const bool initializedCollations = default_catalog::bootstrapOne(*catalog,
@@ -563,7 +573,7 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     // Preserve init-time identities and legacy object numbers. Once all
     // built-in declarations exist, ordinary allocations use the normal range.
     const bool upgradedTableTypes = catalog->finishOidBootstrap();
-    if((upgradedTableTypes || initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedInformationSchema || initializedSequenceView || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCollations || !publishedForeignKeys || !publishedUniqueKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
+    if((upgradedTableTypes || initializedClassCatalog || initializedOwnedCatalogs || initializedInheritance || initializedSequenceCatalog || initializedStatisticsView || initializedRoles || initializedPublicationTables || initializedInformationSchema || initializedSequenceView || initializedSystemAttributes || initializedTypeProperties || initializedCatalogCollations || initializedPhysicalArrays || initializedDefaultCatalog || !publishedDefaultCatalog || !publishedTypeProperties || !publishedCatalogCollations || !publishedPhysicalArrays || initializedAccessMethods || !publishedAccessMethods || !publishedCasts || !publishedCollations || !publishedForeignKeys || !publishedUniqueKeys || initializedForeignKeys || initializedIndexes || !publishedIndexes || !publishedPrimaryIndexes || !publishedPrimaryKeys || !publishedExplicitIndexAttributes || !publishedDescriptions) && !catalog->persistAll())
         throw DbError("58030","could not publish initialized system view identities");
     if (!publishedExplicitIndexAttributes && index_file::writeAtomicallyNoReplace(
             explicitIndexAttributesMarker, explicitIndexAttributesVersion) != index_file::WriteResult::OK)
@@ -583,6 +593,9 @@ std::shared_ptr<CatalogManager> loadOwnedCatalog(
     if (!publishedForeignKeys && index_file::writeAtomicallyNoReplace(foreignKeyMarker,
             foreign_key_catalog::version) != index_file::WriteResult::OK)
         throw DbError("58030", "could not publish foreign key catalog version");
+    if (!publishedCasts && index_file::writeAtomicallyNoReplace(castMarker,
+            cast_catalog::version) != index_file::WriteResult::OK)
+        throw DbError("58030", "could not publish cast catalog version");
     if (!publishedCollations && index_file::writeAtomicallyNoReplace(collationMarker,
             collation_catalog::version) != index_file::WriteResult::OK)
         throw DbError("58030", "could not publish collation catalog version");

@@ -8,7 +8,6 @@ import struct
 
 UNIMPLEMENTED_CATALOGS = (
     "pg_opclass",
-    "pg_cast",
     "pg_rewrite",
     "pg_trigger",
     "pg_policy",
@@ -231,17 +230,19 @@ def main():
             assert result[1] == "0A000", (sql, result)
             assert messages[-1] == (b"Z", b"I"), (sql, messages[-1])
 
-        # A user relation with the same unqualified name still wins normal
-        # lookup; only the absent unqualified catalog is gated.
+        # The explicit schema order lets the user table shadow pg_catalog.pg_cast.
         for sql in (
-                "CREATE TABLE pg_cast (id INTEGER)",
-                "INSERT INTO pg_cast VALUES (7)"):
+                "CREATE TABLE public.pg_cast (id INTEGER)",
+                "INSERT INTO public.pg_cast VALUES (7)"):
             result = runner.decode_wire_result(
                 client.simple_query(sock, sql), include_types=True)
             assert result[1] is None, (sql, result)
+        check_command(client, runner, sock, "SET search_path=public,pg_catalog", "SET")
         messages = client.simple_query(sock, "SELECT * FROM pg_cast")
         result = runner.decode_wire_result(messages, include_types=True)
         assert result[1] is None and result[0] == [["7"]], result
+
+        check_command(client, runner, sock, "RESET search_path", "RESET")
 
         # Once a current-database table exists, the unqualified name follows
         # the project's normal same-name relation path rather than the

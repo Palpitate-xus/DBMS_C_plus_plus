@@ -204,34 +204,6 @@ inline bool knownBuiltinArrayCastType(uint32_t oid) {
     default:return false;
     }
 }
-inline bool binaryBuiltinArrayElementCast(uint32_t source,uint32_t target) {
-    switch(source) {
-    case 23:return target==24 || target==26 || target==2202 || target==2203 || target==2204 || target==2205 || target==2206 || target==3734 || target==3769 || target==4089 || target==4096 || target==4191;
-    case 24:return target==23 || target==26 || target==2202;
-    case 25:return target==1042 || target==1043;
-    case 26:return target==23 || target==24 || target==2202 || target==2203 || target==2204 || target==2205 || target==2206 || target==3734 || target==3769 || target==4089 || target==4096 || target==4191;
-    case 142:return target==25 || target==1042 || target==1043;
-    case 194:return target==25;
-    case 650:return target==869;
-    case 1043:return target==25 || target==1042;
-    case 1560:return target==1562;
-    case 1562:return target==1560;
-    case 2202:return target==23 || target==24 || target==26;
-    case 2203:return target==23 || target==26 || target==2204;
-    case 2204:return target==23 || target==26 || target==2203;
-    case 2205:return target==23 || target==26;
-    case 2206:return target==23 || target==26;
-    case 3361:return target==17;
-    case 3402:return target==17;
-    case 3734:return target==23 || target==26;
-    case 3769:return target==23 || target==26;
-    case 4089:return target==23 || target==26;
-    case 4096:return target==23 || target==26;
-    case 4191:return target==23 || target==26;
-    case 5017:return target==17;
-    default:return false;
-    }
-}
 // Actual per-value declarations win. For a shape-only slice/COLLATE whose
 // runtime payload legitimately has no type pointer, use the original bound
 // source/ARRAY declaration; never resolve SQL, names, providers or frames.
