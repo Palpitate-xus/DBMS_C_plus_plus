@@ -24,6 +24,7 @@
 namespace dbms {
 
 namespace detail { class StoredRowProjection; }
+class HeapPageFilter;
 
 // ========================================================================
 // Operator base class:火山模型 (iterator model)
@@ -344,6 +345,7 @@ public:
 
 private:
     friend class FilterOp;
+    friend class HeapPageFilter;
     friend class ProjectOp;
     friend class PreparedSortOp;
     friend class PreparedStoredAggregateOp;
@@ -360,6 +362,8 @@ private:
     // each buffered row still owns its actual physical tuple.
     std::vector<std::vector<bool>> bufferedNulls_;
     std::unique_ptr<HeapScanCursor> cursor_;
+    std::unique_ptr<HeapPageFilter> pageFilter_;
+    size_t filterPagesRead_ = 0, pageRowsRejected_ = 0;
     std::optional<HeapSample::Method> sampleMethod_;
     std::function<HeapSample()> sample_;
     size_t samplePagesRead_ = 0;

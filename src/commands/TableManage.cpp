@@ -11862,7 +11862,7 @@ std::unique_ptr<HeapScanCursor> StorageEngine::beginHeapScanUsingSchema(
                     if (batch->mode == HeapScanBatch::Mode::Tuples) {
                         if (!batch->visible)
                             batch->page.assign(buffer, buffer + state->allocator->pageSize());
-                        batch->tuples.push_back({static_cast<size_t>(bytes - buffer), length, offset});
+                        batch->tuples.push_back({static_cast<size_t>(bytes - buffer), length, offset, rid});
                     }
                     ++batch->visible;
                     return;

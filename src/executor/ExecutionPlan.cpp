@@ -117,6 +117,81 @@ extern dbms::StorageEngine g_engine;
 
 namespace dbms {
 
+// Valid only while examining a tuple in a private page copy. The cursor
+// has already applied visibility, sampling and serializable read tracking.
+struct PageTupleNulls {
+    const TableSchema& schema;
+    const HeapTupleHeaderData* tuple;
+    size_t size() const { return schema.len(); }
+    bool operator[](size_t column) const {
+        return schema.cols[column].isNull && dbms::isNull(tuple, static_cast<int>(column));
+    }
+};
+
+class HeapPageFilter {
+    using Test = std::function<std::optional<bool>(std::string_view, const PageTupleNulls&)>;
+    BatchHeapScanCursor& cursor_;
+    HeapScanBatch batch_{HeapScanBatch::Mode::Tuples};
+    size_t position_ = 0;
+    Test test_;
+    bool satisfied_ = false;
+
+public:
+    HeapPageFilter(BatchHeapScanCursor& cursor, Test test)
+        : cursor_(cursor), test_(std::move(test)) {}
+
+    static void install(TableScanOp& scan, Test test) {
+        if (typeid(scan) != typeid(TableScanOp) || scan.pos_ || scan.sample_ ||
+            scan.groupedIntegerFiltersActive_ || scan.readVisibleRowsOnly_ ||
+            scan.tbl_.formatVersion != DATA_FILE_FORMAT_VERSION ||
+            scan.tbl_.partitionType != TableSchema::PartitionType::None) return;
+        if (auto* cursor = dynamic_cast<BatchHeapScanCursor*>(scan.cursor_.get()))
+            scan.pageFilter_ = std::make_unique<HeapPageFilter>(*cursor, std::move(test));
+    }
+
+    static bool satisfied(const TableScanOp& scan) {
+        return scan.pageFilter_ && scan.pageFilter_->satisfied_;
+    }
+
+    bool next(TableScanOp& scan, HeapScanRow& row) {
+        satisfied_ = false;
+        for (;;) {
+            while (position_ == batch_.tuples.size()) {
+                // nextPage clears the selection on EOF. A second next()
+                // must remain at EOF even after a nonempty final page.
+                position_ = 0;
+                if (!cursor_.nextPage(batch_)) return false;
+                ++scan.filterPagesRead_;
+            }
+            checkForQueryInterrupt();
+            const auto& item = batch_.tuples[position_++];
+            const char* tuple = batch_.page.data() + item.offset;
+            const PageTupleNulls nulls{scan.tbl_, castHeapHeader(tuple)};
+            const std::string_view bytes(tuple + item.payload, item.length - item.payload);
+            const auto keep = test_(bytes, nulls);
+            if (keep && !*keep) {
+                // TableScan counts logical input, including rejected rows.
+                // Only count tuples reached before an early LIMIT or close.
+                ++scan.pos_;
+                ++scan.pageRowsRejected_;
+                if (IOperator::instrumentation() != IOperator::Instrumentation::Disabled) {
+                    TableScanOp::NextInstrument input(&scan);
+                    input.emitted = true;
+                }
+                continue;
+            }
+            // An unresolved field needs the normal TOAST/row evaluator.
+            // Copy the survivor before any page advance or suspended portal.
+            satisfied_ = keep.value_or(false);
+            row.rid = item.rid;
+            row.data.assign(bytes);
+            row.nulls.assign(nulls.size(), false);
+            for (size_t i = 0; i < nulls.size(); ++i) row.nulls[i] = nulls[i];
+            return true;
+        }
+    }
+};
+
 // Parallel query support
 int QueryPlanner::parallelWorkers_ = 0;
 QueryPlanner::CostModel QueryPlanner::costModel_{};
@@ -6165,8 +6240,8 @@ public:
         return true;
     }
 
-    std::optional<bool> matches(StorageEngine& engine, const std::string& database,
-            const TableSchema& schema, const std::string& row, const std::vector<bool>& nulls) const {
+    template<class Evaluate>
+    std::optional<bool> matches(Evaluate&& evaluate) const {
         size_t pc = steps_.size() + 1;
         while (pc > accept) {
             const auto& step = steps_[pc - 2];
@@ -6174,11 +6249,56 @@ public:
                 pc = step.no;
                 continue;
             }
-            const auto matched = storedPredicatesMatch(step.tests, engine, database, schema, row, nulls);
+            const auto matched = evaluate(step.tests);
             if (!matched) return {};
             pc = *matched ? step.yes : step.no;
         }
         return pc == accept;
+    }
+};
+
+// Bind the variable-width directory layout once per opened scan. Reuse the
+// directory across AND/OR arms, but never retain a view into the next tuple.
+struct PagePredicateLayout {
+    size_t fixedSize, variableCount;
+    std::vector<size_t> indexes;
+
+    explicit PagePredicateLayout(const TableSchema& schema)
+        : fixedSize(schema.fixedDataSize()), variableCount(schema.varColCount()),
+          indexes(schema.len(), variableCount) {
+        for (size_t i = 0; i < schema.len(); ++i)
+            if (schema.cols[i].isVariableLength) indexes[i] = schema.getVarColIndex(i);
+    }
+
+    std::optional<bool> matches(const StoredPredicates& tests, std::string_view row,
+            const PageTupleNulls& nulls, std::optional<detail::VariableRowDirectory>& directory) const {
+        using Input = StoredPredicate::Input;
+        for (const auto& test : tests) {
+            const bool isNull = nulls[test.column];
+            if (test.readsOnlyNullness() || test.integer) {
+                const auto matched = matchesFixedPredicate(test, row, isNull);
+                if (!matched || !*matched) return matched;
+                continue;
+            }
+            if (isNull) return false;
+            if ((test.input != Input::Text && test.input != Input::TextLength) ||
+                indexes[test.column] >= variableCount) return {};
+            if (!directory) directory.emplace(row, fixedSize, variableCount);
+            const auto span = directory->field(indexes[test.column]);
+            const auto text = row.substr(span.offset, span.length);
+            constexpr std::string_view prefix(StorageEngine::TOAST_PREFIX);
+            if (!span.resolved && text.compare(0, prefix.size(), prefix) == 0) return {};
+            if (test.input == Input::Text) {
+                if (!matchesStoredComparison(test.comparison, text.compare(std::get<std::string>(test.constant))))
+                    return false;
+            } else {
+                const auto length = static_cast<int64_t>(utf8CharCount(text));
+                const auto expected = std::get<int64_t>(test.constant);
+                if (!matchesStoredComparison(test.comparison, (length > expected) - (length < expected)))
+                    return false;
+            }
+        }
+        return true;
     }
 };
 
@@ -6222,6 +6342,19 @@ public:
             !engine_.rlsAppliesTo(database_, table_) && storedPredicateSchemaMatches(predicates_, schema_);
         if (active_ && branches_) active_ = branches_->open(schema_, empty_);
         else empty_ = active_ && storedPredicatesContradict(schema_, predicates_, {});
+        if (active_ && !empty_ && where_) {
+            HeapPageFilter::install(*tableScan(), [this, layout = PagePredicateLayout(schema_)](
+                    std::string_view row, const PageTupleNulls& nulls) -> std::optional<bool> {
+                if (!active_) return {};
+                std::optional<detail::VariableRowDirectory> directory;
+                const auto evaluate = [&](const StoredPredicates& tests) {
+                    return layout.matches(tests, row, nulls, directory);
+                };
+                const auto match = branches_ ? branches_->matches(evaluate) : evaluate(predicates_);
+                if (match && !*match) rejected_ = true;
+                return match;
+            });
+        }
         return true;
     }
 
@@ -6232,10 +6365,12 @@ public:
         while (scan_->next(row)) {
             if (active_) {
                 std::optional<bool> matches;
-                if (scan_->lastStoredNullBitmap(nulls_) && nulls_.size() == schema_.len()) {
-                    matches = branches_
-                        ? branches_->matches(engine_, database_, schema_, row, nulls_)
-                        : storedPredicatesMatch(predicates_, engine_, database_, schema_, row, nulls_);
+                if (HeapPageFilter::satisfied(*tableScan())) matches = true;
+                else if (scan_->lastStoredNullBitmap(nulls_) && nulls_.size() == schema_.len()) {
+                    const auto evaluate = [&](const StoredPredicates& tests) {
+                        return storedPredicatesMatch(tests, engine_, database_, schema_, row, nulls_);
+                    };
+                    matches = branches_ ? branches_->matches(evaluate) : evaluate(predicates_);
                 }
                 if (matches && !*matches) {
                     rejected_ = true;
@@ -8084,16 +8219,7 @@ class PreparedStoredAggregateOp final : public Operator {
         }
     }
 
-    struct TupleNulls {
-        const TableSchema& schema;
-        const HeapTupleHeaderData* tuple;
-        size_t size() const { return schema.len(); }
-        bool operator[](size_t column) const {
-            return schema.cols[column].isNull && dbms::isNull(tuple, static_cast<int>(column));
-        }
-    };
-
-    void reduceTuple(std::string_view row, const TupleNulls& nulls, std::vector<Reduction>& reductions) const {
+    void reduceTuple(std::string_view row, const PageTupleNulls& nulls, std::vector<Reduction>& reductions) const {
         const auto matches = [&](const StoredPredicates& predicates) {
             for (const auto& predicate : predicates) {
                 const auto match = matchesFixedPredicate(predicate, row, nulls[predicate.column]);
@@ -8225,6 +8351,9 @@ public:
                 return storedTextLengthColumn(schema, input.ordinal);
             });
         if (stored_) {
+            // The direct reduction consumes the unfiltered cursor and owns
+            // its own WHERE tests and batch statistics.
+            if (!indexed) scan_->pageFilter_.reset();
             emptyInput_ = storedPredicatesContradict(schema, where_, {});
             if (!emptyInput_) {
                 impossibleFilters_.assign(aggregates_.size(), false);
@@ -13026,6 +13155,10 @@ std::map<std::string, std::string> TableScanOp::preparedPlanAttributes() const {
     }
     if (!groupedIntegerRestrictions_.empty())
         attributes.emplace("heapGroupRowsRejected", std::to_string(heapGroupRowsRejected_));
+    if (filterPagesRead_) {
+        attributes.emplace("filterPagesRead", std::to_string(filterPagesRead_));
+        attributes.emplace("pageRowsRejected", std::to_string(pageRowsRejected_));
+    }
     return attributes;
 }
 
@@ -13054,6 +13187,8 @@ bool TableScanOp::open() {
     bufferedNulls_.clear();
     lastBufferedNullsValid_ = false;
     lastRid_ = 0;
+    filterPagesRead_ = pageRowsRejected_ = 0;
+    pageFilter_.reset();
     pos_ = 0; lastNulls_.clear(); cursor_.reset();
     std::optional<HeapSample> sample;
     if (sample_) {
@@ -13285,7 +13420,7 @@ bool TableScanOp::nextRow(std::string& outRow, const detail::StoredRowProjection
     NextInstrument rtInstr_(this);  // EXPLAIN ANALYZE per-node stats
     if (cursor_) {
         HeapScanRow row;
-        bool found = cursor_->next(row);
+        bool found = pageFilter_ ? pageFilter_->next(*this, row) : cursor_->next(row);
         while (found && groupedIntegerFiltersActive_ && rejectsGroupedInput(row)) {
             ++heapGroupRowsRejected_;
             found = cursor_->next(row);
@@ -13347,6 +13482,7 @@ bool TableScanOp::lastStoredNullBitmap(std::vector<bool>& nulls) const {
 void TableScanOp::close() {
     if (!tableLockHeld_ && !cursor_ && rows_.empty()) return;
     const bool partialScan = cursor_ && !statsRecorded_;
+    pageFilter_.reset();
     cursor_.reset(); lastNulls_.clear();
     bufferedNulls_.clear();
     lastBufferedNullsValid_ = false;
@@ -14778,7 +14914,8 @@ struct FilterOp::HeapFilter {
         return true;
     }
 
-    std::optional<bool> matches(std::string_view row, const std::vector<bool>& nulls) const {
+    template<class Nulls>
+    std::optional<bool> matches(std::string_view row, const Nulls& nulls) const {
         std::optional<detail::VariableRowDirectory> directory;
         for (const auto& branch : branches) {
             bool match = true;
@@ -14839,7 +14976,7 @@ bool FilterOp::open() {
     }
     if (!child_->open()) return false;
     if (typeid(*child_) != typeid(TableScanOp)) return true;
-    const auto& scan = static_cast<const TableScanOp&>(*child_);
+    auto& scan = static_cast<TableScanOp&>(*child_);
     const auto& schema = scan.tbl_;
     // Policy-aware scans do not expose a raw heap cursor. Check the
     // declaration again on every open, including reused plans.
@@ -14868,6 +15005,11 @@ bool FilterOp::open() {
             if (!filter->addBranch(schema, branch)) return true;
     }
     heapFilter_ = std::move(filter);
+    if (!heapFilter_->branches.empty()) {
+        HeapPageFilter::install(scan, [this](std::string_view row, const PageTupleNulls& nulls) {
+            return heapFilter_->matches(row, nulls);
+        });
+    }
     return true;
 }
 
@@ -14909,6 +15051,10 @@ bool FilterOp::next(std::string& outRow) {
     };
     while (child_->next(outRow)) {
         if (heapFilter_ && scan->lastNulls_.size() == tbl_.len()) {
+            if (HeapPageFilter::satisfied(*scan)) {
+                rtInstr_.emitted = true;
+                return true;
+            }
             if (const auto match = heapFilter_->matches(outRow, scan->lastNulls_)) {
                 if (!*match) continue;
                 rtInstr_.emitted = true;

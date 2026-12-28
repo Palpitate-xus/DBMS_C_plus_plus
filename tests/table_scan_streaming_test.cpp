@@ -107,6 +107,12 @@ int main() {
     check("throwing range callback releases its page", released);
     if (!released && interrupted) locks.pageUnlock(database, schema.tablename, interrupted);
 
+    std::vector<int64_t> identities;
+    assert(g_engine.forEachRow(database, schema.tablename,
+        [&](uint32_t page, uint16_t slot, const char*, size_t) {
+            identities.push_back(StorageEngine::encodeRid(page, slot));
+        }));
+    assert(identities.size() == count);
     for (const auto mode : {HeapScanBatch::Mode::Count, HeapScanBatch::Mode::Tuples}) {
         auto cursor = g_engine.beginHeapScan(database, schema.tablename, schema);
         auto* pages = dynamic_cast<BatchHeapScanCursor*>(cursor.get());
@@ -127,6 +133,7 @@ int main() {
                 const char* tuple = batch.page.data() + item.offset;
                 const auto* header = castHeapHeader(tuple);
                 assert(header->t_hoff == item.payload);
+                assert(item.rid == identities.at(visible));
                 assert(dbms::isNull(header, 1) == !payload(visible).has_value());
                 const std::string row(tuple + item.payload, item.length - item.payload);
                 assert(g_engine.extractColumnValue(row, schema, 0, database) == std::to_string(visible));
@@ -168,6 +175,41 @@ int main() {
     check("complete values after reopen", exact && seen == count && !scan.hasError());
     scan.close();
     check("complete close locks", g_engine.getLockManager().captureCheckpoint().tableCounts.empty());
+    // A surviving row keeps the source slot, NULLs and logical TOAST value.
+    // Reopen after both an early stop and a fully drained page stream.
+    StorageEngine::Condition lower;
+    lower.colName = "id";
+    lower.op = ">=";
+    lower.value = "161";
+    lower.decodedLiteralRhs = true;
+    auto heap = std::make_unique<TableScanOp>(&g_engine, database, schema.tablename);
+    auto* input = heap.get();
+    FilterOp filtered(std::move(heap), schema, std::vector<StorageEngine::Condition>{lower});
+    for (const bool stopEarly : {true, false, false}) {
+        input->resetRuntimeStats();
+        assert(filtered.open());
+        size_t id = 161;
+        while (filtered.next(row)) {
+            assert(id < count && filtered.scanOrigin().rid == identities[id]);
+            const auto expected = payload(id);
+            assert(filtered.lastColumnIsNull(1) == !expected);
+            if (expected)
+                assert(g_engine.extractColumnValue(row, schema, 1, database) == *expected);
+            ++id;
+            if (stopEarly) break;
+        }
+        assert(!filtered.hasError() && id == (stopEarly ? 162 : count));
+        assert(input->runtimeRows() == id);
+        if (!stopEarly) assert(!filtered.next(row) && input->runtimeRows() == count);
+        const auto attrs = input->preparedPlanAttributes();
+        assert(attrs.at("pageRowsRejected") == "161");
+        uint32_t lastPage = 0;
+        uint16_t lastSlot = 0;
+        StorageEngine::decodeRid(identities[id - 1], lastPage, lastSlot);
+        assert(std::stoul(attrs.at("filterPagesRead")) == lastPage);
+        filtered.close();
+        check("filtered close locks", locks.captureCheckpoint().tableCounts.empty());
+    }
     assert(g_engine.dropDatabase(database) == DBStatus::OK);
     std::cout << "TABLE_SCAN_CHECKED=" << controls << " FAILURES=" << failures << '\n';
     return failures ? 1 : 0;

@@ -11,6 +11,7 @@ struct HeapScanBatch {
         size_t offset;
         size_t length;
         size_t payload;
+        int64_t rid;  // Preserve physical identity across a page copy.
     };
     enum class Mode { Count, Tuples };
     explicit HeapScanBatch(Mode mode) : mode(mode) {}

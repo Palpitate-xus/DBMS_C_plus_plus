@@ -71,7 +71,10 @@ def main():
                         ("SELECT EXISTS(SELECT 1 FROM corrupt_items WHERE state=99);", [["f"]]))
         for sql, _ in heap_queries[:4]:
             plan = expect("EXPLAIN ANALYZE " + sql)
-            assert "TableScan(table=corrupt_items)" in str(plan), (sql, plan)
+            # A heap filter may append page counters after the relation name.
+            assert any(line.strip().startswith(("TableScan(table=corrupt_items)",
+                                                "TableScan(table=corrupt_items, "))
+                       for line, in plan), (sql, plan)
             assert "usedSecondaryKeys=false" in str(plan), (sql, plan)
             assert not any(node in str(plan) for node in ("IndexScan", "BitmapHeapScan")), (sql, plan)
         for sql, rows in heap_queries:
