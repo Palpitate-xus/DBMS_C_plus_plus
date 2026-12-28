@@ -1,4 +1,5 @@
 #include "prepared_query_execution.h"
+#include "expression/PreparedCast.h"
 #include <exception>
 #include "commands/TableManage.h"
 #include "catalog/CatalogService.h"
@@ -68,7 +69,10 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
         target->collationBinding = node->collationBinding;
         target->operand = copy(node->operand); result = std::move(target);
     } else if (const auto* node = dynamic_cast<const BinaryOpExpr*>(source)) {
-        auto target = std::make_unique<BinaryOpExpr>(); target->op = node->op;
+        std::unique_ptr<BinaryOpExpr> target;
+        if (node->op == "::") target = std::make_unique<PreparedCast<BinaryOpExpr>>();
+        else target = std::make_unique<BinaryOpExpr>();
+        target->op = node->op;
         target->networkCharacterCast = node->networkCharacterCast;
         target->compositeField = node->compositeField;
         target->arrayConcat = node->arrayConcat;
@@ -95,7 +99,7 @@ ExprPtr copyExpression(const Expr* source, std::map<const Expr*, const Expr*>& s
             target = std::move(assignment);
         } else if (dynamic_cast<const ArraySliceInput*>(node)) {
             target = std::make_unique<ArraySliceInput>();
-        } else target = std::make_unique<CastExpr>();
+        } else target = std::make_unique<PreparedCast<CastExpr>>();
         target->typeName = node->typeName;
         target->implicit = node->implicit;
         target->networkCharacterCast = node->networkCharacterCast;

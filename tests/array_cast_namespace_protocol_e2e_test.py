@@ -8,6 +8,7 @@ from compat.array_slice import check_array_slices
 from compat.array_update import check_array_updates
 from compat.domain_array_columns import check_domain_array_columns
 from compat.numeric_type_review import Review
+from session_setting_functions_protocol_e2e_test import Wire
 
 
 def check_domain_elements(review, sql):
@@ -118,6 +119,47 @@ def check_domain_elements(review, sql):
     sql('RESET search_path')
 
 
+def check_scalar_targets(review):
+    builtin = "SET search_path=pg_catalog,masks"
+    domain = "SET search_path=masks,pg_catalog"
+    table = " FROM masks.cast_rows"
+    fields = [("v", 25)]
+    for extended in (False, True):
+        w = Wire(review.client, review.sock, extended)
+        w.command(builtin, "SET")
+        for expr in ("raw::text", "CAST(raw AS text)"):
+            query = f"SELECT {expr} AS v" + table
+            w.query(query + " ORDER BY id", rows=[("ok",), ("deny",), (None,), ("汉字x",)],
+                    fields=fields, tag="SELECT 4")
+            w.command(domain, "SET")
+            w.query(query + " WHERE id=2", state="23514", tag=None)
+            w.query(query + " LIMIT 0", fields=fields, tag="SELECT 0")
+            w.query(query + " WHERE id=3", rows=[(None,)], fields=fields)
+            w.command("BEGIN", "BEGIN", b"T")
+            w.command("SET LOCAL search_path=pg_catalog,masks", "SET", b"T")
+            w.query(query + " WHERE id=2", rows=[("deny",)], fields=fields, ready=b"T")
+            w.command("ROLLBACK", "ROLLBACK")
+            w.query(query + " WHERE id=2", state="23514", tag=None)
+            w.command(builtin, "SET")
+    # Changing the path between fetches must not change the active portal.
+    w.command("BEGIN", "BEGIN", b"T")
+    query = "SELECT raw::text AS a, CAST(raw AS text) AS b" + table + " ORDER BY id"
+    reply = w.exchange(w.parse(query, b"casts") + w.packet(b"B", b"rows\0casts\0" + bytes(6)) +
+                       w.packet(b"E", b"rows\0" + pack("!I", 1)) + w.packet(b"S"))
+    assert w.client.data_row_values(reply) == [[b"ok", b"ok"]], reply
+    assert reply[-2:] == [(b"s", b""), (b"Z", b"T")], reply
+    w.command("SET LOCAL search_path=masks,pg_catalog", "SET", b"T")
+    reply = w.exchange(w.packet(b"E", b"rows\0" + bytes(4)) + w.packet(b"S"))
+    w.check(query, reply, rows=[("deny", "deny"), (None, None), ("汉字x", "汉字x")],
+            tag="SELECT 3", ready=b"T")
+    w.command("ROLLBACK", "ROLLBACK")
+    assert w.exchange(w.packet(b"C", b"Scasts\0") + w.packet(b"S")) == [(b"3", b""), (b"Z", b"I")]
+    w.command(domain, "SET")
+    w.query("SELECT raw::pg_catalog.text AS v, CAST(raw AS varchar(2)) AS short" + table +
+            " ORDER BY id", rows=[("ok", "ok"), ("deny", "de"), (None, None), ("汉字x", "汉字")],
+            fields=[("v", 25), ("short", 1043)], tag="SELECT 4")
+
+
 def main():
     review = Review("ARRAY_CAST_NAMESPACE")
     client = review.client
@@ -169,6 +211,9 @@ def main():
         sql(f"INSERT INTO masks.samples VALUES (1,'{literal}')")
         sql("CREATE DOMAIN masks.text AS pg_catalog.text CHECK (VALUE <> 'deny')")
         sql("CREATE DOMAIN masks.uuid AS pg_catalog.text CHECK (VALUE <> 'deny')")
+        sql("CREATE TABLE masks.cast_rows (id integer PRIMARY KEY, raw pg_catalog.text)")
+        sql("INSERT INTO masks.cast_rows VALUES (1,'ok'),(2,'deny'),(3,NULL),(4,'汉字x')")
+        check_scalar_targets(review)
         sql(path)
         sql("SELECT 'deny'::text", state="23514")
         sql("SELECT 'deny'::pg_catalog.text", rows=[["deny"]])
@@ -197,6 +242,7 @@ def main():
         sql(read, rows=[[literal]])
         sql("SELECT 'deny'::text", state="23514")
         parameter(1, wire)
+        check_scalar_targets(review)
         print("Array cast namespace checks passed")
     finally:
         review.close()

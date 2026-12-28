@@ -10,6 +10,7 @@
 #include "expression/RecordFieldUpdate.h"
 #include "expression/ArrayUpdate.h"
 #include "expr_helper.h"
+#include "expression/PreparedCast.h"
 #include "expression/ArrayDatumInput.h"
 #include "expression/aggregate_type.h"
 #include "types/numeric.h"
@@ -2164,6 +2165,20 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
     if(resultMetadata)resultMetadata->reset();
     DatumMetadataContextPtr arrayCatalog;
     const auto routines = collectRoutineResultTypes(expression, database, owner,nullptr,&hints,datumMetadata);
+    // Use the declaration lookup already performed by this execution's
+    // type walk. A quoted result may be a domain, enum or named record:
+    // those still require castToUserType and its per-value checks.
+    const auto bindCast = [&](auto& target, const std::string& declaration, std::string spelling) {
+        target.inputType.clear();
+        const auto found = routines.declarations.find(&target);
+        if (found == routines.declarations.end()) return;
+        // CAST may store modifiers separately from the base declaration.
+        auto input = spelling == declaration ? found->second :
+            declaredTypeInput(spelling, database, owner, datumMetadata);
+        if (input.empty()) return;
+        target.spelling = std::move(spelling);
+        target.inputType = std::move(input);
+    };
     ExpressionCollationLookup localCollations;
     auto& collations = statementCollations ? *statementCollations : localCollations;
     std::map<const Expr*,std::string> analyzedTypes;
@@ -2218,6 +2233,8 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             return;
         }
         if (auto* cast = dynamic_cast<CastExpr*>(node)) {
+            if (auto* target = dynamic_cast<PreparedCast<CastExpr>*>(cast))
+                bindCast(*target, cast->typeName, castInputSpelling(*cast));
             auto context=cast->typeName;
             if(array_detail::isArray(context) && !cast->typeMods.empty() &&
                canonicalResultTypeName(declaredTypeInput(context,database,owner,datumMetadata))=="bit[]") {
@@ -2233,6 +2250,8 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
             }
             if (binary->op=="::") {
                 const auto* target = dynamic_cast<const LiteralExpr*>(binary->right.get());
+                if (auto* bound = dynamic_cast<PreparedCast<BinaryOpExpr>*>(binary); bound && target)
+                    bindCast(*bound, target->value, target->value);
                 visit(binary->left.get(),target ? target->value : std::string()); return;
             }
             visit(binary->left.get(),{}); visit(binary->right.get(),{});

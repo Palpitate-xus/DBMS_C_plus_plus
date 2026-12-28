@@ -1,6 +1,8 @@
 #include "catalog/CatalogService.h"
 #include "catalog/declared_type.h"
 #include "commands/TableManage.h"
+#include "commands/DdlExecutor.h"
+#include "expression/prepared_query_execution.h"
 #include "expression/expr_helper.h"
 #include "common/DbError.h"
 #include "utils/Session.h"
@@ -9,6 +11,59 @@
 #include <fstream>
 #include <iostream>
 extern dbms::StorageEngine g_engine;
+
+// Changing search_path between rows must not retarget an already prepared
+// conversion. A new execution must resolve the same spelling independently.
+static bool checkCastBindings(const std::string& database) {
+    using namespace dbms;
+    Session session;
+    session.currentDB = database;
+    session.username = "testuser";
+    session.permission = 1;
+    struct Restore { Session* old; ~Restore() { setCurrentSession(old); } } restore{currentSession()};
+    setCurrentSession(&session);
+    DdlExecutor ddl;
+    if (ddl.executeSql("CREATE SCHEMA masks", session) ||
+        ddl.executeSql("CREATE DOMAIN masks.text AS pg_catalog.text CHECK (VALUE <> 'deny')", session) ||
+        ddl.executeSql("CREATE TABLE public.words (v pg_catalog.text)", session))
+        return false;
+    const auto bind = [&](const std::string& path) {
+        session.searchPath = path;
+        auto query = std::make_shared<PreparedQuery>(g_engine.prepareBoundQuery(database,
+            "SELECT v::text, CAST(v AS text), v::pg_catalog.text, CAST(v AS varchar(2)) FROM public.words"));
+        auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
+        if (!select || select->selectList.size() != 4) throw std::runtime_error("missing cast targets");
+        auto execution = std::make_unique<PreparedQueryExecution>(query, &g_engine, database);
+        for (auto& item : select->selectList) execution->prepareExpression(item.expr.get());
+        return std::make_pair(query, std::move(execution));
+    };
+    auto builtin = bind("pg_catalog, public");
+    auto domain = bind("masks, pg_catalog, public");
+    for (const auto& path : {"pg_catalog, public", "masks, pg_catalog, public"}) {
+        session.searchPath = path;
+        for (auto* bound : {&builtin, &domain}) {
+            auto& execution = *bound->second;
+            auto* select = static_cast<SelectStmt*>(bound->first->ast.get());
+            for (const std::string input : {"ok", "deny", "after"}) {
+                auto row = execution.context();
+                execution.setSourceRow(row, bound->first->sourceRanges.front().ordinal,
+                                       {ExprValue("text", input)});
+                for (size_t i = 0; i < select->selectList.size(); ++i) {
+                    const bool rejected = bound == &domain && i < 2 && input == "deny";
+                    try {
+                        const auto value = execution.evaluate(select->selectList[i].expr.get(), row);
+                        if (rejected || value.isNull || value.value != (i == 3 ? input.substr(0, 2) : input))
+                            return false;
+                    } catch (const DbError& error) {
+                        if (!rejected || error.sqlState() != "23514") throw;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
     using namespace dbms;
     struct Case {std::string spelling,state;Oid oid;};
@@ -247,6 +302,7 @@ int main() {
             found->typelem==expected.typelem && found->typarray==expected.typarray;
     }
     require(shared,"pure physical definitions equal actual initialized rows");
+    require(checkCastBindings(database), "execution-local cast targets and per-row domain checks");
     std::cout<<"PHYSICAL_CATALOG_CHECKED="<<checked<<" FAILED="<<failed<<'\n';
-    return variants>0 && checked==635+variants+15 && !failed?0:1;
+    return variants>0 && checked==635+variants+16 && !failed?0:1;
 }

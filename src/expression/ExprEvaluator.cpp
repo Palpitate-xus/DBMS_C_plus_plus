@@ -7,6 +7,7 @@
 #include "expression/NumericScaleFunctions.h"
 #include "expression/TrimFunctions.h"
 #include "ExprEvaluator.h"
+#include "expression/PreparedCast.h"
 #include "executor/TemporalWindowRange.h"
 #include "commands/DdlTransaction.h"
 #include "expression/IdentityValue.h"
@@ -4797,6 +4798,12 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
                 }
             }
         }
+        if (const auto* bound = dynamic_cast<const PreparedCast<BinaryOpExpr>*>(e);
+            bound && !bound->inputType.empty() && spelling == bound->spelling) {
+            if (auto converted = castToUserType(e->left.get(), ctx, l, bound->inputType))
+                return std::move(*converted);
+            return evalResolvedCast(e->left.get(), l, spelling, bound->inputType, false);
+        }
         return evalCast(e->left.get(), ctx, l, spelling);
     }
 
@@ -6662,32 +6669,13 @@ ExprValue ExprEvaluator::evalCast(const CastExpr* e, const RowContext& ctx) cons
                 }
             }
         }
-        std::string fullT = e->typeName;
-        const bool arrayTarget=fullT.size()>=2 && fullT.compare(fullT.size()-2,2,"[]")==0;
-        if (!e->typeMods.empty()) {
-            if(arrayTarget)fullT.resize(fullT.size()-2);
-            std::vector<std::string> modifiers;
-            for (size_t i = 0; i < e->typeMods.size(); ++i) {
-                std::string modifier = e->typeMods[i];
-                if ((modifier == "+" || modifier == "-") &&
-                    i + 1 < e->typeMods.size()) {
-                    modifier += e->typeMods[++i];
-                }
-                if (modifier != ",") modifiers.push_back(std::move(modifier));
-            }
-            if (toLower(fullT) == "interval") {
-                fullT = interval_type_detail::render(fullT, modifiers);
-            } else {
-                fullT += "(";
-                for (size_t i = 0; i < modifiers.size(); ++i) {
-                    if (i) fullT += ",";
-                    fullT += modifiers[i];
-                }
-                fullT += ")";
-            }
-            if(arrayTarget)fullT+="[]";
+        if (const auto* bound = dynamic_cast<const PreparedCast<CastExpr>*>(e);
+            bound && !bound->inputType.empty()) {
+            if (auto converted = castToUserType(e->operand.get(), ctx, v, bound->inputType))
+                return std::move(*converted);
+            return evalResolvedCast(e->operand.get(), v, bound->spelling, bound->inputType, false);
         }
-        return evalCast(e->operand.get(), ctx, v, fullT);
+        return evalCast(e->operand.get(), ctx, v, castInputSpelling(*e));
     }
     return ExprValue{};
 }
