@@ -9,9 +9,9 @@
 <details>
 <summary>查询内置类型之间的转换规则 · 2026-12-28</summary>
 
-现在可以通过 <code>pg_cast</code> 查看 235 条内置规则，例如整数转成大整数是否需要显式转换。旧数据库首次打开时会自动补上这张系统表。
+现在可以通过 <code>pg_cast</code> 查看 235 条内置规则，例如整数转成大整数是否需要显式转换。旧数据库首次打开时会自动补上这张系统表。用 <code>EXPLAIN ANALYZE</code> 可以查看查询读取了多少条规则，最后返回了多少行。
 
-[查询示例](docs/MANUAL.md#cast-catalog-20261228) · [测试结果](docs/test-report.md#cast-catalog-20261228) · [耗时对比](docs/performance-report-2026-10-30.md#cast-catalog-20261228)
+[查询示例](docs/MANUAL.md#cast-catalog-20261228) · [查看执行计划](docs/MANUAL.md#cast-plan-20261228) · [测试结果](docs/test-report.md#cast-plan-20261228) · [耗时对比](docs/performance-report-2026-10-30.md#cast-plan-20261228)
 
 </details>
 

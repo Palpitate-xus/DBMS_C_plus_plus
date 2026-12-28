@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="cast-plan-20261228"></a>
+
+## 2026-12-28 · 查看类型转换规则的查询计划
+
+[PostgreSQL](https://www.postgresql.org/docs/18/sql-explain.html) 区分仅展示计划和实际执行查询。[DuckDB](https://duckdb.org/docs/2.0/guides/meta/explain_analyze) 可以逐个查看算子实际输出多少行。[SQLite](https://www.sqlite.org/eqp.html) 用 `SCAN` 和 `SEARCH` 区分不同的访问方式，并提醒展示格式可能改变。
+
+本库在 `9f493df8` 中显示 `Catalog Scan` 和目录名，便于核对筛选前后行数。1,000 次执行计划分析的最终行数与 PostgreSQL 18.6 一致。对于 `oid=10000 AND oid=10001` 和 `castsource IS NULL`，PostgreSQL 直接排除了所有行，本库仍保留目录扫描。计划格式、循环次数和简化条件的能力仍有差距。[查询示例](MANUAL.md#cast-plan-20261228) · [耗时对比](performance-report-2026-10-30.md#cast-plan-20261228)
+
 <a id="cast-catalog-20261228"></a>
 
 ## 2026-12-28 · 能查到哪些转换规则

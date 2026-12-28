@@ -6,11 +6,11 @@
 
 [功能清单](postgresql-18-gap-audit.md)按 273 项要求记录与 PostgreSQL 18 的差距。[支持范围](compatibility-contract.md)说明了可用的功能及限制。在项目根目录运行 `python3 scripts/check_gap_progress.py` 可以核对[清单数据](gap-progress.json)并查看各类项目的最新数量。
 
-[本轮测试](test-report.md#cast-catalog-20261228)使用版本 `87c9e9c5`。2,181 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、177 项部分实现、74 项待验证，没有暂停项。
+[本轮测试](test-report.md#cast-plan-20261228)使用版本 `9f493df8`。2,181 个注册程序和 512 条 PostgreSQL 18.6 对照 SQL 全部通过。273 项功能中有 22 项完成、177 项部分实现、74 项待验证，没有暂停项。
 
 ## 2026-12-28 · 查询内置转换规则
 
-`pg_catalog.pg_cast` 提供 PostgreSQL 18.6 初始目录的 235 行、6 列。已验证旧库升级、同名用户表、只读限制和崩溃恢复。自定义转换仍未接入。[查询示例](MANUAL.md#cast-catalog-20261228) · [支持范围](compatibility-contract.md#cast-catalog-20261228)
+`pg_catalog.pg_cast` 提供 PostgreSQL 18.6 初始目录的 235 行、6 列。已验证旧库升级、同名用户表、只读限制和崩溃恢复。现在可以[查看执行计划](MANUAL.md#cast-plan-20261228)，包括直接分组和通过视图分组的示例。自定义转换仍未接入。[查询示例](MANUAL.md#cast-catalog-20261228) · [支持范围](compatibility-contract.md#cast-catalog-20261228)
 
 ## 2026-12-28 · 查询中的类型转换
 

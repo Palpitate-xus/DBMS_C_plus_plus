@@ -281,6 +281,14 @@ SQL 中明确保存为 `RESTRICT` 的动作阻止父行删除或改键时返回 
 
 以上检查不保证在服务运行时从外部并发替换目录是安全的。数据库名称锁只在同一进程中协调操作。事务号分配另有跨进程文件锁。[验证范围](test-report.md#database-locks-20261226)
 
+<a id="cast-plan-20261228"></a>
+
+## 转换目录的执行计划
+
+`9f493df8` 支持对受测的 `pg_cast` 查询使用文本和 JSON 格式的 `EXPLAIN`。普通计划不生成这张目录的行，`ANALYZE` 会执行查询。已检查按编号查询、空结果、组合筛选、分组及经普通视图分组。`search_path` 选中同名用户表时仍按用户表规划。直接访问系统目录时可写全名 `pg_catalog.pg_cast`。
+
+`Catalog Scan` 的 `actualRows` 表示交给上层的行数。按编号等条件提前过滤后，剩余条件仍会检查。JSON 字段名沿用本库格式，`actualLoops` 统计请求下一行的次数，不能用 PostgreSQL 的循环次数解释。两种实现也可能选择不同的节点。[对照结果](test-report.md#cast-plan-20261228)
+
 <a id="cast-catalog-20261228"></a>
 
 ## 2026-12-28 · 内置类型转换目录

@@ -726,6 +726,31 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="cast-plan-20261228"></a>
+
+## 怎么看转换规则查了多少行
+
+下面的查询找出整数转大整数的规则。`EXPLAIN` 只看计划，加入 `ANALYZE` 会运行查询。`TIMING OFF` 关闭逐节点计时，仍然统计行数。
+
+```sql
+EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, FORMAT JSON)
+SELECT * FROM pg_catalog.pg_cast
+WHERE castsource=23 AND casttarget=20
+ORDER BY oid;
+```
+
+在返回的 JSON 里，`Catalog Scan` 节点的 `relation` 为 `pg_cast`。它先按 `castsource=23` 选出 22 行，之后的过滤只保留其中 1 行。看最外层节点的 `actualRows` 就能知道最后会返回多少行。若把 `AND` 换成 `OR`，目录会提供全部 235 行，结果有 41 行。
+
+只看分组计划时可以直接用文本格式。
+
+```sql
+EXPLAIN (COSTS OFF)
+SELECT castmethod, castcontext, count(*) FROM pg_catalog.pg_cast
+GROUP BY castmethod, castcontext ORDER BY castmethod, castcontext;
+```
+
+[查询转换规则](#cast-catalog-20261228) · [了解限制](compatibility-contract.md#cast-plan-20261228)
+
 <a id="cast-catalog-20261228"></a>
 
 ## 怎样查询两种类型之间的转换规则
