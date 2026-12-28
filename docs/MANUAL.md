@@ -726,6 +726,23 @@ DROP DATABASE db_demo_new;
 
 [目录和事务号文件的限制](compatibility-contract.md#database-locks-20261226)
 
+<a id="page-filter-20261228"></a>
+
+## 查看顺序扫描在复制前排除了多少行
+
+在无索引表上查少量记录，数据库仍可能需要检查每一行。对支持的条件，它可以直接在一页数据的副本上检查整数、空值或文本，只为需要继续处理的行构造完整记录。
+
+```sql
+CREATE TABLE delivery_demo (id integer, zone text, qty smallint);
+INSERT INTO delivery_demo VALUES (1, 'north', 4), (2, NULL, 3), (3, 'west', 1), (4, 'east', 2);
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)
+SELECT id FROM delivery_demo WHERE id>=3 ORDER BY qty,id;
+```
+
+去掉 `EXPLAIN` 一行会依次得到 3、4。这个新建小表的实测计划中，`TableScan` 的 `actual rows=4` 表示检查过 4 行，`filterPagesRead=1` 表示读过 1 个数据页，`pageRowsRejected=2` 表示有 2 行在复制成独立记录前被排除。`StoredFilter` 最后交给排序的有 2 行。
+
+这两个计数属于本库，仅在启用该路径并实际取页时显示。已在缓存中的数据页也会计数。遇到需要进一步读取的长文本时，可能还要在复制之后判断条件。[支持范围](compatibility-contract.md#page-filter-20261228) · [同机测量](performance-report-2026-10-30.md#page-filter-20261228)
+
 <a id="boolean-filter-20261228"></a>
 
 ## 同时按多列筛选和排序

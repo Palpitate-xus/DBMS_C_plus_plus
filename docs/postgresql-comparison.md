@@ -2,6 +2,14 @@
 
 > 历史基准原始数据不随 Git 仓库提供。本文中的 `benchmarks/` 路径仅指可能存在的本地可选证据；新克隆仓库没有这些文件，原始结果只能在另行取得数据后复核。文中的测试与性能摘要仍保留。
 
+<a id="page-filter-20261228"></a>
+
+## 2026-12-28 · 先判断一页中哪些行需要继续处理
+
+[PostgreSQL 18 的堆表扫描实现](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/access/heap/heapam.c)在按页扫描时先记录可见元组的位置，再按这些位置取行。[SQLite 的 DeferredSeek](https://www.sqlite.org/opcode.html#DeferredSeek)可以推迟从索引定位表记录，直到真正需要读取该记录。[DuckDB 的执行格式](https://duckdb.org/docs/2.0/internals/vector)允许用位置数组选取已有数据中的一部分值。
+
+本库的 `ecdb9a4e` 沿用现有事务可见性判断，在页副本上检查普通表的部分条件。这样可以减少给不匹配的记录分配字符串和构造空值位图的次数。按页筛选仍是行式存储，通常仍需检查整张表。查询计划新增的页数与拒绝行数是本库自己的统计。[用法](MANUAL.md#page-filter-20261228) · [性能对照](performance-report-2026-10-30.md#page-filter-20261228)
+
 <a id="boolean-filter-20261228"></a>
 
 ## 2026-12-28 · 减少排序前需要处理的行
