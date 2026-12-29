@@ -13,6 +13,7 @@
 #include "expression/RecordFieldUpdate.h"
 #include "expression/ArrayUpdate.h"
 #include "expression/PlannedArrayConstant.h"
+#include "expression/ArrayPushType.h"
 #include "network/SimpleQueryResultScope.h"
 #include "expression/NamedRecordInput.h"
 #include "expression/StoredRecordValue.h"
@@ -1665,8 +1666,23 @@ void PreparedQueryExecution::prepareExpression(Expr* expression) {
         const auto* cast = dynamic_cast<const CastExpr*>(root.get());
         const Expr* operand = cast ? cast->operand.get() :
             binary && binary->op == "::" ? binary->left.get() : root.get();
-        if ((!binary || !binary->arrayConcat) && !dynamic_cast<const ArrayExpr*>(operand)) return;
-        if (!constantArrayInput(root.get())) return;
+        if (const auto* call = dynamic_cast<const FunctionCallExpr*>(root.get())) {
+            // A dimension mismatch between constant arguments is a planning
+            // error. Never execute a same-named routine or a dynamic argument
+            // while the simple query is preparing its row description.
+            CatalogManager::QualifiedName name;
+            if (!CatalogManager::parseQualifiedName(call->funcName, name, true) ||
+                !array_push_type_detail::combinesArrays(name.name) || call->args.size() != 2 ||
+                !call->namedArgs.empty() || call->hasOver || call->setReturning || call->distinct ||
+                call->filter || !call->orderBy.empty() || !call->aggregateOrderKeys.empty() ||
+                !constantArrayInput(call->args[0].get()) || !constantArrayInput(call->args[1].get()) ||
+                !evaluator_.hasScalarFunction(call, engine_) ||
+                evaluator_.scalarFunctionIdentity(call, engine_).rfind("builtin", 0) != 0 ||
+                evaluator_.scalarFunctionVolatility(call, engine_) != 'i') return;
+        } else {
+            if ((!binary || !binary->arrayConcat) && !dynamic_cast<const ArrayExpr*>(operand)) return;
+            if (!constantArrayInput(root.get())) return;
+        }
         auto result = std::make_unique<PlannedArrayConstant>(evaluator_.eval(root.get(), RowContext{}));
         result->sourceBegin = root->sourceBegin;
         result->sourceEnd = root->sourceEnd;

@@ -4,21 +4,38 @@
 
 namespace dbms::array_push_type_detail {
 
-// anycompatiblearray/anycompatible select one common element in actual SQL
-// argument order. An UNKNOWN array input contributes no known element; a
-// typed empty or NULL array still contributes its genuine declaration.
-inline std::string element(bool prepend,const std::string& leftRaw,const std::string& rightRaw) {
-    const auto normalize=[](const std::string& raw) {
-        const auto type=common_type_detail::canonical(raw);
-        // The legacy public native literal adapter spells its untyped SQL
-        // NULL declaration "null"; this is metadata, never a value probe.
-        return type=="null"?std::string("unknown"):type;
+inline bool combinesArrays(const std::string& name) {
+    return name == "array_cat" || name == "array_append" || name == "array_prepend";
+}
+
+// anycompatiblearray arguments contribute their element type, even for
+// an empty array or a typed NULL. Preserve SQL argument order for ties.
+inline std::string commonElement(const std::string& name, std::string left, std::string right) {
+    const auto operand = [](std::string type, bool array) {
+        type = common_type_detail::canonical(type);
+        if (type == "unknown" || type == "null") return std::string("unknown");
+        if (array) {
+            if (!common_type_detail::array(type))
+                throw DbError("42883", "array function requires an array argument");
+            type.resize(type.size()-2);
+        }
+        return type;
     };
-    auto left=normalize(leftRaw),right=normalize(rightRaw);
-    auto& array=prepend?right:left;
-    if(common_type_detail::array(array))array.resize(array.size()-2);
-    else if(array!="unknown")throw DbError("42883","array push requires an array argument");
-    return selectCommonType({left,right},"anycompatible");
+    left = operand(std::move(left), name != "array_prepend");
+    right = operand(std::move(right), name != "array_append");
+    if (common_type_detail::array(left) || common_type_detail::array(right)) {
+        if (left == "unknown" || right == "unknown")
+            throw DbError("42704", "could not find array type for data type " +
+                (left == "unknown" ? right : left));
+        throw DbError("42883", "array argument cannot be used as an array element");
+    }
+    try {
+        return selectCommonType({left,right},"anycompatible");
+    } catch (const DbError& error) {
+        if (error.sqlState() == "42804" || error.sqlState() == "42846")
+            throw DbError("42883", "array function arguments have no common element type");
+        throw;
+    }
 }
 
 // These are unconstrained resolved codec declarations, not explicit SQL

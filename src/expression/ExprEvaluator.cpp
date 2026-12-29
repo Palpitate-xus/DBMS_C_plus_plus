@@ -7711,9 +7711,17 @@ bool isArraySearchScalarName(const std::string& name) {
 struct DeclaredArrayPushScalarFunction {
     bool prepend;
     ExprValue operator()(const std::vector<ExprValue>& args) const {
-        if(args.size()<2)return ExprValue("ARRAY","",true);
+        if (args.size() != 2) throw DbError("42883", "array insertion requires two arguments");
         const auto& array=args[prepend?1:0];
         return compound_value_detail::pushed(array,args[prepend?0:1],prepend,array.typeName);
+    }
+};
+struct DeclaredArrayCatScalarFunction {
+    ExprValue operator()(const std::vector<ExprValue>& args) const {
+        if (args.size() != 2) throw DbError("42883", "array_cat requires two arguments");
+        if (args[0].isNull) return asBaseArray(args[1]);
+        if (args[1].isNull) return asBaseArray(args[0]);
+        return asBaseArray(compound_value_detail::concatenated(args[0],args[1],args[0].typeName));
     }
 };
 struct DeclaredArraySearchScalarFunction {
@@ -8284,6 +8292,9 @@ bool ownsScalarSignatures(const std::string& name,const ScalarFunction* callback
         return callback && callback->target<SqlIndexDefinitionFunction>();
     if(isCoreOverloadedScalarName(name))
         return callback && callback->target<DeclaredCoreScalarFunction>();
+    if (name == "array_cat") return callback && callback->target<DeclaredArrayCatScalarFunction>();
+    if (name == "array_append" || name == "array_prepend")
+        return callback && callback->target<DeclaredArrayPushScalarFunction>();
     if(isArraySearchScalarName(name))
         return callback && callback->target<DeclaredArraySearchScalarFunction>();
     if(name=="array_fill")
@@ -8521,6 +8532,12 @@ const std::vector<ScalarSignature>& scalarSignatures(const std::string& name) {
     if(name=="replace" || name=="translate"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text","text","text"},"text"}}; return *value; }
     if(isTrimScalarName(name)){ static const auto* const value = new const std::vector<ScalarSignature>{{{"text"},"text"},{{"text","text"},"text"},
         {{"bytea","bytea"},"bytea"}}; return *value; }
+    if (array_push_type_detail::combinesArrays(name)) {
+        static const auto* const append = new const std::vector<ScalarSignature>{{{"anycompatiblearray","anycompatible"},{}}};
+        static const auto* const prepend = new const std::vector<ScalarSignature>{{{"anycompatible","anycompatiblearray"},{}}};
+        static const auto* const cat = new const std::vector<ScalarSignature>{{{"anycompatiblearray","anycompatiblearray"},{}}};
+        return name == "array_cat" ? *cat : name == "array_append" ? *append : *prepend;
+    }
     if(name=="array_positions"){ static const auto* const value = new const std::vector<ScalarSignature>{{{"anycompatiblearray","anycompatible"},"integer[]"}}; return *value; }
     if(name=="array_position"){ static const auto* const value = new const std::vector<ScalarSignature>{
         {{"anycompatiblearray","anycompatible"},"integer"},
@@ -8615,6 +8632,19 @@ bool legacyNativeTextArray(const FunctionCallExpr* call) {
     // is not a parsed SQL TEXT argument, quoted SQL literal or runtime row.
     return scalarSignatureInputType(first->typeName)=="text" && !value.empty() &&
         (value.front()=='{' || value.front()=='[');
+}
+
+std::vector<ScalarSignature> arrayCombinationSignatures(const std::string& name,
+        const std::vector<std::string>& inputs) {
+    if (inputs.size() != 2) return {};
+    try {
+        const auto element = array_push_type_detail::commonElement(name,inputs[0],inputs[1]);
+        const auto array = element+"[]";
+        return {{{name=="array_prepend" ? element : array, name=="array_append" ? element : array},array}};
+    } catch (const DbError& error) {
+        if (error.sqlState() == "42883") return {};
+        throw;
+    }
 }
 
 std::vector<ScalarSignature> arraySearchSignatures(const std::string& name,
@@ -8836,11 +8866,13 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
     };
     for(const auto& ns:path) {
         if(ns=="pg_catalog") {
-            const auto dynamicSignatures=isArraySearchScalarName(name)?arraySearchSignatures(name,inputs,call):std::vector<ScalarSignature>{};
-            const auto& signatures=isArraySearchScalarName(name)?dynamicSignatures:scalarSignatures(name);
+            const bool combine = array_push_type_detail::combinesArrays(name);
+            const auto dynamicSignatures = combine ? arrayCombinationSignatures(name,inputs) :
+                isArraySearchScalarName(name) ? arraySearchSignatures(name,inputs,call) : std::vector<ScalarSignature>{};
+            const auto& signatures = (combine || isArraySearchScalarName(name)) ? dynamicSignatures : scalarSignatures(name);
             for(const auto& signature:signatures) {
                 ResolvedScalarFunction candidate;candidate.found=true;candidate.name=name;candidate.schema=ns;
-                candidate.polymorphic=isArraySearchScalarName(name) || name=="array_fill" || name=="array_sort";
+                candidate.polymorphic=combine || isArraySearchScalarName(name) || name=="array_fill" || name=="array_sort";
                 candidate.inputs=signature.inputs;candidate.output=signature.output;
                 candidate.declaredVolatility=signature.volatility;
                 if (name=="array_sort" && !inputs.empty() &&
@@ -8909,7 +8941,8 @@ ResolvedScalarFunction resolveTypedScalar(const std::string& name,
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const auto& candidate){return score(candidate)!=best;}),candidates.end());
     };
     const auto placeholder=[](const auto& candidate,size_t index) {
-        return candidate.polymorphic && index < (isArraySearchScalarName(candidate.name) ? 2U : 1U);
+        return candidate.polymorphic && index < ((isArraySearchScalarName(candidate.name) ||
+            array_push_type_detail::combinesArrays(candidate.name)) ? 2U : 1U);
     };
     const auto inputCategory=[&](const auto& candidate,size_t index) {
         // The inferred TEXT/element type is a coercion target, not the
@@ -9608,6 +9641,8 @@ std::string scalarIdentity(ResolvedScalarFunction resolved, const FunctionCallEx
                        !callback->second.target<DeclaredStringToArrayScalarFunction>()) ||
                       (resolved.name=="width_bucket" &&
                        !callback->second.target<DeclaredWidthBucketScalarFunction>()) ||
+                      (array_push_type_detail::combinesArrays(resolved.name) &&
+                       !ownsScalarSignatures(resolved.name, &callback->second)) ||
                       (isArraySearchScalarName(resolved.name) &&
                        !callback->second.target<DeclaredArraySearchScalarFunction>()) ||
                       (resolved.name=="array_fill" &&
@@ -9948,10 +9983,11 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
     // Raw evaluation can bypass the binder. Quoted catalog identifiers
     // must resolve with their exact case, just as in resolveScalarFunction.
     if (!name.empty() && name.front() == '"' &&
-        (e->schema.empty() || e->schema == "pg_catalog")) {
+        (e->schema.empty() || e->schema == "pg_catalog" || e->schema == "\"pg_catalog\"")) {
         CatalogManager::QualifiedName identifier;
         if (CatalogManager::parseQualifiedName(e->funcName, identifier, true) &&
-            identifier.schema.empty() && isTrimScalarName(identifier.name))
+            identifier.schema.empty() && (isTrimScalarName(identifier.name) ||
+                array_push_type_detail::combinesArrays(identifier.name)))
             name = identifier.name;
     }
     const auto callback=functionRegistry().find(name);
@@ -10088,13 +10124,15 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
     // runs. A brace-looking text value cannot supply an array declaration.
     const auto declaredResult = useBoundResult ? e->resolvedResultType
         : arrayExpressionType(e, ctx, currentDB_, this);
-    const auto* arrayPush=callback==functionRegistry().end()?nullptr:
-        callback->second.target<DeclaredArrayPushScalarFunction>();
-    std::optional<std::string> pushElement;
-    if(arrayPush && e->args.size()==2 && e->namedArgs.empty())
-        pushElement=array_push_type_detail::element(arrayPush->prepend,
+    std::optional<std::string> combinationElement;
+    if (array_push_type_detail::combinesArrays(name) && callback != functionRegistry().end() &&
+        ownsScalarSignatures(name, &callback->second)) {
+        if (e->args.size() != 2 || !e->namedArgs.empty())
+            throw DbError("42883", "function does not exist: " + name);
+        combinationElement = array_push_type_detail::commonElement(name,
             arrayExpressionType(e->args[0].get(),ctx,currentDB_,this,true),
             arrayExpressionType(e->args[1].get(),ctx,currentDB_,this,true));
+    }
     // The chosen datum must have the query's declared common type, not the
     // narrower type of the selected arm. Reuse the real implicit cast path
     // with a runtime cell: this preserves NULL/physical metadata and avoids
@@ -10279,9 +10317,9 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         // effects, while still evaluating every demanded argument.
         if (name=="greatest" || name=="least")
             value=commonResultValue(std::move(value));
-        if(pushElement) {
-            const bool arrayArgument=args.size()==(arrayPush->prepend?1U:0U);
-            const auto target=*pushElement+(arrayArgument?"[]":"");
+        if (combinationElement) {
+            const bool arrayArgument = args.empty() ? name != "array_prepend" : name != "array_append";
+            const auto target = *combinationElement + (arrayArgument ? "[]" : "");
             // Convert this already evaluated argument before demanding the
             // next, like a genuine implicit FuncExpr argument coercion. No
             // fabricated parameter, expression, source or caller frame.
@@ -10298,7 +10336,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
     const auto invocationCallback=updated==functions_.end()?callback:&*updated;
     if(invocationCallback!=functionRegistry().end() && !invocationCallback->second.target<BoundScalarRoutine>() &&
        !(name == "extract" && legacyNativeExtractText(*e)) &&
-       !scalarSignatures(name).empty() && ownsScalarSignatures(name,&invocationCallback->second)) {
+       !combinationElement && !scalarSignatures(name).empty() && ownsScalarSignatures(name,&invocationCallback->second)) {
         auto* owner=sqlValueEngine_?sqlValueEngine_:&g_engine;
         std::vector<std::string> inputs;
         for (size_t i = 0; i < argumentCount; ++i)
@@ -10545,7 +10583,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             compound_value_detail::owningElements(result)) ||
             it->second.target<DeclaredArraySortScalarFunction>()) &&
             common_type_detail::canonical(result.typeName) == common_type_detail::canonical(declaredResult);
-        if(!pushElement && !typedArray && array_detail::isArray(declaredResult))
+        if(!combinationElement && !typedArray && array_detail::isArray(declaredResult))
             result=implicitRuntimeValue(*this,std::move(result),declaredResult);
         if (isCollatableExprType(result.typeName))
             result.collation = mergeExplicitCollations(
@@ -16183,10 +16221,7 @@ void ExprEvaluator::registerStatelessBuiltins() {
     // array_prepend(elem, arr) retains each actual owning element.
     functions_["array_prepend"] = DeclaredArrayPushScalarFunction{true};
     // array_cat follows actual dimensions and row-major datums, not display.
-    functions_["array_cat"] = [](const std::vector<ExprValue>& a) {
-        if(a.size()<2 || (a[0].isNull && a[1].isNull))return ExprValue("ARRAY","",true);
-        return asBaseArray(compound_value_detail::concatenated(a[0],a[1],"ARRAY"));
-    };
+    functions_["array_cat"] = DeclaredArrayCatScalarFunction{};
     // array_position(arr, elem) — 1-based index of first matching element, NULL if absent
     // array_dims(arr) — dimensions as PG text, e.g. [1:3].
     functions_["array_dims"] = [](const std::vector<ExprValue>& a) {
@@ -17576,6 +17611,9 @@ void ExprEvaluator::registerStatelessBuiltins() {
     volatility_["initcap"] = 'i';
     volatility_["translate"] = 'i';
     volatility_["split_part"] = 'i';
+    volatility_["array_append"] = 'i';
+    volatility_["array_prepend"] = 'i';
+    volatility_["array_cat"] = 'i';
     volatility_["array_position"] = 'i';
     volatility_["array_positions"] = 'i';
     volatility_["lower"] = 'i';

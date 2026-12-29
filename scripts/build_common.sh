@@ -167,6 +167,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/cast_declaration_modifier_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/bit_common_type_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/bit_array_cast_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/array_function_common_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/values_bit_result_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/values_declaration_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/values_character_result_protocol_e2e_test.py)

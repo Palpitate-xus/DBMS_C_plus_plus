@@ -605,15 +605,12 @@ std::string inferAstResultType(
         if (name == "now" || name == "current_timestamp") return "timestamptz";
         if (name == "string_to_array" || name == "regexp_split_to_array" ||
             name == "regexp_matches") return "text[]";
-        if ((name=="array_append" || name=="array_prepend") && call->args.size()==2 && call->namedArgs.empty())
-            return array_push_type_detail::element(name=="array_prepend",argType(0),argType(1))+"[]";
-        if (name == "array_append" || name == "array_prepend" ||
-            name == "array_remove" || name == "array_replace")
-            return name == "array_prepend" ? argType(1) : argType(0);
-        if(name=="array_cat"){
-            const auto binding=ExprHelper::resolveArrayConcatTypes(argType(0),argType(1));
-            return binding ? binding->elementType+"[]" : "text[]";
+        if (array_push_type_detail::combinesArrays(name)) {
+            if (call->args.size()!=2 || !call->namedArgs.empty())
+                throw DbError("42883","function does not exist: "+name);
+            return array_push_type_detail::commonElement(name,argType(0),argType(1))+"[]";
         }
+        if (name == "array_remove" || name == "array_replace") return argType(0);
         if(name=="json_array_length" || name=="jsonb_array_length")return "integer";
         if(name=="array_position" || name=="array_length" || name=="array_upper" ||
             name=="array_lower" || name=="array_ndims" || name=="cardinality")return "integer";

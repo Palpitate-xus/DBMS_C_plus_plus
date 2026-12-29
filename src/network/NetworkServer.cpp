@@ -6378,7 +6378,8 @@ struct ProtocolProjectionCosts {
 // bound callback identity and overload volatility before evaluating any row.
 static std::string protocolProjectionCall(const FunctionCallExpr& call) {
     static const std::set<std::string> candidates{
-        "abs","gcd","lcm","sqrt","factorial","extract","date_part","coalesce"};
+        "abs","gcd","lcm","sqrt","factorial","extract","date_part","coalesce",
+        "array_cat","array_append","array_prepend"};
     CatalogManager::QualifiedName name;
     if (!CatalogManager::parseQualifiedName(call.funcName, name, true) || !candidates.count(name.name)) return {};
     return name.name;

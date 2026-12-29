@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real array builtin common argument/result types; actual PG18.6 frozen1265 with original965 exact prefix."""
+"""Check array argument types, result values and wire messages against PostgreSQL 18.6."""
 from compat.numeric_type_review import Review
 from pathlib import Path
 import json
