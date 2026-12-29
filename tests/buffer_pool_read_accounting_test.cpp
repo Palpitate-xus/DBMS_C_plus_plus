@@ -1,5 +1,6 @@
 // test_sources: src/storage/BufferPool.cpp src/storage/PageCrypto.cpp
 // Count actual page-load attempts, not slow-path admission or sidecar IO.
+#include "test_nothrow_allocations.h"
 #include "storage/BufferPool.h"
 #include <cerrno>
 #include <cstdlib>

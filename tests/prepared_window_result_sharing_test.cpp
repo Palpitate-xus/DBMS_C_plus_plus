@@ -1,3 +1,4 @@
+#include "test_nothrow_allocations.h"
 #include "executor/ExecutionPlan.h"
 #include "commands/DdlExecutor.h"
 #include "catalog/CatalogService.h"

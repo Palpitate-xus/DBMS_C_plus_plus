@@ -1,4 +1,5 @@
 // test_sources: src/storage/FreeSpaceMap.cpp src/storage/VisibilityMap.cpp
+#include "test_nothrow_allocations.h"
 #include "storage/FreeSpaceMap.h"
 #include "storage/VisibilityMap.h"
 

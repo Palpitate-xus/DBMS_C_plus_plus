@@ -1,5 +1,6 @@
 // test_sources: src/storage/CommitLog.cpp
 // Exhaust registration allocations without injecting the separate flush phase.
+#include "test_nothrow_allocations.h"
 #include "storage/CommitLog.h"
 #include <algorithm>
 #include <array>

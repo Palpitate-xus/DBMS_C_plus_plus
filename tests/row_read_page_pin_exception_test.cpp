@@ -1,5 +1,6 @@
 // Run only in an isolated CWD: test_stubs.cpp constructs a global engine
 // before main, and that constructor may inspect or recover databases there.
+#include "test_nothrow_allocations.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
 #include "commands/HeapScanBatch.h"

@@ -1,3 +1,4 @@
+#include "test_nothrow_allocations.h"
 #include "catalog/type_registry.h"
 #include "commands/TableManage.h"
 #include "expression/ExprEvaluator.h"

@@ -1,5 +1,6 @@
 // test_sources: src/storage/BufferPool.cpp src/storage/PageCrypto.cpp
 // Controlled load-generation handoff and expired registration cancellation.
+#include "test_nothrow_allocations.h"
 #include "storage/BufferPool.h"
 
 #include <atomic>

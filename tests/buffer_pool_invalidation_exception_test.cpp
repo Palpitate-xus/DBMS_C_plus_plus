@@ -1,5 +1,6 @@
 // test_sources: src/storage/BufferPool.cpp src/storage/PageCrypto.cpp
 // Exhaust the allocations actually observed during pinned-page invalidation.
+#include "test_nothrow_allocations.h"
 #include "storage/BufferPool.h"
 
 #include <cstdlib>

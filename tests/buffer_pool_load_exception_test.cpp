@@ -1,5 +1,6 @@
 // test_sources: src/storage/BufferPool.cpp src/storage/PageCrypto.cpp
 // Exhaust every observed cold-load allocation, plus callback/IO exceptions.
+#include "test_nothrow_allocations.h"
 #include "storage/BufferPool.h"
 #include "common/DbError.h"
 #include <cerrno>
