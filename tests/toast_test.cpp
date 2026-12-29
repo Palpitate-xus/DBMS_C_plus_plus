@@ -11,6 +11,7 @@
 #include "ExecutionPlan.h"
 #include <atomic>
 #include <cctype>
+#include <csignal>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -23,6 +24,7 @@
 #include <vector>
 
 dbms::Config g_config;
+extern dbms::StorageEngine g_engine;
 
 using namespace dbms;
 
@@ -40,7 +42,25 @@ static std::string makeIncompressiblePayload(size_t size, uint32_t seed) {
     return value;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string crashDb = "toast_commit_crash_db";
+    const std::string crashPayload =
+        makeIncompressiblePayload(10000, 0x31415926u);
+    if (argc == 2 && std::string(argv[1]) == "--commit-toast") {
+        auto& child = g_engine;
+        child.setBackgroundIntervals(60000, 60000);
+        if (child.beginTransaction(crashDb) != DBStatus::OK) ::_exit(2);
+        if (child.insert(crashDb, "committed_toast",
+                         {{"id", "1"}, {"payload", crashPayload}}) !=
+            DBStatus::OK) {
+            ::_exit(3);
+        }
+        if (child.commitTransaction() != DBStatus::OK) ::_exit(4);
+        ::raise(SIGKILL);
+        ::_exit(5);
+    }
+    if (argc != 1) return 1;
+
     std::string dbname = "toast_db";
     std::filesystem::remove_all(dbname);
     std::filesystem::remove_all(dbname + ".txn_backup");
@@ -57,11 +77,8 @@ int main() {
     // COMMIT must make external values durable itself.  In particular, a
     // successful transaction cannot rely on the background writer or the
     // StorageEngine destructor to publish the TOAST heap: kill -9 skips both.
-    const std::string crashDb = "toast_commit_crash_db";
     std::filesystem::remove_all(crashDb);
     std::filesystem::remove_all(crashDb + ".txn_backup");
-    const std::string crashPayload =
-        makeIncompressiblePayload(10000, 0x31415926u);
     {
         StorageEngine setup;
         setup.setBackgroundIntervals(60000, 60000);
@@ -76,20 +93,12 @@ int main() {
     const pid_t crashChild = ::fork();
     assert(crashChild >= 0);
     if (crashChild == 0) {
-        StorageEngine child;
-        child.setBackgroundIntervals(60000, 60000);
-        if (child.beginTransaction(crashDb) != DBStatus::OK) ::_exit(2);
-        if (child.insert(crashDb, "committed_toast",
-                         {{"id", "1"}, {"payload", crashPayload}}) !=
-            DBStatus::OK) {
-            ::_exit(3);
-        }
-        if (child.commitTransaction() != DBStatus::OK) ::_exit(4);
-        ::_exit(0);
+        ::execl(argv[0], argv[0], "--commit-toast", static_cast<char*>(nullptr));
+        ::_exit(127);
     }
     int crashStatus = 0;
     assert(::waitpid(crashChild, &crashStatus, 0) == crashChild);
-    assert(WIFEXITED(crashStatus) && WEXITSTATUS(crashStatus) == 0);
+    assert(WIFSIGNALED(crashStatus) && WTERMSIG(crashStatus) == SIGKILL);
     {
         StorageEngine recovered;
         recovered.setBackgroundIntervals(60000, 60000);
