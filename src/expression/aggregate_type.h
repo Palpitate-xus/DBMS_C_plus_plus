@@ -1,6 +1,7 @@
 #pragma once
 
 #include "expression/BitwiseOperator.h"
+#include "expression/QueryFunctionType.h"
 
 #include "catalog/catalog.h"
 #include "catalog/type_registry.h"
@@ -89,18 +90,23 @@ private:
     std::map<std::string, std::string> types_, collations_;
 };
 
+inline bool statistical(const std::string& name) {
+    return query_function::aggregate(name) == query_function::Aggregate::Numeric;
+}
+
 inline bool basicAggregate(const std::string& name) {
     for (const auto* builtin : {"count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every"})
         if (name == builtin) return true;
-    return bitwise::aggregateOperator(name) != nullptr;
+    return bitwise::aggregateOperator(name) != nullptr || statistical(name);
 }
 
-inline std::string builtinName(const FunctionCallExpr* call) {
+inline std::string builtinName(const FunctionCallExpr* call, bool includeCollections = false) {
     if (!call || call->hasOver || call->setReturning) return {};
     CatalogManager::QualifiedName name;
     const auto spelling = call->schema.empty() ? call->funcName : call->schema + "." + call->funcName;
     if (!CatalogManager::parseQualifiedName(spelling, name, true) ||
         (!name.schema.empty() && name.schema != "pg_catalog")) return {};
+    if (includeCollections && (name.name == "string_agg" || name.name == "array_agg")) return name.name;
     return basicAggregate(name.name) ? name.name : std::string{};
 }
 
@@ -114,6 +120,12 @@ inline std::string resultType(const FunctionCallExpr* call, const std::string& n
         throw DbError("42883", "aggregate function has no matching star signature");
     const auto type = ExprHelper::canonicalResultTypeName(input);
     if (name == "count") return "bigint";
+    if (statistical(name)) {
+        if (type == "unknown") throw DbError("42725", "aggregate function is not unique");
+        if (!query_function::numericInput(type))
+            throw DbError("42883", "statistical aggregate requires a numeric argument");
+        return type == "real" || type == "double precision" ? "double precision" : "numeric";
+    }
     if (bitwise::aggregateOperator(name)) {
         if (bitwise::width(type)) return type;
         if (bitwise::bitString(type)) return "bit";

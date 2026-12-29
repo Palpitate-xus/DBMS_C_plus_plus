@@ -1526,7 +1526,7 @@ QueryColumnBinding PreparedQueryExecution::registerWindowInputColumn(
             if (call->hasOver && !includeWindowArguments) return false;
             // The real aggregate operator already owns its argument demand.
             // It is not a projection/window-input occurrence.
-            if (!call->hasOver && !aggregate_type_detail::builtinName(call).empty() &&
+            if (!call->hasOver && !aggregate_type_detail::builtinName(call, true).empty() &&
                 !evaluator_.hasScalarFunction(call, engine_)) return false;
             for (const auto& argument : call->args) if (contains(argument.get())) return true;
             for (const auto& argument : call->namedArgs) if (contains(argument.value.get())) return true;

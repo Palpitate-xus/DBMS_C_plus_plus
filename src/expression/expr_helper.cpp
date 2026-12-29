@@ -1698,7 +1698,7 @@ std::string ExprHelper::preparedSortExpressionIdentity(
                     if (call->schema.empty() && toLower(call->funcName) == "grouping") routine = "sql-grouping-mask";
                     else if(parsedWindowSyntax)routine="parsed-function"+field(name.schema)+field(name.name);
                     else if (evaluator.hasScalarFunction(call, functionEngine)) routine = evaluator.scalarFunctionIdentity(call, functionEngine);
-                    else if (!aggregate_type_detail::builtinName(call).empty())
+                    else if (!aggregate_type_detail::builtinName(call, true).empty())
                         routine = "builtin-aggregate" + field(name.name);
                     else throw DbError("0A000", "SQL child identity requires resolved function metadata");
                     std::string key = "function" + field(routine) + field(call->distinct ? "distinct" : "all") +
@@ -1940,7 +1940,7 @@ std::string ExprHelper::preparedSortExpressionIdentity(
             }
             if (!node->preparedSubquery) {
                 const auto* call = dynamic_cast<const FunctionCallExpr*>(node);
-                const auto name = aggregate_type_detail::builtinName(call);
+                const auto name = aggregate_type_detail::builtinName(call, true);
                 ExprEvaluator evaluator; evaluator.setCurrentDB(currentDB);
                 if (name.empty() || evaluator.hasScalarFunction(call, functionEngine)) return {};
                 if (!call->orderBy.empty())

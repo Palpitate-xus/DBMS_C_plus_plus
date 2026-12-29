@@ -194,6 +194,21 @@ inline bool groupingRequiresBinding(const SelectStmt& select) {
 
 inline bool usesComposedGroupingInBody(const SelectStmt* select, bool derived = false) {
     if (groupingRequiresBinding(*select)) return true;
+    // A statistical aggregate needs a typed transition for both integral
+    // and floating inputs, including an ungrouped single result row.
+    const auto needsTypedAggregate = [](const Expr* expr) {
+        return groupingExpressionContains(expr, [](const Expr& value) {
+            const auto* call = dynamic_cast<const FunctionCallExpr*>(&value);
+            const auto name = aggregate_type_detail::builtinName(call);
+            return aggregate_type_detail::statistical(name) ||
+                ((name == "sum" || name == "avg") && call->distinct);
+        });
+    };
+    if (needsTypedAggregate(select->having.get()) ||
+        std::any_of(select->selectList.begin(), select->selectList.end(),
+            [&](const auto& item) { return needsTypedAggregate(item.expr.get()); }) ||
+        std::any_of(select->orderBy.begin(), select->orderBy.end(),
+            [&](const auto& item) { return needsTypedAggregate(item.expr.get()); })) return true;
     // Even an unused WINDOW declaration can introduce a regular aggregate.
     // Its terms must be bound by the same owner as the SELECT and HAVING.
     if (!select->windowDefs.empty()) return true;

@@ -45,6 +45,7 @@
 #include "storage/VariableRow.h"
 #include "executor/WindowKernel.h"
 #include "executor/WindowAggregateState.h"
+#include "executor/StatisticalAggregate.h"
 #include "commands/StoredRowNull.h"
 #include "commands/HeapScanBatch.h"
 #include "storage/HeapTupleHeader.h"
@@ -371,8 +372,11 @@ struct PreparedSelectState {
         FunctionCallExpr* call;
         std::string name, argumentType, resultType;
         QueryColumnBinding column;
-        // noTarget means a new producer; noTarget-1 reuses the argument;
-        // another index reuses an earlier analyzed equivalent ORDER key.
+        // noTarget means a new producer. The next two sentinels reuse
+        // the value or the delimiter of STRING_AGG respectively.
+        static constexpr size_t valueKey = std::numeric_limits<size_t>::max() - 1;
+        static constexpr size_t delimiterKey = std::numeric_limits<size_t>::max() - 2;
+        // Other indices reuse a previous equivalent ORDER key.
         std::vector<size_t> keyOwners;
         std::optional<QueryComparisonBinding> enumOrder;
     };
@@ -483,7 +487,7 @@ struct PreparedSelectState {
             // Aggregate inputs run below WindowInput and keep their existing
             // producer. Upper scalar subexpressions may reference real keys.
             if(auto* call=dynamic_cast<FunctionCallExpr*>(expression);
-                call && !call->hasOver && !aggregate_type_detail::builtinName(call).empty())return;
+                call && !call->hasOver && !aggregate_type_detail::builtinName(call, true).empty())return;
             if(!dynamic_cast<ColumnRefExpr*>(expression) && !dynamic_cast<LiteralExpr*>(expression) &&
                 !dynamic_cast<ParameterExpr*>(expression)) {
                 const auto id=windowInputIdentity(expression);
@@ -808,9 +812,11 @@ struct PreparedSelectState {
         }
         for (auto& aggregate : aggregates) {
             aggregate.column = execution->registerAggregateColumn(aggregate.call, aggregate.resultType);
-            const auto* literal = dynamic_cast<const LiteralExpr*>(aggregate.call->args.front().get());
-            if (!literal || literal->value != "*")
-                execution->prepareExpression(aggregate.call->args.front().get());
+            for (const auto& argument : aggregate.call->args) {
+                const auto* literal = dynamic_cast<const LiteralExpr*>(argument.get());
+                if (!literal || literal->value != "*")
+                    execution->prepareExpression(argument.get());
+            }
             execution->prepareExpression(aggregate.call->filter.get());
             for (const auto& key : aggregate.call->aggregateOrderKeys)
                 execution->prepareExpression(key.expr.get());
@@ -883,16 +889,15 @@ struct PreparedSelectState {
         if (planRootConstants && !executionProvider && statement == query->ast.get() &&
             dbms::SimpleQueryResultScope::active()) {
             for (const auto& aggregate : aggregates) {
-                const auto* argument = aggregate.call->args.front().get();
-                const auto* star = dynamic_cast<const LiteralExpr*>(argument);
-                const bool planArgument = (!star || star->value != "*") &&
-                    !dynamic_cast<const ColumnRefExpr*>(argument);
                 if (!aggregate.call->aggregateOrderKeys.empty() ||
-                    (!planArgument && !aggregate.call->filter)) continue;
-                if (!execution->aggregateColumnDemanded(aggregate.call)) continue;
+                    !execution->aggregateColumnDemanded(aggregate.call)) continue;
                 // The root expression now reads a result slot. Its separate
                 // aggregate inputs must finish planning before delivery starts.
-                if (planArgument) execution->planExpressionConstants(aggregate.call->args.front().get());
+                for (const auto& argument : aggregate.call->args) {
+                    const auto* star = dynamic_cast<const LiteralExpr*>(argument.get());
+                    if ((!star || star->value != "*") && !dynamic_cast<const ColumnRefExpr*>(argument.get()))
+                        execution->planExpressionConstants(argument.get());
+                }
                 execution->planExpressionConstants(aggregate.call->filter.get());
             }
         }
@@ -1523,7 +1528,13 @@ static void incrementAggregateCount(int64_t& count) {
 class PreparedAggregateOp final : public Operator {
     OpPtr child_;
     std::shared_ptr<PreparedSelectState> state_;
-    struct Entry { ExprValue value; std::vector<ExprValue> keys; };
+    struct Entry {
+        ExprValue value;
+        // STRING_AGG stores its per-row delimiter after the ORDER keys.
+        // The same vector owns all retained auxiliary values for accounting.
+        std::vector<ExprValue> keys;
+        const ExprValue& delimiter() const { return keys.back(); }
+    };
     enum class Kind { Buffered, Count, Sum, Mean, Minimum, Maximum, Bits, All, Any,
                       NumericSum, NumericMean, NumericCount };
     static bool numericKind(Kind kind) {
@@ -1781,7 +1792,31 @@ class PreparedAggregateOp final : public Operator {
             return ExprValue(aggregate.resultType, aggregate.enumOrder->enumLabels.at(*accumulator.selectedRank));
         }
         auto& inputs = accumulator.inputs;
-        if (!aggregate.call->aggregateOrderKeys.empty()) {
+        int64_t count = 0;
+        ExprValue value(aggregate.resultType, "", true);
+        std::optional<StatisticalAggregate> statistics;
+        if (aggregate_type_detail::statistical(aggregate.name))
+            statistics.emplace(aggregate.argumentType);
+        const bool stringAggregate = aggregate.name == "string_agg";
+        const bool arrayAggregate = aggregate.name == "array_agg";
+        std::optional<prepared_window_detail::AggregateState> typed;
+        if (stringAggregate || arrayAggregate ||
+            ((aggregate.name == "sum" || aggregate.name == "avg") &&
+             (aggregate.argumentType == "real" || aggregate.argumentType == "double precision")))
+            typed.emplace(aggregate.name, aggregate.argumentType, aggregate.resultType, state_->evaluator, nullptr);
+        // DISTINCT sorts by the remaining arguments after any explicit
+        // ordering keys. The transition order is observable even for floats.
+        const bool sortedDistinct = aggregate.call->distinct && (statistics || typed);
+        const auto compareArgument = [&](const ExprValue& a, const ExprValue& b) {
+            if (a.isNull || b.isNull) return int(a.isNull) - int(b.isNull);
+            return comparePreparedOrderValues(state_->evaluator, a, b, {});
+        };
+        const auto compareArguments = [&](const Entry& a, const Entry& b) {
+            const int order = compareArgument(a.value, b.value);
+            if (order || !stringAggregate) return order;
+            return compareArgument(a.delimiter(), b.delimiter());
+        };
+        if (!aggregate.call->aggregateOrderKeys.empty() || sortedDistinct) {
             interruptibleStableSort(inputs.begin(), inputs.end(), [&](const Entry& left, const Entry& right) {
                 for (size_t i = 0; i < aggregate.call->aggregateOrderKeys.size(); ++i) {
                     const auto& key = aggregate.call->aggregateOrderKeys[i];
@@ -1794,18 +1829,26 @@ class PreparedAggregateOp final : public Operator {
                     const int order = comparePreparedOrderValues(state_->evaluator, a, b, key.enumComparison);
                     if (order) return key.ascending ? order < 0 : order > 0;
                 }
-                return false;
+                return sortedDistinct && compareArguments(left, right) < 0;
             });
         }
-        int64_t count = 0;
-        ExprValue value(aggregate.resultType, "", true);
+        const Entry* previous = nullptr;
         std::vector<ExprValue> distinct;
         for (const auto& input : inputs) {
-            if (input.value.isNull) continue;
-            if (aggregate.call->distinct && !aggregate.enumOrder) {
+            if (input.value.isNull && !arrayAggregate) continue;
+            if (sortedDistinct) {
+                if (previous && compareArguments(*previous, input) == 0) continue;
+                previous = &input;
+            } else if (aggregate.call->distinct && !aggregate.enumOrder) {
                 if (std::any_of(distinct.begin(), distinct.end(), [&](const auto& previous) {
                         return binary("=", previous, input.value).asBool(); })) continue;
                 distinct.push_back(input.value);
+            }
+            if (statistics) { statistics->add(input.value); continue; }
+            if (typed) {
+                if (stringAggregate) typed->add({input.value, input.delimiter()});
+                else typed->add({input.value});
+                continue;
             }
             incrementAggregateCount(count);
             if (aggregate.name == "count") continue;
@@ -1829,6 +1872,8 @@ class PreparedAggregateOp final : public Operator {
             } else value = value.isNull ? input.value :
                 binary(aggregate.name == "bool_or" ? "OR" : "AND", value, input.value);
         }
+        if (statistics) return statistics->finish(aggregate.name);
+        if (typed) return typed->finish();
         if (aggregate.name == "count") return ExprValue("bigint", std::to_string(count));
         if (aggregate.name == "avg" && count)
             value = binary("/", value, cast(ExprValue("bigint", std::to_string(count)),
@@ -1845,7 +1890,7 @@ class PreparedAggregateOp final : public Operator {
         // bound built-in comparison and cannot change the chosen reduction.
         for (size_t i = 0; i < aggregate.keyOwners.size(); ++i) {
             const auto& key = aggregate.call->aggregateOrderKeys[i];
-            if (aggregate.keyOwners[i] == PreparedSelectState::noTarget - 1 && (integer || numeric)) continue;
+            if (aggregate.keyOwners[i] == PreparedSelectState::Aggregate::valueKey && (integer || numeric)) continue;
             const auto type = ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(
                 key.expr.get(), {}, state_->dbname, state_->engine));
             if (!isSignedIntegerOrderType(type) && !(numeric && type == "numeric")) return Kind::Buffered;
@@ -1875,7 +1920,7 @@ class PreparedAggregateOp final : public Operator {
         for (const auto i : demanded_) {
             const auto& aggregate = state_->aggregates[i];
             const bool sortsOnlyArgument = std::all_of(aggregate.keyOwners.begin(), aggregate.keyOwners.end(),
-                [](size_t owner) { return owner == PreparedSelectState::noTarget - 1; });
+                [](size_t owner) { return owner == PreparedSelectState::Aggregate::valueKey; });
             if (!aggregate.enumOrder || !sortsOnlyArgument) continue;
             const auto& labels = aggregate.enumOrder->enumLabels;
             auto& ranks = accumulators[i].enumRanks.emplace();
@@ -1895,17 +1940,23 @@ class PreparedAggregateOp final : public Operator {
         Entry input;
         input.value = literal && literal->value == "*" ? ExprValue("boolean", "t") :
             state_->evaluate(aggregate.call->args.front().get(), row);
+        std::optional<ExprValue> delimiter;
+        if (aggregate.name == "string_agg")
+            delimiter = state_->evaluate(aggregate.call->args[1].get(), row);
         for (size_t key = 0; key < aggregate.call->aggregateOrderKeys.size(); ++key) {
             const auto owner = aggregate.keyOwners.at(key);
             if (kinds_[i] != Kind::Buffered) {
                 if (owner == PreparedSelectState::noTarget)
                     (void)state_->evaluate(aggregate.call->aggregateOrderKeys[key].expr.get(), row);
-            } else if (owner == PreparedSelectState::noTarget - 1) {
+            } else if (owner == PreparedSelectState::Aggregate::valueKey) {
                 input.keys.push_back(input.value);
+            } else if (owner == PreparedSelectState::Aggregate::delimiterKey) {
+                input.keys.push_back(*delimiter);
             } else if (owner != PreparedSelectState::noTarget) {
                 input.keys.push_back(input.keys.at(owner));
             } else input.keys.push_back(state_->evaluate(aggregate.call->aggregateOrderKeys[key].expr.get(), row));
         }
+        if (delimiter) input.keys.push_back(std::move(*delimiter));
         return input;
     }
 
@@ -4194,7 +4245,7 @@ static bool supportsPreparedSelectShape(const SelectStmt& select, bool allowCtes
                 (routine.schema.empty() || routine.schema == "pg_catalog");
             if (builtinRole && routine.name == "exists")
                 return call->schema.empty() && call->args.size() == 1 && call->args.front()->preparedSubquery;
-            if (!aggregate_type_detail::builtinName(call).empty()) {
+            if (!aggregate_type_detail::builtinName(call, true).empty()) {
                 // The AST still stores inside-call ORDER BY as opaque text.
                 // Do not accept that clause and silently discard its role.
                 if (!call->orderBy.empty()) return false;
@@ -4293,7 +4344,7 @@ bool QueryPlanner::supportsPreparedSourceSelectPlan(const SelectStmt& select, bo
 }
 
 static bool preparedAggregateRole(const FunctionCallExpr* call, const PreparedSelectState& state) {
-    return !aggregate_type_detail::builtinName(call).empty() &&
+    return !aggregate_type_detail::builtinName(call, true).empty() &&
         !state.evaluator.hasScalarFunction(call, state.engine);
 }
 
@@ -4375,13 +4426,17 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
             if (!call || !preparedAggregateRole(call, state)) return true;
             if (std::any_of(state.aggregates.begin(), state.aggregates.end(),
                     [&](const auto& aggregate) { return aggregate.call == call; })) return false;
-            const auto name = aggregate_type_detail::builtinName(call);
+            const auto name = aggregate_type_detail::builtinName(call, true);
             const auto type = call->args.empty() ? std::string("unknown") :
                 ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(
                     call->args.front().get(), {}, state.dbname, state.engine));
             auto enumOrder = prepared_window_detail::spec_detail::enumValueComparison(
                 *call, name, type, *state.query, state.engine, state.dbname);
-            const auto resultType = enumOrder ? enumOrder->leftType : aggregate_type_detail::resultType(call, name, type);
+            const bool collection = name == "string_agg" || name == "array_agg";
+            const auto resultType = collection ? call->resolvedResultType :
+                enumOrder ? enumOrder->leftType : aggregate_type_detail::resultType(call, name, type);
+            if (collection && (resultType.empty() || call->args.size() != (name == "string_agg" ? 2u : 1u)))
+                throw DbError("42883", "collection aggregate has no matching signature");
             for (const auto& argument : call->args) forbidAggregate(argument.get());
             for (const auto& key : call->aggregateOrderKeys) forbidAggregate(key.expr.get());
             forbidAggregate(call->filter.get());
@@ -4389,12 +4444,16 @@ static void prepareAggregateRoles(PreparedSelectState& state) {
             std::vector<std::string> keyIdentities;
             const auto argumentIdentity = call->aggregateOrderKeys.empty() || call->args.empty()
                 ? std::string{} : inputIdentity(call->args.front().get());
+            const auto delimiterIdentity = name == "string_agg" && !call->aggregateOrderKeys.empty()
+                ? inputIdentity(call->args[1].get()) : std::string{};
             for (const auto& key : call->aggregateOrderKeys) {
                 const auto identity = inputIdentity(key.expr.get());
-                if (call->distinct && identity != argumentIdentity)
+                const bool delimiter = name == "string_agg" && identity == delimiterIdentity;
+                if (call->distinct && identity != argumentIdentity && !delimiter)
                     throw DbError("42P10", "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list");
                 size_t owner = PreparedSelectState::noTarget;
-                if (identity == argumentIdentity) owner = PreparedSelectState::noTarget - 1;
+                if (identity == argumentIdentity) owner = PreparedSelectState::Aggregate::valueKey;
+                else if (delimiter) owner = PreparedSelectState::Aggregate::delimiterKey;
                 else for (size_t i = 0; i < keyIdentities.size(); ++i)
                     if (identity == keyIdentities[i]) { owner = i; break; }
                 keyOwners.push_back(owner);
@@ -7186,7 +7245,7 @@ static bool hasCardinalityChangingTargets(const SelectStmt& select) {
     const auto cardinalityChanges = [&](const auto& self, Expr* expression) -> bool {
         if (!expression || expression->preparedSubquery) return false;
         if (const auto* call = dynamic_cast<const FunctionCallExpr*>(expression);
-            call && (call->hasOver || call->setReturning || !aggregate_type_detail::builtinName(call).empty()))
+            call && (call->hasOver || call->setReturning || !aggregate_type_detail::builtinName(call, true).empty()))
             return true;
         bool changes = false;
         prepared_window_detail::spec_detail::valueChildren(expression,
@@ -17807,13 +17866,20 @@ static std::string collectionAggregate(
         std::vector<ExprValue> args;
         std::vector<ExprValue> keys;
     };
+    std::vector<std::string> columnTypes;
+    columnTypes.reserve(table.len());
+    for (size_t i = 0; i < table.len(); ++i) {
+        const auto& column = table.cols[i];
+        columnTypes.push_back(column.dataType == "float" ? "real" :
+                              column.dataType == "double" ? "double precision" : column.dataType);
+    }
     std::vector<Entry> entries;
     for (size_t rowId : rowIds) {
         const auto& row = input[rowId];
         if (!filters.matches(item, rowId, row)) continue;
         RowContext context;
         for (size_t i = 0; i < table.len(); ++i) {
-            const ExprValue value(table.cols[i].dataType, row.values[i], row.nulls[i]);
+            const ExprValue value(columnTypes[i], row.values[i], row.nulls[i]);
             context.set(table.cols[i].dataName, value);
             context.set(table.tablename + "." + table.cols[i].dataName, value);
         }
@@ -18816,16 +18882,23 @@ bool ParallelGroupAggregateOp::open() try {
         std::string selected;
         bool boolSeen = false;
         bool boolValue = func == "bool_and" || func == "every";
-        std::optional<prepared_window_detail::AggregateState> bitState;
-        std::string bitType;
+        std::optional<prepared_window_detail::AggregateState> typedState;
+        std::string inputType;
+        if ((func == "sum" || func == "avg") && argIndex < tbl_.len() && !tbl_.cols[argIndex].isArray) {
+            const auto type = ExprHelper::canonicalResultTypeName(tbl_.cols[argIndex].dataType);
+            if (type == "real" || type == "double precision") {
+                inputType = type;
+                typedState.emplace(func, type, func == "avg" ? "double precision" : type, aggregateComparator, nullptr);
+            }
+        }
         if (bitwise::aggregateOperator(func)) {
-            bitType = ordered ? ordered->type()
+            inputType = ordered ? ordered->type()
                     : typedArgument ? typedArgument->type()
                                     : ExprHelper::canonicalResultTypeName(tbl_.cols[argIndex].dataType);
-            if (bitwise::bitString(bitType)) bitType = "bit";
-            if (bitType != "bit" && !bitwise::width(bitType))
+            if (bitwise::bitString(inputType)) inputType = "bit";
+            if (inputType != "bit" && !bitwise::width(inputType))
                 throw DbError("42883", "bitwise aggregate requires an integer or bit string");
-            bitState.emplace(func, bitType, bitType, aggregateComparator, nullptr);
+            typedState.emplace(func, inputType, inputType, aggregateComparator, nullptr);
         }
         std::optional<DeclaredAggregateLess> declaredOrder;
         if ((func == "min" || func == "max") && argIndex < tbl_.len())
@@ -18864,9 +18937,9 @@ bool ParallelGroupAggregateOp::open() try {
                 continue;
             }
             if (valueIsNull) continue;
-            if (bitState) {
+            if (typedState) {
                 if (!distinct || distinctValues.insert(value).second)
-                    bitState->add({ExprValue(bitType, value)});
+                    typedState->add({ExprValue(inputType, value)});
                 continue;
             }
             if (func == "sum" || func == "avg") {
@@ -18907,6 +18980,11 @@ bool ParallelGroupAggregateOp::open() try {
             return distinct ? std::to_string(distinctValues.size())
                             : std::to_string(count);
         }
+        if (typedState) {
+            const auto result = typedState->finish();
+            if (resultIsNull) *resultIsNull = result.isNull;
+            return result.isNull ? "NULL" : result.value;
+        }
         if (func == "sum") {
             if (resultIsNull) *resultIsNull = count == 0;
             if (count == 0) return "NULL";
@@ -18924,11 +19002,6 @@ bool ParallelGroupAggregateOp::open() try {
                 }
             }
             return std::to_string(static_cast<double>(sum / count));
-        }
-        if (bitState) {
-            const auto result = bitState->finish();
-            if (resultIsNull) *resultIsNull = result.isNull;
-            return result.isNull ? "NULL" : result.value;
         }
         if (func == "min" || func == "max") {
             if (resultIsNull) *resultIsNull = !hasValue;
@@ -19570,16 +19643,23 @@ bool GroupAggregateOp::open() try {
         std::string selected;
         bool boolSeen = false;
         bool boolValue = func == "bool_and" || func == "every";
-        std::optional<prepared_window_detail::AggregateState> bitState;
-        std::string bitType;
+        std::optional<prepared_window_detail::AggregateState> typedState;
+        std::string inputType;
+        if ((func == "sum" || func == "avg") && argIndex < tbl_.len() && !tbl_.cols[argIndex].isArray) {
+            const auto type = ExprHelper::canonicalResultTypeName(tbl_.cols[argIndex].dataType);
+            if (type == "real" || type == "double precision") {
+                inputType = type;
+                typedState.emplace(func, type, func == "avg" ? "double precision" : type, aggregateComparator, nullptr);
+            }
+        }
         if (bitwise::aggregateOperator(func)) {
-            bitType = ordered ? ordered->type()
+            inputType = ordered ? ordered->type()
                     : typedArgument ? typedArgument->type()
                                     : ExprHelper::canonicalResultTypeName(tbl_.cols[argIndex].dataType);
-            if (bitwise::bitString(bitType)) bitType = "bit";
-            if (bitType != "bit" && !bitwise::width(bitType))
+            if (bitwise::bitString(inputType)) inputType = "bit";
+            if (inputType != "bit" && !bitwise::width(inputType))
                 throw DbError("42883", "bitwise aggregate requires an integer or bit string");
-            bitState.emplace(func, bitType, bitType, aggregateComparator, nullptr);
+            typedState.emplace(func, inputType, inputType, aggregateComparator, nullptr);
         }
         std::optional<DeclaredAggregateLess> declaredOrder;
         if ((func == "min" || func == "max") && argIndex < tbl_.len())
@@ -19620,9 +19700,9 @@ bool GroupAggregateOp::open() try {
                 continue;
             }
             if (valueIsNull) continue;
-            if (bitState) {
+            if (typedState) {
                 if (!distinct || distinctValues.insert(value).second)
-                    bitState->add({ExprValue(bitType, value)});
+                    typedState->add({ExprValue(inputType, value)});
                 continue;
             }
             if (func == "sum" || func == "avg") {
@@ -19662,6 +19742,11 @@ bool GroupAggregateOp::open() try {
             if (resultIsNull) *resultIsNull = false;
             return distinct ? std::to_string(distinctValues.size()) : std::to_string(count);
         }
+        if (typedState) {
+            const auto result = typedState->finish();
+            if (resultIsNull) *resultIsNull = result.isNull;
+            return result.isNull ? "NULL" : result.value;
+        }
         if (func == "sum") {
             if (resultIsNull) *resultIsNull = count == 0;
             if (count == 0) return "NULL";
@@ -19679,11 +19764,6 @@ bool GroupAggregateOp::open() try {
                 }
             }
             return std::to_string(static_cast<double>(sum / count));
-        }
-        if (bitState) {
-            const auto result = bitState->finish();
-            if (resultIsNull) *resultIsNull = result.isNull;
-            return result.isNull ? "NULL" : result.value;
         }
         if (func == "min" || func == "max") {
             if (resultIsNull) *resultIsNull = !hasValue;

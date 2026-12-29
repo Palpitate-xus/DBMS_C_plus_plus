@@ -2404,7 +2404,11 @@ public:
                 metadata.aggregateFunction(call)) {
                 const auto input = call->args.empty() ? first
                     : patternBaseType(first, call->args.front().get());
-                (void)aggregate_type_detail::resultType(call, aggregate_type_detail::builtinName(call), input);
+                if (const auto basic = aggregate_type_detail::builtinName(call); !basic.empty())
+                    (void)aggregate_type_detail::resultType(call, basic, input);
+                else if (metadata.boundFunctionType)
+                    (void)metadata.boundFunctionType(call, first,
+                        call->args.empty() ? 0 : expressionTypeOid(call->args.front().get()));
                 throw DbError("42803", "aggregate functions are not allowed in functions in FROM");
             }
             if (call->schema.empty() && SQLParser::toLower(call->funcName) == "exists" &&
@@ -2426,6 +2430,15 @@ public:
                 call->setReturning->elementType=ExprHelper::canonicalResultTypeName(call->setReturning->elementType);
                 call->resolvedResultType=declaredType(call->setReturning->elementType,call);
                 return call->resolvedResultType;
+            }
+            if (first == "unknown" && call->args.size() == 1 && call->namedArgs.empty() &&
+                aggregate_type_detail::statistical(aggregate_type_detail::builtinName(call)) &&
+                metadata.aggregateFunction && metadata.aggregateFunction(call)) {
+                // FLOAT8 is the preferred overload for a statistical
+                // aggregate with an untyped string or NULL argument.
+                coerceCaseInput(call->args[0], first, "double precision");
+                first = "double precision";
+                argumentTypes[0] = {first, call->args[0].get()};
             }
             // NULLIF returns the first argument after equality resolution.
             // The cross-type operator has a TEXT input for VARCHAR.

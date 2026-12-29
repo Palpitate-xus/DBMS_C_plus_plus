@@ -78,6 +78,8 @@ public:
     // Decimal square root, rounded with PostgreSQL-style display scale.
     // Negative finite values and -Infinity raise domain_error.
     Numeric squareRoot() const;
+    // Statistical aggregates round the root at the variance's division scale.
+    Numeric squareRootAtScale(int resultScale) const;
 
     // PostgreSQL-style decimal exponential; may throw NumericRangeError.
     Numeric exponential() const;

@@ -9,6 +9,7 @@ SELECT zone,count(*) FROM sort_orders GROUP BY ROLLUP(zone) ORDER BY grouping(zo
 SELECT zone,count(*) FROM sort_orders GROUP BY zone ORDER BY sum(qty) FILTER (WHERE qty>5) DESC NULLS LAST,zone;
 SELECT zone,count(*) FROM sort_orders GROUP BY zone ORDER BY max(qty)-min(qty) DESC,zone LIMIT 2 OFFSET 1;
 SELECT zone,count(*) FROM ONLY sort_orders GROUP BY zone ORDER BY sum(DISTINCT qty),zone;
+SELECT zone,count(*) FROM sort_orders GROUP BY zone ORDER BY stddev(qty) NULLS LAST,zone;
 DROP TABLE sort_orders_east,sort_orders;
 CREATE TABLE roll_regions("Area" integer, depot int, qty int, label text COLLATE "C");
 CREATE TABLE roll_store(qty int, depot int, label text COLLATE "C", "Area" integer);

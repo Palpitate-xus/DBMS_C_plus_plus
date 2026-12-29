@@ -30514,7 +30514,7 @@ StoredCheckDefinition prepareStoredCheckDefinition(StorageEngine& engine,
             if (call->hasOver) throw DbError("42P20", "window functions are not allowed in check constraints");
             if (call->setReturning || evaluator.queryHostSetReturningRole(call, &engine))
                 throw DbError("0A000", "set-returning functions are not allowed in check constraints");
-            if (!evaluator.hasScalarFunction(call, &engine) && !aggregate_type_detail::builtinName(call).empty())
+            if (!evaluator.hasScalarFunction(call, &engine) && !aggregate_type_detail::builtinName(call, true).empty())
                 throw DbError("42803", "aggregate functions are not allowed in check constraints");
             for (size_t i = 0; i < call->args.size(); ++i) {
                 if (i == 0 && call->schema.empty() && SQLParser::toLower(call->funcName) == "extract")
@@ -51648,7 +51648,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                                     throw DbError("0A000", "aggregate function calls cannot contain set-returning function calls");
                                 if (call->hasOver)
                                     throw DbError("42803", "aggregate function calls cannot contain window function calls");
-                                if (!aggregate_type_detail::builtinName(call).empty() &&
+                                if (!aggregate_type_detail::builtinName(call, true).empty() &&
                                     !evaluator.hasScalarFunction(call, const_cast<StorageEngine*>(this)))
                                     throw DbError("42803", "aggregate function calls cannot be nested");
                                 for (const auto& argument : call->args) validateInput(argument.get());
@@ -51710,7 +51710,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
         metadata.aggregateFunction = [&](const FunctionCallExpr* function) {
             // Reuse the same actual scalar-first role as functionType above;
             // an identically named selected stored scalar is not an aggregate.
-            return !aggregate_type_detail::builtinName(function).empty() &&
+            return !aggregate_type_detail::builtinName(function, true).empty() &&
                 !evaluator.hasScalarFunction(function,const_cast<StorageEngine*>(this));
         };
         metadata.assignmentInput = [&](const QueryOutputColumn& target,

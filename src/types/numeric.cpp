@@ -783,11 +783,6 @@ Numeric Numeric::withPrecision(int maxPrecision, RoundingMode mode) const {
 }
 
 Numeric Numeric::squareRoot() const {
-    if (nan_) return *this;
-    if (sign_ < 0 && (inf_ || !isAllZero(digits_)))
-        throw std::domain_error("cannot take square root of a negative number");
-    if (inf_) return *this;
-
     // PG numeric's weight counts base-10000 digits. Floor, not truncation,
     // is necessary for values below one; zero has normalized weight zero.
     const int decimalWeight = isAllZero(digits_) ? 0
@@ -796,6 +791,16 @@ Numeric Numeric::squareRoot() const {
         : -((-decimalWeight + 3) / 4);
     const int resultScale = std::min(kMaxPrecision,
         std::max({0, scale_, 16 - (2 * weight + 1)}));
+    return squareRootAtScale(resultScale);
+}
+
+Numeric Numeric::squareRootAtScale(int resultScale) const {
+    if (resultScale < 0 || resultScale > kMaxPrecision)
+        throw NumericRangeError("square root scale is out of range");
+    if (nan_) return *this;
+    if (sign_ < 0 && (inf_ || !isAllZero(digits_)))
+        throw std::domain_error("cannot take square root of a negative number");
+    if (inf_) return *this;
 
     // Calculate one guard digit. sqrt(floor(x)) and sqrt(x) have the same
     // integer floor, so fractional digits below this precision may be cut.
