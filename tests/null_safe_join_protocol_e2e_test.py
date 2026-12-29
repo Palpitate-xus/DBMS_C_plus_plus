@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """Null-safe ON predicates execute against typed, nullable JOIN ranges."""
-import importlib.util
-from pathlib import Path
+from compat.numeric_type_review import Review
 
 
 def main():
-    root = Path(__file__).resolve().parent.parent
-    spec = importlib.util.spec_from_file_location("null_safe_join_runner", root / "tests/compat/pg_diff_runner.py")
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
-    client = runner.load_protocol_client()
-    server = runner.start_ours(client)
+    review = Review("NULL_SAFE_JOIN")
+    runner, client = review.runner, review.client
 
     def query(sql):
-        return runner.decode_wire_result(client.simple_query(server["sock"], sql), include_types=True)
+        return runner.decode_wire_result(client.simple_query(review.sock, sql), include_types=True)
 
     def command(sql):
         result = query(sql)
@@ -50,7 +45,10 @@ def main():
             expect(f"SELECT l.id,r.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM {function}(r.k) ORDER BY l.id;", [["1", "10"], ["2", "20"], ["3", "30"]], [23, 23])
         command("CREATE FUNCTION null_join_null(k INT) RETURNS INT IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$;")
         expect("SELECT l.id,r.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM null_join_null(r.k) ORDER BY r.id;", [["1", "10"], ["1", "20"], ["1", "30"], ["1", "50"]], [23, 23])
-        expect("SELECT l.id,r.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM CASE WHEN TRUE THEN r.k ELSE CAST('bad' AS INT) END ORDER BY l.id;", [["1", "10"], ["2", "20"], ["3", "30"]], [23, 23])
+        # An invalid unknown literal fails during binding, even in an unused
+        # arm. A cast of a row value must only run if the arm is selected.
+        error("SELECT l.id,r.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM CASE WHEN TRUE THEN r.k ELSE CAST('bad' AS INT) END ORDER BY l.id;", "22P02")
+        expect("SELECT l.id,r.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM CASE WHEN TRUE THEN r.k ELSE CAST(r.v AS INT) END ORDER BY l.id;", [["1", "10"], ["2", "20"], ["3", "30"]], [23, 23])
         expect("SELECT l.id,r.id FROM null_join_left l JOIN null_join_right r ON l.id=2 AND l.k IS NOT DISTINCT FROM coalesce(r.k,CAST(NULL AS INT)) ORDER BY r.id;", [["2", "20"]], [23, 23])
         expect("SELECT l.id,r.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM CASE WHEN r.id=20 THEN 2 ELSE r.k END ORDER BY l.id;", [["1", "10"], ["2", "20"], ["3", "30"]], [23, 23])
         expect("SELECT l.id,r.id FROM null_join_left l JOIN null_join_right r ON (l.k+1) IS NOT DISTINCT FROM (r.k+1) ORDER BY l.id;", [["1", "10"], ["2", "20"], ["3", "30"]], [23, 23])
@@ -70,7 +68,7 @@ def main():
         error("SELECT l.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM CAST('bad' AS INT);", "22P02")
         error("SELECT l.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM missing_join_fn(r.k);", "42883")
         error("SELECT l.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM null_join_identity();", "42883")
-        error("SELECT l.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM wrong_join_schema.null_join_identity(r.k);", "42883")
+        error("SELECT l.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM wrong_join_schema.null_join_identity(r.k);", "3F000")
         error("SELECT l.id FROM null_join_left l JOIN null_join_right r ON l.k IS NOT DISTINCT FROM CASE WHEN TRUE THEN r.k ELSE missing_join_fn(r.k) END;", "42883")
         command("CREATE TABLE null_join_prepare_sink(id INT);")
         command("CREATE FUNCTION null_join_prepare_writer(k INT) RETURNS INT LANGUAGE plpgsql AS $$ BEGIN INSERT INTO null_join_prepare_sink VALUES(k); RETURN k; END; $$;")
@@ -103,7 +101,7 @@ def main():
         expect("SELECT l.id,r.id FROM null_join_left l JOIN null_join_right r ON l.v IS NOT DISTINCT FROM r.v AND l.id=7;", [["7", "71"]], [23, 23])
         print("[NULL SAFE JOIN PROTOCOL E2E] passed")
     finally:
-        runner.stop_ours(server)
+        review.close()
 
 
 if __name__ == "__main__":

@@ -21215,6 +21215,65 @@ static pair<bool, bool> scalarQueryRoles(const dbms::Expr* expression, bool scal
     return false; // Normal binding owns an absent or ambiguous column.
 }
 
+// The compact comparison scanner cannot represent a bare operand in
+// boolean context, a negated expression or a three-valued truth test.
+// Keep these expressions intact through binding, even on an empty scan.
+static bool isTruthExpression(const dbms::Expr* expression) {
+    if (const auto* unary = dynamic_cast<const dbms::UnaryOpExpr*>(expression)) {
+        const auto op = toLower(unary->op);
+        return op == "not" || op.rfind("is ", 0) == 0;
+    }
+    if (const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(expression)) {
+        const auto op = toLower(binary->op);
+        return op == "and" || op == "or";
+    }
+    return false;
+}
+
+static bool needsBoundPredicate(const dbms::Expr* expression) {
+    if (!expression) return false;
+    if (const auto* unary = dynamic_cast<const dbms::UnaryOpExpr*>(expression)) {
+        return (unary->op != "IS NULL" && unary->op != "IS NOT NULL") ||
+               !dynamic_cast<const dbms::ColumnRefExpr*>(unary->operand.get());
+    }
+    if (const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(expression)) {
+        const auto op = toLower(binary->op);
+        if (op == "and" || op == "or")
+            return needsBoundPredicate(binary->left.get()) || needsBoundPredicate(binary->right.get());
+        // A comparison can itself be a boolean operand, e.g. flag = (n = 1).
+        const auto nestedPredicate = [](const dbms::Expr* operand) {
+            if (isTruthExpression(operand)) return true;
+            const auto* inner = dynamic_cast<const dbms::BinaryOpExpr*>(operand);
+            if (!inner) return false;
+            const auto name = toLower(inner->op);
+            return name == "=" || name == "<>" || name == "!=" || name == "<" ||
+                   name == ">" || name == "<=" || name == ">=" ||
+                   name == "in" || name == "not in" || name == "is distinct from" ||
+                   name == "is not distinct from";
+        };
+        return op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+               op == "^" || op == "||" || op == "::" || nestedPredicate(binary->left.get()) ||
+               nestedPredicate(binary->right.get());
+    }
+    if (const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(expression))
+        return !literal->parenthesizedQuery();
+    if (const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(expression))
+        return !dbms::betweenSyntax(*call);
+    return dynamic_cast<const dbms::ColumnRefExpr*>(expression) ||
+           dynamic_cast<const dbms::CastExpr*>(expression) ||
+           dynamic_cast<const dbms::CaseExpr*>(expression);
+}
+
+// The storage expression reader receives SQL, so keep the WHERE
+// coercion of an unknown literal when transferring a bound predicate.
+static string typedFilterSql(const dbms::Expr* expression, const string& sql) {
+    const auto* literal = dynamic_cast<const dbms::LiteralExpr*>(expression);
+    if (literal && literal->typeName.empty() && !literal->value.empty() &&
+        (literal->value.front() == '\'' || toLower(literal->value) == "null"))
+        return "CAST((" + sql + ") AS boolean)";
+    return sql;
+}
+
 static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Session& session, bool& handled) {
     const auto& rawSql = statementSyntax.sql();
     handled = false;
@@ -21401,6 +21460,10 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
     // Admit it at execution, without changing Parse/Bind planning phases.
     // The physical planner chooses the ordered source from the bound column.
     const bool physicalLimitDemand = physicalColumnCandidate && candidate->limit;
+    const bool boundPredicate = physicalColumnCandidate &&
+        (needsBoundPredicate(candidate->whereClause.get()) ||
+         any_of(candidate->selectList.begin(), candidate->selectList.end(),
+            [](const auto& item) { return isTruthExpression(item.expr.get()); }));
     const bool possibleBitNegation=physicalColumnCandidate && candidate->ctes.empty() &&
         candidate->setOp==dbms::SetOp::None && candidate->groupBy.empty() &&
         candidate->groupByElems.empty() && !candidate->having && candidate->windowDefs.empty() &&
@@ -21465,7 +21528,7 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
         if (descendants.empty() && !roles.first && !scalarOrder &&
             (!possibleArray || !candidate->orderBy.empty()) && !needsDomainCast && !needsRelationCast &&
             !fromlessDemand && !possibleBitNegation && !physicalLimitDemand && !stringProjection &&
-            !stringPredicate && !explicitPredicateCollation && !explicitBetween) {
+            !stringPredicate && !explicitPredicateCollation && !explicitBetween && !boundPredicate) {
             const auto schema = g_engine.getTableSchema(session.currentDB, physical);
             // Preserve typed operands when a cast needs the stored network or WAL type.
             // The older string projection adapter only knows a fixed set
@@ -21534,7 +21597,7 @@ static bool handlePreparedScalarQuery(const StatementSyntax& statementSyntax, Se
     if(descendants.empty() && !roles.first && !scalarOrder && !queryArrays(select,true) && !arrayOutput &&
         !needsDomainCast && !needsRelationCast && !fromlessDemand && !bitNegationOutput && !physicalLimitDemand &&
         !typedSortDemand && !stringProjection && !stringPredicate && !storedCastProjection &&
-        !explicitPredicateCollation && !declaredPredicateCollations && !explicitBetween) {
+        !explicitPredicateCollation && !declaredPredicateCollations && !explicitBetween && !boundPredicate) {
         if (!physicalColumnCandidate) return false;
         const auto schema = g_engine.getTableSchema(session.currentDB, physical);
         if (!dbms::QueryPlanner::usesDeclaredFilterCollations(*select, schema) &&
@@ -22820,6 +22883,35 @@ class PreparedWithDmlRuntime {
                 dbms::ExprEvaluator evaluator;(void)evaluator.eval(&cast,dbms::RowContext{});
             }
             execution->prepareExpression(item->joinCondition.get());
+            if (leftJoin && rightJoin) {
+                // A nonconstant FULL JOIN needs an equality joining the two
+                // inputs. Check source identities, including self-joins.
+                const auto sides = [&](const dbms::Expr* expression) {
+                    unsigned mask = 0;
+                    dbms::groupingExpressionContains(expression, [&](const dbms::Expr& part) {
+                        const auto* ref = dynamic_cast<const dbms::ColumnRefExpr*>(&part);
+                        if (ref && ref->binding && !ref->binding->scopeDepth) {
+                            const size_t input = ref->binding->sourceOrdinal;
+                            if (find(left->occurrences.begin(), left->occurrences.end(), input) != left->occurrences.end()) mask |= 1;
+                            if (find(right->occurrences.begin(), right->occurrences.end(), input) != right->occurrences.end()) mask |= 2;
+                        }
+                        return false;
+                    });
+                    return mask;
+                };
+                const auto eligible = [&](const auto& visit, const dbms::Expr* predicate) -> bool {
+                    const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(predicate);
+                    if (!binary) return false;
+                    if (binary->op == "AND")
+                        return visit(visit, binary->left.get()) || visit(visit, binary->right.get());
+                    if (binary->op != "=") return false;
+                    const auto a = sides(binary->left.get()), b = sides(binary->right.get());
+                    return (a == 1 && b == 2) || (a == 2 && b == 1);
+                };
+                const auto* condition = item->joinCondition.get();
+                if (sides(condition) && !eligible(eligible, condition))
+                    throw dbms::DbError("0A000", "FULL JOIN is only supported with merge-joinable or hash-joinable join conditions");
+            }
         }
         auto comparisons=make_shared<vector<dbms::ExprPtr>>();
         for(size_t keyIndex=0;keyIndex<keys.size();++keyIndex) {
@@ -24633,7 +24725,21 @@ static bool handlePreparedCaseQuery(const StatementSyntax& statementSyntax,Sessi
         (select->fromClause && select->fromClause->type!=dbms::FromItem::Type::Table)) &&
         supportsDerivedQuery(select);
     if (tableFunctionOnly && !sourceProbe) return false;
-    required = required || ((emptyProjection || tableFunction) && sourceProbe);
+    // Keep ON and WHERE on their own bound rows. Post-filtering an
+    // outer join before NULL extension changes its result.
+    const auto* join = select->fromClause.get();
+    const auto joinPredicate = [](const dbms::Expr* filter) {
+        if (needsBoundPredicate(filter) || isTruthExpression(filter) ||
+            joinHasNullSafeComparison(filter)) return true;
+        if (const auto* call = dynamic_cast<const dbms::FunctionCallExpr*>(filter))
+            return dbms::betweenSyntax(*call).has_value();
+        const auto* binary = dynamic_cast<const dbms::BinaryOpExpr*>(filter);
+        return binary && (binary->op == "IN" || binary->op == "NOT IN" ||
+                          dynamic_cast<const dbms::LiteralExpr*>(binary->left.get()));
+    };
+    const bool typedJoin = sourceProbe && join && join->type == dbms::FromItem::Type::Join &&
+        (joinPredicate(join->joinCondition.get()) || joinPredicate(select->whereClause.get()));
+    required = required || typedJoin || ((emptyProjection || tableFunction) && sourceProbe);
     const bool derivedProbe=sourceProbe && logicalSource;
     const bool inheritanceProbe=sourceProbe && nestedInheritance;
     const bool viewProbe = sourceProbe && viewSource;
@@ -33694,7 +33800,8 @@ static bool executeInternal(const string& rawSql, Session& s,
 
             vector<string> condTokens;
             if (wherePos != string::npos) {
-                size_t condEnd = (orderPos != string::npos) ? orderPos : sql.size();
+                const size_t condEnd = min({groupPos, havingPos, windowPos, orderPos,
+                                            limitPos, offsetPos, sql.size()});
                 string whereClause = trim(sql.substr(wherePos + 5, condEnd - wherePos - 5));
                 if (rejectHiddenJoinQualifier(whereClause)) return true;
                 whereClause = expandSubqueries(whereClause, s);
@@ -36699,6 +36806,12 @@ static bool executeInternal(const string& rawSql, Session& s,
                 const auto* predicate = dynamic_cast<const dbms::BinaryOpExpr*>(target);
                 const auto predicateOp = predicate ? dbms::SQLParser::toLower(predicate->op) : "";
                 const auto* unary = dynamic_cast<const dbms::UnaryOpExpr*>(target);
+                const auto* literalTarget = dynamic_cast<const dbms::LiteralExpr*>(target);
+                const bool parenthesizedScalar = target && !item.empty() &&
+                    item.front() == '(' && item.back() == ')' &&
+                    !(literalTarget && literalTarget->parenthesizedQuery()) &&
+                    !(extractCall && (extractCall->hasOver || isFrontendAggregateCall(extractCall))) &&
+                    !dynamic_cast<const dbms::RowExpr*>(target);
                 const bool parenthesizedPredicate = item.find('(') != string::npos &&
                     ((unary && dbms::SQLParser::toLower(unary->op) == "not") ||
                      (extractCall && dbms::betweenSyntax(*extractCall)) ||
@@ -36720,7 +36833,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                         const auto referenced = dbms::ExprHelper::referencesColumn(item, tbl.cols[column].dataName);
                         if (!referenced || *referenced) selectCols.insert(tbl.cols[column].dataName);
                     }
-                } else if (parenthesizedPredicate || hasNullSafeComparison(item)) {
+                } else if (parenthesizedPredicate || parenthesizedScalar ||
+                           isTruthExpression(target) || hasNullSafeComparison(item)) {
                     string error, state;
                     if (!validateFromlessColumnBindings(
                             item, error, state, &sourceRange,
@@ -37823,7 +37937,15 @@ static bool executeInternal(const string& rawSql, Session& s,
                 whereClause = expandSubqueries(whereClause, s, true, &retainedLiteralList);
                 bool immutableConstant = false;
                 bool unknownNullPredicate = false;
-                if (lockedRecordWhere || requiresTypedPredicate(whereClause) ||
+                // Grouping and row locks may require the legacy scan. Bind
+                // its WHERE before opening the source, including empty tables.
+                const bool boundFilter = !queryChild && originalSelect &&
+                    needsBoundPredicate(originalSelect->whereClause.get());
+                if (boundFilter) {
+                    (void)g_engine.prepareBoundQuery(queryDb, effectiveRawSql);
+                    whereClause = typedFilterSql(originalSelect->whereClause.get(), whereClause);
+                }
+                if (boundFilter || lockedRecordWhere || requiresTypedPredicate(whereClause) ||
                     hasComputedPredicate(whereClause, &immutableConstant, &unknownNullPredicate, &tbl, &integerPrimaryCast) ||
                     !exprOrderBySpecs.empty() || typedQualifiedPredicate || retainedLiteralList) {
                     if (immutableConstant) {
