@@ -45,6 +45,7 @@
 #include "process/RuntimeStats.h"
 #include "permissions.h"
 #include "storage/StoredIntegerField.h"
+#include "types/bit_string.h"
 #include "types/numeric.h"
 #include "utils/interval.h"
 #include "utils/interval_type.h"
@@ -837,6 +838,13 @@ std::string targetInputState(const TableSchema& table,
                 == target.enumValues.end() ? "22P02" : "";
         }
         const auto targetType = canonicalSetType(target.dataType);
+        if (!target.isArray && (targetType == "bit" || targetType == "bit varying")) {
+            std::string bits;
+            if (!decodeBitStringInput(*value, bits)) return "22P02";
+            if (targetType == "bit" && bits.size() != target.dsize) return "22026";
+            if (targetType == "bit varying" && bits.size() > target.dsize) return "22001";
+            return {};
+        }
         if ((!target.isArray && targetType == "interval") || targetType == "numeric") {
             try {
                 CastExpr cast;
@@ -860,6 +868,8 @@ std::string targetInputState(const TableSchema& table,
 }
 
 [[noreturn]] void rejectTargetInput(const std::string& state) {
+    if (state == "22026") throw DbError(state, "bit string length does not match type bit");
+    if (state == "22001") throw DbError(state, "bit string too long for type bit varying");
     if (state == "22003") throw DbError(state, "numeric field overflow");
     if (state == "22P02") throw DbError(state, "invalid input syntax for target column");
     throw DbError(state, state == "22007"

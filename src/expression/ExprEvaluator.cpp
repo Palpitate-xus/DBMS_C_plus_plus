@@ -86,6 +86,7 @@
 #include "types/money.h"
 #include "types/uuid.h"
 #include "types/bytea.h"
+#include "types/bit_string.h"
 #include "types/encoding_conversion.h"
 #include "types/xml.h"
 #include "types/jsonb.h"
@@ -1371,8 +1372,6 @@ static bool isQuotedString(const std::string& s) {
                              (s.front() == '"' && s.back() == '"'));
 }
 
-static constexpr size_t kMaxSupportedBitStringLength = 8388608;
-
 static bool isBitStringTypeName(const std::string& typeName) {
     const std::string lowered = toLower(typeName);
     return lowered == "bit" || lowered == "bit varying" ||
@@ -1384,35 +1383,6 @@ static ExprValue castBoundNetworkCharacter(const ExprValue&, const NetworkCharac
 static bool isInetTypeName(const std::string& typeName) {
     const std::string type = toLower(typeName);
     return type == "inet" || type == "cidr";
-}
-
-static bool decodeBitStringInput(const std::string& input,
-                                 std::string& bits) {
-    const bool hexadecimal = !input.empty() && (input.front() == 'x' || input.front() == 'X');
-    const bool prefixed = hexadecimal || (!input.empty() && (input.front() == 'b' || input.front() == 'B'));
-    const std::string body = input.substr(prefixed ? 1 : 0);
-    bits.clear();
-    if (!hexadecimal) {
-        if (body.size() > kMaxSupportedBitStringLength) return false;
-        for (char bit : body) {
-            if (bit != '0' && bit != '1') return false;
-        }
-        bits = body;
-        return true;
-    }
-    if (body.size() > kMaxSupportedBitStringLength / 4) return false;
-    bits.reserve(body.size() * 4);
-    for (char digit : body) {
-        unsigned value = 0;
-        if (digit >= '0' && digit <= '9') value = digit - '0';
-        else if (digit >= 'a' && digit <= 'f') value = digit - 'a' + 10;
-        else if (digit >= 'A' && digit <= 'F') value = digit - 'A' + 10;
-        else return false;
-        for (int shift = 3; shift >= 0; --shift) {
-            bits.push_back((value & (1U << shift)) ? '1' : '0');
-        }
-    }
-    return true;
 }
 
 static bool decodeBitStringLiteral(const std::string& input,

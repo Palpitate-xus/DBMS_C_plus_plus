@@ -98,6 +98,27 @@ def main():
             _, result = execute(sql)
             assert result[1] is None and result[0] == rows, (sql, result)
 
+        check("CREATE TABLE bit_input(id int PRIMARY KEY, fixed bit(4), varying varbit(6))", [])
+        check("INSERT INTO bit_input VALUES "
+              "(1,'b1110','xF'),(2,'Xc','B1011'),(3,NULL,''),(4,'1111',NULL)", [])
+        check("UPDATE bit_input SET fixed='x2', varying='X1' WHERE id=1", [])
+        invalid = [
+            ("INSERT INTO bit_input VALUES (5,'Xg','1011')", "22P02"),
+            ("INSERT INTO bit_input VALUES (5,'1111','10112')", "22P02"),
+            ("INSERT INTO bit_input VALUES (5,'1111','1111111')", "22001"),
+            ("INSERT INTO bit_input VALUES (5,'0000','11'),(6,'001','000')", "22026"),
+            ("INSERT INTO bit_input SELECT 7,B'111',B'0000'", "22026"),
+            ("UPDATE bit_input SET fixed='' WHERE id=3", "22026"),
+            ("UPDATE bit_input SET fixed='10101' WHERE id=1", "22026"),
+            ("UPDATE bit_input SET varying='1111111' WHERE id=1", "22001"),
+            ("UPDATE bit_input SET varying='111111A' WHERE id=999", "22P02"),
+        ]
+        for sql, state in invalid:
+            expect_error(sql, state)
+        check("SELECT fixed,varying FROM bit_input ORDER BY id",
+              [["0010", "0001"], ["1100", "1011"], [None, ""], ["1111", None]])
+        check("DROP TABLE bit_input", [])
+
         check("CREATE TABLE width_test(id int PRIMARY KEY, c character(4)[], "
               "b bit(3)[], v varbit(4)[], x varchar(3)[])", [])
         check("INSERT INTO width_test VALUES "

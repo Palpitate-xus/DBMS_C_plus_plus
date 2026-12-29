@@ -100,6 +100,7 @@
 #include "types/money.h"
 #include "types/uuid.h"
 #include "types/bytea.h"
+#include "types/bit_string.h"
 #include "types/xml.h"
 #include "catalog/collation.h"
 #include "catalog/DefaultTextLocale.h"
@@ -3611,7 +3612,7 @@ Column makeVarBitColumn(const std::string& name, bool isNull, size_t length, boo
     c.isPrimaryKey = isPK;
     c.isVariableLength = true;
     c.dataType = "bit varying";
-    c.dsize = (length == 0 ? 8388608 : length);
+    c.dsize = (length == 0 ? kMaxSupportedBitStringLength : length);
     return c;
 }
 
@@ -14467,30 +14468,17 @@ static bool parseInetAddr(const std::string& in, uint8_t& family,
 }
 
 // ========================================================================
-// Bit string (bit / bit varying) helper
-// Storage: the literal '0'/'1' string (variable-length). `declaredLen` carries
-// the declared bit length n (Column::dsize). For "bit" the value must be
-// exactly n bits; for "bit varying" at
-// most n bits. Accepts an optional B'...'/b'...' wrapper or plain quotes and
-// writes the canonical bare 0/1 string to `out`.
+// The legacy storage API also accepts quoted literal spellings.
 // ========================================================================
-static bool normalizeBitString(const std::string& in, const std::string& dataType,
+static bool normalizeBitString(std::string_view input, const std::string& dataType,
                                size_t declaredLen, std::string& out) {
-    std::string s = in;
-    if (s.size() >= 3 && (s[0] == 'B' || s[0] == 'b') && s[1] == '\'' && s.back() == '\'')
-        s = s.substr(2, s.size() - 3);
-    else if (s.size() >= 2 && s.front() == '\'' && s.back() == '\'')
-        s = s.substr(1, s.size() - 2);
-    for (char ch : s) {
-        if (ch != '0' && ch != '1') return false;
-    }
-    if (dataType == "bit") {
-        if (s.size() != declaredLen) return false;
-    } else {  // bit varying
-        if (s.size() > declaredLen) return false;
-    }
-    out = s;
-    return true;
+    if (input.size() >= 3 && (input[0] == 'B' || input[0] == 'b') &&
+        input[1] == '\'' && input.back() == '\'')
+        input = input.substr(2, input.size() - 3);
+    else if (input.size() >= 2 && input.front() == '\'' && input.back() == '\'')
+        input = input.substr(1, input.size() - 2);
+    return decodeBitStringInput(input, out) &&
+        (dataType == "bit" ? out.size() == declaredLen : out.size() <= declaredLen);
 }
 
 // ========================================================================
