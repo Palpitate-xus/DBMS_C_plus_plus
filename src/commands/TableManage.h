@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "DateType.h"
+#include "commands/DatabaseMutex.h"
 #include "commands/HeapScanCursor.h"
 #include "StoredReferenceOutputRole.h"
 #include "table_schema.h"
@@ -3272,9 +3273,9 @@ private:
         std::string lastvalSeq;
         int64_t lastvalValue = 0;
         bool lastvalDefined = false;
-        std::shared_ptr<std::shared_mutex> databaseTxnMutex;
-        std::unique_ptr<std::shared_lock<std::shared_mutex>> databaseSharedLock;
-        std::unique_ptr<std::unique_lock<std::shared_mutex>> databaseExclusiveLock;
+        std::shared_ptr<DatabaseMutex> databaseTxnMutex;
+        std::unique_ptr<std::shared_lock<DatabaseMutex>> databaseSharedLock;
+        std::unique_ptr<std::unique_lock<DatabaseMutex>> databaseExclusiveLock;
         // Only the contiguous prefix of fully indexed ordinary INSERTs is
         // eligible for a negative partial-unique lookup in this transaction.
         std::optional<size_t> indexedInsertLogEnd = 0;

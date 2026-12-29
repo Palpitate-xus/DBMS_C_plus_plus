@@ -408,9 +408,9 @@ struct MaintenanceCompletion {
     }
 };
 
-std::shared_ptr<std::shared_mutex> databaseTxnLockFor(
+std::shared_ptr<DatabaseMutex> databaseTxnLockFor(
     const std::string& dbname);
-std::shared_ptr<std::shared_mutex> databaseTxnLockByKey(const std::string& key);
+std::shared_ptr<DatabaseMutex> databaseTxnLockByKey(const std::string& key);
 bool databaseRollbackPending(const std::string& dbname);
 void setDatabaseRollbackPending(const std::string& dbname, uint64_t xid, bool pending);
 bool anyDatabaseRollbackPending();
@@ -424,12 +424,12 @@ template<class Context, class Lock>
 class PhysicalCatalogOwnership {
     Context& context_;
     Lock& physicalLock_;
-    std::shared_ptr<std::shared_mutex> previousMutex_;
-    std::unique_ptr<std::shared_lock<std::shared_mutex>> previousShared_;
-    std::unique_ptr<std::unique_lock<std::shared_mutex>> previousExclusive_;
+    std::shared_ptr<DatabaseMutex> previousMutex_;
+    std::unique_ptr<std::shared_lock<DatabaseMutex>> previousShared_;
+    std::unique_ptr<std::unique_lock<DatabaseMutex>> previousExclusive_;
 public:
     PhysicalCatalogOwnership(Context& context,
-        std::shared_ptr<std::shared_mutex> mutex,
+        std::shared_ptr<DatabaseMutex> mutex,
         Lock& physicalLock)
         : context_(context), physicalLock_(physicalLock) {
         if (!physicalLock.owns_lock() || physicalLock.mutex() != mutex.get())
@@ -439,13 +439,13 @@ public:
         previousShared_ = std::move(context_.databaseSharedLock);
         previousExclusive_ = std::move(context_.databaseExclusiveLock);
         context_.databaseTxnMutex = std::move(mutex);
-        if constexpr (std::is_same_v<Lock, std::unique_lock<std::shared_mutex>>)
+        if constexpr (std::is_same_v<Lock, std::unique_lock<DatabaseMutex>>)
             context_.databaseExclusiveLock = std::move(owned);
         else
             context_.databaseSharedLock = std::move(owned);
     }
     ~PhysicalCatalogOwnership() {
-        if constexpr (std::is_same_v<Lock, std::unique_lock<std::shared_mutex>>)
+        if constexpr (std::is_same_v<Lock, std::unique_lock<DatabaseMutex>>)
             physicalLock_ = std::move(*context_.databaseExclusiveLock);
         else
             physicalLock_ = std::move(*context_.databaseSharedLock);
@@ -3973,7 +3973,7 @@ void StorageEngine::endBackendSession() {
         try {
             const auto mutex = databaseTxnLockFor(dbname);
             const auto path = dbPath(dbname);
-            std::shared_lock<std::shared_mutex> databaseLock(*mutex, std::defer_lock);
+            std::shared_lock<DatabaseMutex> databaseLock(*mutex, std::defer_lock);
             std::optional<DatabaseMetadataWrite> publication;
             // A DDL statement's metadata writer can outlive its transaction
             // lock. Secure both before changing anything, and drop the
@@ -4255,7 +4255,7 @@ void StorageEngine::backgroundAutoVacuum() {
         }
         MaintenanceCompletion completion{maintenance, MaintenanceKind::Vacuum, this};
         const auto mutex = databaseTxnLockFor(dbname);
-        std::shared_lock<std::shared_mutex> databaseLock(*mutex, std::try_to_lock);
+        std::shared_lock<DatabaseMutex> databaseLock(*mutex, std::try_to_lock);
         if (!databaseLock.owns_lock()) {
             // Never take a table lock and then read an uncommitted catalog
             // behind the DDL owner's database lock. Keep the request pending.
@@ -4322,7 +4322,7 @@ void StorageEngine::backgroundBufferFlush() {
         // another thread's uncommitted namespace image or wait while holding
         // the cache lock needed by its DDL owner.
         const auto databaseMutex = databaseTxnLockFor(dbname);
-        std::shared_lock<std::shared_mutex> databaseLock(*databaseMutex, std::try_to_lock);
+        std::shared_lock<DatabaseMutex> databaseLock(*databaseMutex, std::try_to_lock);
         if (!databaseLock.owns_lock()) continue;
         PhysicalCatalogOwnership catalogOwnership(
             transactionContext(), databaseMutex, databaseLock);
@@ -9465,7 +9465,7 @@ bool StorageEngine::analyzeTable(const std::string& dbname,
                                  const std::string& tablename,
                                  const std::vector<std::string>& columns) {
     auto& context = transactionContext();
-    using ReadLock = std::shared_lock<std::shared_mutex>;
+    using ReadLock = std::shared_lock<DatabaseMutex>;
     ReadLock databaseLock;
     std::optional<PhysicalCatalogOwnership<TransactionContext, ReadLock>> ownership;
     if (!context.inTransaction) {
@@ -11146,24 +11146,24 @@ void StorageEngine::pruneMissingDatabaseCaches() {
         // replaced by a symlink, resolving the leaf now can yield a different
         // mutex from the one still held by BEGIN. Protect the name as well
         // as the current target, without waiting under cacheMutex_.
-        std::shared_ptr<std::shared_mutex> entryMutex;
-        std::unique_lock<std::shared_mutex> entryLock;
+        std::shared_ptr<DatabaseMutex> entryMutex;
+        std::unique_lock<DatabaseMutex> entryLock;
         if (validStoredIdentifier(dbname, MAX_TABLE_NAME_LEN)) {
             std::error_code ec;
             auto parent = std::filesystem::current_path(ec);
             if (ec) continue;
             entryMutex = databaseTxnLockByKey((parent / dbname).string());
             if (entryMutex == localTransaction.databaseTxnMutex) continue;
-            entryLock = std::unique_lock<std::shared_mutex>(*entryMutex, std::try_to_lock);
+            entryLock = std::unique_lock<DatabaseMutex>(*entryMutex, std::try_to_lock);
             if (!entryLock.owns_lock()) continue;
         }
         const auto databaseMutex = databaseTxnLockFor(dbname);
         // The normal lock order is database lock -> cacheMutex_. We already
         // hold cacheMutex_, so never wait for the database lock here.
-        std::unique_lock<std::shared_mutex> databaseLock;
+        std::unique_lock<DatabaseMutex> databaseLock;
         if (databaseMutex != entryMutex) {
             if (databaseMutex == localTransaction.databaseTxnMutex) continue;
-            databaseLock = std::unique_lock<std::shared_mutex>(*databaseMutex, std::try_to_lock);
+            databaseLock = std::unique_lock<DatabaseMutex>(*databaseMutex, std::try_to_lock);
             if (!databaseLock.owns_lock()) continue;
         }
         // CREATE may have republished the name after stale collection.
@@ -19226,7 +19226,7 @@ std::optional<DBStatus> StorageEngine::tryStandaloneReindex(
     // Keep the database alive and exclude whole-database replacements, but
     // take the actual write exclusion on the owning table.
     const auto mutex = databaseTxnLockFor(dbname);
-    std::shared_lock<std::shared_mutex> lock(*mutex, std::defer_lock);
+    std::shared_lock<DatabaseMutex> lock(*mutex, std::defer_lock);
     const int timeout = lockManager_.getLockTimeout();
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout);
@@ -23001,7 +23001,7 @@ DBStatus StorageEngine::createDatabase(const std::string& dbname, const std::str
     }
     if (collisionEc) return DBStatus::IO_ERROR;
     const auto databaseMutex = databaseTxnLockFor(dbname);
-    std::unique_lock<std::shared_mutex> databaseLock(
+    std::unique_lock<DatabaseMutex> databaseLock(
         *databaseMutex, std::try_to_lock);
     if (!databaseLock.owns_lock()) return DBStatus::DATABASE_IN_USE;
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
@@ -23116,7 +23116,7 @@ DBStatus StorageEngine::dropDatabase(const std::string& dbname) {
     // cacheMutex_ so DROP cannot remove files under an active transaction or
     // race with a newly starting one. A busy database is not dropped.
     const auto databaseMutex = databaseTxnLockFor(dbname);
-    std::unique_lock<std::shared_mutex> databaseLock(
+    std::unique_lock<DatabaseMutex> databaseLock(
         *databaseMutex, std::try_to_lock);
     if (!databaseLock.owns_lock()) return DBStatus::DATABASE_IN_USE;
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
@@ -23173,9 +23173,9 @@ DBStatus StorageEngine::renameDatabase(const std::string& oldName,
     // cache lock so CREATE/DROP/BEGIN cannot observe a half-moved database.
     const auto first = databaseTxnLockFor(std::min(oldName, newName));
     const auto second = databaseTxnLockFor(std::max(oldName, newName));
-    std::unique_lock<std::shared_mutex> firstLock(*first, std::try_to_lock);
+    std::unique_lock<DatabaseMutex> firstLock(*first, std::try_to_lock);
     if (!firstLock.owns_lock()) return DBStatus::DATABASE_IN_USE;
-    std::unique_lock<std::shared_mutex> secondLock(*second, std::defer_lock);
+    std::unique_lock<DatabaseMutex> secondLock(*second, std::defer_lock);
     if (first != second && !secondLock.try_lock()) return DBStatus::DATABASE_IN_USE;
     const auto oldNameMutex = oldName < newName ? first : second;
     auto& oldNameLock = first == second || oldName < newName ? firstLock : secondLock;
@@ -64015,7 +64015,7 @@ void StorageEngine::invalidateCatalogTableList(const std::string& dbname) {
 // Checkpoint: flush all dirty pages and persist a checkpoint record.
 // ========================================================================
 namespace {
-std::shared_ptr<std::shared_mutex> databaseTxnLockFor(
+std::shared_ptr<DatabaseMutex> databaseTxnLockFor(
     const std::string& dbname);
 }
 
@@ -64065,8 +64065,7 @@ bool StorageEngine::checkpoint(const std::string& dbname) {
     // nonblocking refusal below; no durability failure is converted to OK.
     MaintenanceCompletion completion{maintenance, MaintenanceKind::Checkpoint, this};
     const auto databaseMutex = databaseTxnLockFor(dbname);
-    std::unique_lock<std::shared_mutex> checkpointDatabaseLock(
-        *databaseMutex, std::try_to_lock);
+    auto checkpointDatabaseLock = databaseMutex->tryCheckpoint();
     if (!checkpointDatabaseLock.owns_lock() || !databaseExists(dbname) ||
         pendingCreateUndo(dbPath(dbname)) || pendingTruncateUndo(dbPath(dbname))) {
         return false;
@@ -64168,7 +64167,7 @@ bool StorageEngine::archiveWal(const std::string& dbname) {
     // list instead of placing WAL segments inside a live database.
     const auto archiveNameMutex = databaseTxnLockFor(
         archiveDir.filename().string());
-    std::unique_lock<std::shared_mutex> archiveNameLock(
+    std::unique_lock<DatabaseMutex> archiveNameLock(
         *archiveNameMutex, std::try_to_lock);
     if (!archiveNameLock.owns_lock()) return false;
     std::error_code ec;
@@ -65119,7 +65118,7 @@ static bool discardOwnedPhysicalBackup(
         return false;
     }
     const auto nameMutex = databaseTxnLockFor(backup.filename().string());
-    std::unique_lock<std::shared_mutex> nameLock(
+    std::unique_lock<DatabaseMutex> nameLock(
         *nameMutex, std::try_to_lock);
     if (!nameLock.owns_lock() ||
         !replaceablePhysicalBackupDestination(backup, database)) {
@@ -65160,7 +65159,7 @@ bool StorageEngine::physicalBackup(const std::string& dbname,
     // the complete flush-and-copy interval.
     if (transactionContext().inTransaction) return false;
     const auto databaseMutex = databaseTxnLockFor(dbname);
-    std::unique_lock<std::shared_mutex> databaseLock(*databaseMutex);
+    std::unique_lock<DatabaseMutex> databaseLock(*databaseMutex);
     if (!databaseExists(dbname) || pendingTruncateUndo(dbPath(dbname))) return false;
     PhysicalCatalogOwnership catalogOwnership(
         transactionContext(), databaseMutex, databaseLock);
@@ -65182,8 +65181,8 @@ bool StorageEngine::physicalBackupLocked(
     std::error_code clusterPathError;
     const bool clusterName = std::filesystem::equivalent(
         destinationParent, std::filesystem::path("."), clusterPathError);
-    std::shared_ptr<std::shared_mutex> destinationNameMutex;
-    std::unique_lock<std::shared_mutex> destinationNameLock;
+    std::shared_ptr<DatabaseMutex> destinationNameMutex;
+    std::unique_lock<DatabaseMutex> destinationNameLock;
     if (clusterName && destination.filename().string() != dbname) {
         // CREATE/DROP/RENAME DATABASE use this process-wide name lock. Hold
         // it from the first destination check through backup publication, so
@@ -65191,7 +65190,7 @@ bool StorageEngine::physicalBackupLocked(
         // nonblocking attempt because the source name lock is already held.
         destinationNameMutex = databaseTxnLockFor(
             destination.filename().string());
-        destinationNameLock = std::unique_lock<std::shared_mutex>(
+        destinationNameLock = std::unique_lock<DatabaseMutex>(
             *destinationNameMutex, std::try_to_lock);
         if (!destinationNameLock.owns_lock()) return false;
     }
@@ -65716,7 +65715,7 @@ bool StorageEngine::PhysicalRestoreAdmission::restore(
     // this database-wide exclusive lock.
     if (engine.transactionContext().inTransaction) return false;
     const auto databaseMutex = databaseTxnLockFor(dbname);
-    std::unique_lock<std::shared_mutex> databaseLock(*databaseMutex);
+    std::unique_lock<DatabaseMutex> databaseLock(*databaseMutex);
     if (pendingTruncateUndo(engine.dbPath(dbname))) return false;
     std::unique_lock<std::shared_mutex> transactionAdmission(
         physicalRestoreTransactionAdmission());
@@ -68354,7 +68353,7 @@ namespace {
 
 struct DatabaseTransactionLockRegistry {
     std::mutex mutex;
-    std::map<std::string, std::shared_ptr<std::shared_mutex>> locks;
+    std::map<std::string, std::shared_ptr<DatabaseMutex>> locks;
     std::map<std::string, std::set<uint64_t>> pendingRollbacks;
 };
 
@@ -68400,15 +68399,15 @@ std::string databaseLockName(const std::string& dbname) {
     return path.string();
 }
 
-std::shared_ptr<std::shared_mutex> databaseTxnLockFor(const std::string& dbname) {
+std::shared_ptr<DatabaseMutex> databaseTxnLockFor(const std::string& dbname) {
     return databaseTxnLockByKey(databaseLockName(dbname));
 }
 
-std::shared_ptr<std::shared_mutex> databaseTxnLockByKey(const std::string& key) {
+std::shared_ptr<DatabaseMutex> databaseTxnLockByKey(const std::string& key) {
     auto& registry = databaseTransactionLockRegistry();
     std::lock_guard<std::mutex> guard(registry.mutex);
     auto& lock = registry.locks[key];
-    if (!lock) lock = std::make_shared<std::shared_mutex>();
+    if (!lock) lock = std::make_shared<DatabaseMutex>();
     return lock;
 }
 
@@ -68468,10 +68467,10 @@ StorageEngine::CatalogReadOwnership StorageEngine::catalogReadOwnership(
         return {true, {}, writer ? context.currentTxnId : 0};
     }
     struct ReadFence {
-        std::shared_ptr<std::shared_mutex> mutex;
+        std::shared_ptr<DatabaseMutex> mutex;
         std::shared_lock<std::shared_mutex> lock;
-        explicit ReadFence(std::shared_ptr<std::shared_mutex> actual)
-            : mutex(std::move(actual)), lock(*mutex, std::try_to_lock) {}
+        explicit ReadFence(std::shared_ptr<DatabaseMutex> actual)
+            : mutex(std::move(actual)), lock(mutex->tryReadCatalog()) {}
     };
     auto fence = std::make_shared<ReadFence>(std::move(actualMutex));
     return {fence->lock.owns_lock(), std::move(fence)};
@@ -68507,11 +68506,11 @@ DBStatus acquireTransactionCatalog(const StorageEngine& engine, CatalogService* 
         {
             StagedLock staged{context, retain};
             if (exclusive) {
-                auto lock = std::make_unique<std::unique_lock<std::shared_mutex>>(
+                auto lock = std::make_unique<std::unique_lock<DatabaseMutex>>(
                     *mutex, std::try_to_lock);
                 if (lock->owns_lock()) context.databaseExclusiveLock = std::move(lock);
             } else {
-                auto lock = std::make_unique<std::shared_lock<std::shared_mutex>>(
+                auto lock = std::make_unique<std::shared_lock<DatabaseMutex>>(
                     *mutex, std::try_to_lock);
                 if (lock->owns_lock()) context.databaseSharedLock = std::move(lock);
             }
@@ -68670,7 +68669,7 @@ void StorageEngine::preserveTransactionBackupOnRollback(bool preserve) {
         context.preserveBackupOnRollback = false;
         if (!context.createTableUndoFence) {
             context.databaseExclusiveLock.reset();
-            context.databaseSharedLock = std::make_unique<std::shared_lock<std::shared_mutex>>(
+            context.databaseSharedLock = std::make_unique<std::shared_lock<DatabaseMutex>>(
                 *context.databaseTxnMutex);
         }
     }
@@ -68823,7 +68822,7 @@ void StorageEngine::lockDatabaseForDdl() {
         ++context.catalogSchemaRevision;
     context.databaseSharedLock.reset();
     if (!context.databaseExclusiveLock) {
-        auto exclusive = std::make_unique<std::unique_lock<std::shared_mutex>>(
+        auto exclusive = std::make_unique<std::unique_lock<DatabaseMutex>>(
             *context.databaseTxnMutex, std::defer_lock);
         const int timeoutMs = lockManager_.getLockTimeout();
         const auto start = std::chrono::steady_clock::now();
@@ -68860,7 +68859,7 @@ void StorageEngine::lockDatabaseForDdl() {
             // A failed upgrade leaves a live transaction. ROLLBACK and
             // ROLLBACK TO still need its original database ownership.
             context.databaseSharedLock =
-                std::make_unique<std::shared_lock<std::shared_mutex>>(*context.databaseTxnMutex);
+                std::make_unique<std::shared_lock<DatabaseMutex>>(*context.databaseTxnMutex);
             context.preserveBackupOnRollback = false;
             throw;
         }
