@@ -15,6 +15,16 @@ CREATE VIEW public.order_scalar_report AS SELECT (SELECT quantity FROM "Orders" 
 CREATE VIEW public.order_set_report AS SELECT quantity FROM "Orders" UNION ALL SELECT quantity FROM view_west."Orders";
 SELECT id, quantity FROM public.order_report;
 SET search_path TO view_west, public;
+CREATE TABLE public.order_sink(id integer PRIMARY KEY, qty integer);
+INSERT INTO public.order_sink SELECT id,quantity FROM public.order_report;
+INSERT INTO public.order_sink SELECT id+10,quantity FROM public.order_child_report;
+INSERT INTO public.order_sink SELECT id+20,quantity FROM (SELECT * FROM public.order_report) d;
+INSERT INTO public.order_sink SELECT id+30,west_quantity FROM public.order_join_report;
+INSERT INTO public.order_sink SELECT id+40,quantity FROM public.order_derived_report;
+INSERT INTO public.order_sink SELECT id+50,quantity FROM public.order_cte_report;
+INSERT INTO public.order_sink SELECT 70,quantity FROM public.order_scalar_report;
+SELECT * FROM public.order_sink ORDER BY id;
+DROP TABLE public.order_sink;
 SELECT id, quantity FROM public.order_report;
 SELECT id, quantity, west_quantity FROM public.order_join_report;
 SELECT v.id, v.quantity, w.quantity AS west_quantity FROM public.order_report v JOIN view_west."Orders" w USING (id);

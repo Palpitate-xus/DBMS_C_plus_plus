@@ -1850,13 +1850,13 @@ bool isStarProjection(const Expr* expr) {
     return literal && literal->value == "*";
 }
 
-bool supportsDmlJoinSource(const SelectStmt& select, const PreparedQuery* query = nullptr) {
+bool supportsDmlJoinSource(const SelectStmt& select, const PreparedQuery& query) {
     const auto* source = select.fromClause.get();
     if (!source || !select.ctes.empty()) return false;
     if (source->type == FromItem::Type::Join || source->type == FromItem::Type::Function)
         return QueryPlanner::supportsPreparedSourceSelectPlan(select);
-    if (source->type == FromItem::Type::Table && query) {
-        return std::any_of(query->sourceRanges.begin(), query->sourceRanges.end(), [&](const auto& range) {
+    if (source->type == FromItem::Type::Table) {
+        return std::any_of(query.sourceRanges.begin(), query.sourceRanges.end(), [&](const auto& range) {
             return range.owner == &select && range.source == source && range.viewQuery;
         }) && QueryPlanner::supportsPreparedSourceSelectPlan(select);
     }
@@ -1872,7 +1872,7 @@ OpPtr buildPreparedDmlJoinSource(const std::shared_ptr<PreparedQuery>& query,
 
 static OpPtr buildPreparedDmlSourceQuery(const std::shared_ptr<PreparedQuery>& query, Session& session) {
     auto* select = dynamic_cast<SelectStmt*>(query->ast.get());
-    if (select && supportsDmlJoinSource(*select, query.get()))
+    if (select && supportsDmlJoinSource(*select, *query))
         return buildPreparedDmlJoinSource(query, select, session,
             std::make_shared<PreparedQueryExecution>(query, &g_engine, session.currentDB));
     return QueryPlanner::buildPreparedQueryPlan(&g_engine, session.currentDB, query, query->ast.get());
@@ -4309,7 +4309,7 @@ bool executeInsert(const InsertStmt& stmt, Session& s, bool& fallback,
         }
         startPlainInsert();
         const bool directJoin = select->fromClause && select->fromClause->type == FromItem::Type::Join;
-        auto plan = directJoin || supportsDmlJoinSource(*select)
+        auto plan = directJoin || supportsDmlJoinSource(*select, *preparedInsert)
             ? buildPreparedDmlJoinSource(preparedInsert, const_cast<SelectStmt*>(select), s, insertExecution)
             : QueryPlanner::buildPreparedQueryPlan(&g_engine, s.currentDB, preparedInsert, select, insertExecution->context());
         selectCursor = QueryPlanner::makePreparedCursor(std::move(plan), descriptor);
@@ -6666,7 +6666,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
         if (std::any_of(sourceQuery->sourceRanges.begin(), sourceQuery->sourceRanges.end(),
                 [](const auto& range) { return bool(range.triggerTransition); })) {
             const auto* select = dynamic_cast<const SelectStmt*>(sourceQuery->ast.get());
-            if (select && supportsDmlJoinSource(*select, sourceQuery.get()))
+            if (select && supportsDmlJoinSource(*select, *sourceQuery))
                 return unsupported("source join cannot yet read a trigger transition relation");
         }
         for (const auto& [statement, output] : sourceQuery->statementOutputs) {
@@ -8732,7 +8732,7 @@ private:
             if (item->type == FromItem::Type::Subquery || item->type == FromItem::Type::Function) {
                 auto* select=dynamic_cast<dbms::SelectStmt*>(item->subquery.get());
                 if(!select)throw dbms::DbError("0A000","mutation derived source requires a SELECT/VALUES plan");
-                auto plan = insertOwner && supportsDmlJoinSource(*select)
+                auto plan = insertOwner && supportsDmlJoinSource(*select, *query_)
                     ? insertSelectPlan(insertOwner, select, outer)
                     : QueryPlanner::buildPreparedQueryPlan(&g_engine, session_.currentDB, query_, select, outer);
                 cursor = QueryPlanner::makePreparedCursor(std::move(plan), query_->statementOutputs.at(select));

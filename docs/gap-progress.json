@@ -9992,8 +9992,7 @@
         "tests/regclass_direct_projection_protocol_e2e_test.py",
         "tests/regtype_inherited_projection_protocol_e2e_test.py",
         "tests/regtype_materialization_protocol_e2e_test.py",
-        "tests/regtype_direct_projection_known_gap.py",
-        "tests/regtype_materialization_known_gap.py"
+        "tests/regtype_direct_projection_known_gap.py"
       ],
       "verification": [
         "Final normal CMake C++17/O2 program e994f74d7d792181550851ac1993cd812f2246a192984872d7bc55535dd2d363. Independent normalized dependency audit verifies all six complete receipts, 62 objects per build, flags, source snapshots and actual recompilation; zero missing dependencies or stale reused objects. Interrupted build, C++20 fixture compile error and unaccepted helper fallback remain local evidence, not passes.",

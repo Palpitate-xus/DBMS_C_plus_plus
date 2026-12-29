@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Strict read-only output and identity through parentheses, tables and views."""
+"""Check regtype identity through projections, view writes and restart."""
 from compat.regtype_projection_protocol import run
 
 
-def steps(prefix, *, include_view_write=False):
+def steps(prefix):
     table, saved, view, quoted, computed, domain = (
         prefix + suffix for suffix in ('_rows', '_saved', '_view', '_quoted', '_computed', '_ref'))
     commands = []
@@ -78,31 +78,27 @@ def steps(prefix, *, include_view_write=False):
     add('computed-view-display', 'SELECT id,chosen,ra,d FROM ' + computed + ' ORDER BY id', chosen, types)
     add('computed-view-identity', 'SELECT chosen::oid AS chosen,ra FROM ' + computed + ' ORDER BY id',
         chosen_oids, [26,2211])
-    if include_view_write:
-        # This complete group depends on writing view results into storage.
-        add('saved-table', 'CREATE TABLE ' + saved + '(id integer PRIMARY KEY,r regtype,ra regtype[],d ' + domain + ')', setup=True)
-        add('insert-select', 'INSERT INTO ' + saved + ' SELECT id,r,ra,d FROM ' + view, setup=True)
-        add('stored-view-values', 'SELECT id,r,ra,d FROM ' + saved + ' ORDER BY id', values, types)
-        add('stored-view-identities', 'SELECT r::oid AS r,ra::text AS ra,d::oid AS d FROM ' + saved + ' ORDER BY id',
-            casts, [26,25,26])
+    add('saved-table', 'CREATE TABLE ' + saved + '(id integer PRIMARY KEY,r regtype,ra regtype[],d ' + domain + ')', setup=True)
+    add('insert-select', 'INSERT INTO ' + saved + ' SELECT id,r,ra,d FROM ' + view, setup=True)
+    add('stored-view-values', 'SELECT id,r,ra,d FROM ' + saved + ' ORDER BY id', values, types)
+    add('stored-view-identities', 'SELECT r::oid AS r,ra::text AS ra,d::oid AS d FROM ' + saved + ' ORDER BY id',
+        casts, [26,25,26])
     commands.append({'restart': True})
     add('cold-view', 'SELECT id,r,ra,d FROM ' + view + ' ORDER BY id', values, types)
     add('cold-quoted-view', 'SELECT "Identifier","R","Array","D" FROM ' + quoted + ' ORDER BY "Identifier"', values, types)
     add('cold-computed-view', 'SELECT chosen::oid AS chosen,ra FROM ' + computed + ' ORDER BY id', chosen_oids, [26,2211])
     add('cold-parenthesized-view', '(SELECT id,r,ra,d FROM ' + view + ' ORDER BY id)', values, types, query=True)
     add('cold-derived-view', 'SELECT x.id,x.r,x.ra,x.d FROM (SELECT id,r,ra,d FROM ' + view + ') x ORDER BY x.id', values, types)
-    if include_view_write:
-        add('cold-stored-view', 'SELECT id,r,ra,d FROM ' + saved + ' ORDER BY id', values, types)
+    add('cold-stored-view', 'SELECT id,r,ra,d FROM ' + saved + ' ORDER BY id', values, types)
     cleanup = ['DROP VIEW IF EXISTS ' + computed, 'DROP VIEW IF EXISTS ' + quoted,
                'DROP VIEW IF EXISTS ' + view]
-    if include_view_write:
-        cleanup.append('DROP TABLE IF EXISTS ' + saved)
+    cleanup.append('DROP TABLE IF EXISTS ' + saved)
     cleanup.extend(['DROP TABLE IF EXISTS ' + table, 'DROP DOMAIN IF EXISTS ' + domain])
     return commands, [], cleanup
 
 
 def main():
-    run(steps, entry_file=__file__, cohort='regtype_materialization_read35', expected_checks=35)
+    run(steps, entry_file=__file__, cohort='regtype_materialization_with_view_write40', expected_checks=40)
 
 
 if __name__ == '__main__':
