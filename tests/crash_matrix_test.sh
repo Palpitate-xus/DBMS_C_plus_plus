@@ -11,12 +11,12 @@
 #   workload : wal-insert           — plain INSERTs inside BEGIN..COMMIT
 #              tde-insert           — same under a TDE keyring
 #              ddl-mixed            — DDL + DML interleaved
-#              connection-pool      — pool-mode server-style session churn
+#              connection-pool      — CLI with transaction pooling configured
 #   kill at  : mid-transaction      — killed with the txn open
 #              post-commit          — killed right after COMMIT output
 #              post-checkpoint      — killed after CHECKPOINT
 #
-# Usage: tests/crash_matrix_test.sh [build-dir]
+# Usage: tests/crash_matrix_test.sh [path-to-dbms_main]
 # Exit 0 only when every combination passes.
 
 set -u
@@ -30,9 +30,14 @@ if [ ! -x "$DBMS_MAIN" ]; then
     exit 2
 fi
 
-WORK="$(mktemp -d /tmp/dbms_crash_matrix.XXXXXX)"
+DBMS_MAIN="$(realpath "$DBMS_MAIN")" || exit 2
+WORK="$(mktemp -d /tmp/dbms_crash_matrix.XXXXXX)" || exit 2
+active_child=""
 cleanup_work() {
-    kill -9 ${CHILD_PIDS[@]:-} 2>/dev/null
+    if [ -n "$active_child" ]; then
+        kill -9 "$active_child" 2>/dev/null
+        wait "$active_child" 2>/dev/null
+    fi
     if [ "${DBMS_CRASH_MATRIX_KEEP_WORK:-0}" = "1" ]; then
         echo "[crash-matrix] preserved workdir: $WORK"
     else
@@ -44,7 +49,6 @@ trap cleanup_work EXIT
 PASS=0
 FAIL=0
 declare -a RESULTS
-CHILD_PIDS=()
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -68,51 +72,69 @@ open(os.path.join(root, "info/tlist.lst"), "wb").close()
 PYEOF
 }
 
-# spawn_sql <workdir> <sql-file> — run dbms_main reading SQL from a fifo so
-# we control pacing and can kill at a chosen moment.
-spawn_sql() {
-    local dir="$1" sqlfile="$2"
-    mkfifo "$dir/in.fifo" 2>/dev/null || true
-    ( cd "$dir" && exec "$DBMS_MAIN" -D "$dir" < "$dir/in.fifo" > "$dir/out.log" 2>&1 ) &
-    CHILD_PIDS+=($!)
-    # Keep the fifo writer end open so dbms_main doesn't see EOF.
-    exec 9>"$dir/in.fifo"
-    sleep 0.5
+# The CLI flushes each command acknowledgement. Read the actual sequence,
+# including both commits, so a slow insert cannot move the crash point.
+expect_line() {
+    local expected="$1" line
+    if ! IFS= read -r -t 60 -u 8 line; then
+        echo "[crash-matrix] CLI stopped or timed out waiting for '$expected'"
+        return 1
+    fi
+    printf '%s\n' "$line" >> "$dir/out.log"
+    if [ "$line" != "$expected" ]; then
+        echo "[crash-matrix] expected '$expected', received '$line'"
+        return 1
+    fi
 }
 
-feed() { printf '%s\n' "$1" >&9; }
-
-kill_dbms() {
-    local pid="$1"
-    kill -9 "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
-    exec 9>&- 2>/dev/null || true
+drive_to_crash_point() {
+    local workload="$1" killat="$2" payload=committed-late
+    if [ "$workload" = "tde-insert" ]; then
+        expect_line "TDE enabled (keyring $dir/master.key)" || return 1
+    fi
+    expect_line "login" || return 1
+    printf 'admin admin\nUSE DATABASE crashdb\n' >&9
+    expect_line "successfully login" && expect_line "set Database to crashdb" || return 1
+    if [ "$workload" = "ddl-mixed" ]; then
+        printf 'CREATE INDEX crash_idx ON crash_t (payload)\n' >&9
+        expect_line "CREATE INDEX succeeded" || return 1
+    fi
+    printf "BEGIN\nINSERT INTO crash_t VALUES (1, 'committed-early')\nCOMMIT\n" >&9
+    expect_line "Transaction started" && expect_line "1 row(s) inserted" &&
+        expect_line "Transaction committed" || return 1
+    if [ "$killat" = "mid-transaction" ]; then payload=uncommitted-must-vanish; fi
+    printf "BEGIN\nINSERT INTO crash_t VALUES (2, '%s')\n" "$payload" >&9
+    expect_line "Transaction started" && expect_line "1 row(s) inserted" || return 1
+    if [ "$killat" != "mid-transaction" ]; then
+        printf 'COMMIT\n' >&9
+        expect_line "Transaction committed" || return 1
+    fi
+    if [ "$killat" = "post-checkpoint" ]; then
+        printf 'CHECKPOINT\n' >&9
+        expect_line "Checkpoint completed" || return 1
+    fi
 }
 
-# verify <workdir> <db> <must-contain-sql-rows> <must-not-contain-id>
-# Runs a fresh dbms_main and asserts row visibility.
+# Check the whole result, including the first commit, unexpected extra
+# rows, duplicate recovery and a missing/failed SELECT.
 verify() {
-    local dir="$1" db="$2" want="$3" unwant="$4"
-    local result
-    result="$(cd "$dir" && printf 'admin admin\nUSE DATABASE %s;\nSELECT id, payload FROM crash_t ORDER BY id;\nexit\n' "$db" \
-              | timeout 60 "$DBMS_MAIN" -D "$dir" 2>&1)"
-    local rc=$?
-    if [ $rc -ne 0 ]; then
-        echo "[crash-matrix] verify: restart process failed rc=$rc"
+    local dir="$1" killat="$2" result expected actual
+    if ! result="$(cd "$dir" && printf 'admin admin\nUSE DATABASE crashdb;\nSELECT id, payload FROM crash_t ORDER BY id;\nexit\n' \
+              | timeout 60 "$DBMS_MAIN" -D "$dir" 2>&1)"; then
+        echo "[crash-matrix] restart process failed"
         echo "$result" | tail -5
         return 1
     fi
-    if [ -n "$want" ] && ! echo "$result" | grep -q "$want"; then
-        echo "[crash-matrix] verify: committed row missing (wanted '$want')"
-        echo "$result" | tail -5
+    expected=$'id payload\n1 committed-early'
+    if [ "$killat" != "mid-transaction" ]; then expected+=$'\n2 committed-late'; fi
+    actual="$(printf '%s\n' "$result" | sed 's/[[:space:]]*$//; /^id payload$/,$!d')"
+    if [ "$actual" != "$expected" ]; then
+        echo "[crash-matrix] unexpected recovered rows, expected:"
+        echo "$expected"
+        echo "[crash-matrix] received:"
+        echo "$result"
         return 1
     fi
-    if [ -n "$unwant" ] && echo "$result" | grep -q "$unwant"; then
-        echo "[crash-matrix] verify: uncommitted row leaked ('$unwant')"
-        echo "$result" | tail -5
-        return 1
-    fi
-    return 0
 }
 
 run_case() {
@@ -135,75 +157,27 @@ run_case() {
 CREATE DATABASE crashdb;
 USE DATABASE crashdb;
 CREATE TABLE crash_t (id INT PRIMARY KEY, payload VARCHAR(64));'
-    (cd "$dir" && printf '%s\nexit\n' "$setup_sql" | timeout 60 "$DBMS_MAIN" -D "$dir" > /dev/null 2>&1) || {
-        RESULTS+=("FAIL $tag (setup)"); FAIL=$((FAIL+1)); return; }
+    if ! (cd "$dir" && printf '%s\nexit\n' "$setup_sql" | timeout 60 "$DBMS_MAIN" -D "$dir" > setup.log 2>&1) ||
+            ! grep -Fxq "CREATE TABLE succeeded" "$dir/setup.log"; then
+        RESULTS+=("FAIL $tag (setup)"); FAIL=$((FAIL+1)); return
+    fi
 
-    # Drive the workload with pacing, then kill.
-    local pid
-    mkfifo "$dir/in.fifo" 2>/dev/null || true
-    ( cd "$dir" && exec "$DBMS_MAIN" -D "$dir" < "$dir/in.fifo" > "$dir/out.log" 2>&1 ) &
-    pid=$!
-    CHILD_PIDS+=($pid)
-    exec 9>"$dir/in.fifo"
-    sleep 0.6
-    printf 'admin admin\nUSE DATABASE crashdb\n' >&9
-    sleep 0.4
+    local reached=0 status
+    mkfifo "$dir/in.fifo" "$dir/out.fifo" || exit 2
+    ( cd "$dir" && exec "$DBMS_MAIN" -D "$dir" < "$dir/in.fifo" > "$dir/out.fifo" 2>&1 ) &
+    active_child=$!
+    exec 9>"$dir/in.fifo" 8<"$dir/out.fifo"
+    if drive_to_crash_point "$workload" "$killat"; then reached=1; fi
+    kill -9 "$active_child" 2>/dev/null
+    wait "$active_child" 2>/dev/null
+    status=$?
+    active_child=""
+    exec 9>&- 8<&-
+    rm -f "$dir/in.fifo" "$dir/out.fifo"
 
-    case "$workload" in
-        wal-insert|tde-insert|connection-pool)
-            printf 'BEGIN\n' >&9; sleep 0.2
-            printf 'INSERT INTO crash_t VALUES (1, %s)\n' "'committed-early'" >&9; sleep 0.2
-            printf 'COMMIT\n' >&9; sleep 0.5
-            ;;
-        ddl-mixed)
-            printf 'CREATE INDEX crash_idx ON crash_t (payload)\n' >&9; sleep 0.4
-            printf 'BEGIN\n' >&9; sleep 0.2
-            printf 'INSERT INTO crash_t VALUES (1, %s)\n' "'committed-early'" >&9; sleep 0.2
-            printf 'COMMIT\n' >&9; sleep 0.5
-            ;;
-    esac
-
-    case "$killat" in
-        mid-transaction)
-            printf 'BEGIN\n' >&9; sleep 0.2
-            printf 'INSERT INTO crash_t VALUES (2, %s)\n' "'uncommitted-must-vanish'" >&9; sleep 0.3
-            ;;
-        post-commit)
-            printf 'BEGIN\n' >&9; sleep 0.2
-            printf 'INSERT INTO crash_t VALUES (2, %s)\n' "'committed-late'" >&9; sleep 0.2
-            printf 'COMMIT\n' >&9
-            # Wait until the COMMIT is observable in the session output
-            # before killing: a kill racing the commit flush turns this
-            # into the mid-transaction case and the verify step would
-            # legitimately miss the row.
-            for _ in $(seq 1 40); do
-                sleep 0.1
-                grep -qE "committed|1 row" "$dir/out.log" 2>/dev/null && break
-            done
-            sleep 0.5   # flush margin
-            ;;
-        post-checkpoint)
-            printf 'BEGIN\n' >&9; sleep 0.2
-            printf 'INSERT INTO crash_t VALUES (2, %s)\n' "'committed-late'" >&9; sleep 0.2
-            printf 'COMMIT\n' >&9; sleep 0.5
-            printf 'CHECKPOINT\n' >&9; sleep 0.8
-            ;;
-    esac
-
-    kill -9 "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
-    exec 9>&- 2>/dev/null
-    rm -f "$dir/in.fifo"
-
-    # Verify with a successor process.
-    local want unwant
-    want="committed-early"
-    case "$killat" in
-        mid-transaction) unwant="uncommitted-must-vanish" ;;
-        *)                unwant="" ; want="committed-late" ;;
-    esac
-
-    if verify "$dir" crashdb "$want" "$unwant"; then
+    if [ "$reached" != 1 ] || [ "$status" != 137 ]; then
+        RESULTS+=("FAIL $tag (crash point)"); FAIL=$((FAIL+1))
+    elif verify "$dir" "$killat"; then
         RESULTS+=("PASS $tag")
         PASS=$((PASS+1))
     else
