@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <mutex>
 #include <cstdint>
 #include <exception>
 #include <map>
@@ -1633,8 +1635,8 @@ public:
         CostFn customCost = nullptr;
         void* customCostArg = nullptr;
     };
-    static const CostModel& costModel() { return costModel_; }
-    static void setCostModel(const CostModel& cm) { costModel_ = cm; }
+    static CostModel costModel();
+    static void setCostModel(const CostModel& cm);
     // Convenience setters used by SET handlers.
     static void setCostParameter(const std::string& name, double value);
     static void setCostEnable(const std::string& algo, bool on);
@@ -1647,7 +1649,8 @@ public:
                            double tuples, double pages);
 
 private:
-    static int parallelWorkers_;
+    static std::atomic<int> parallelWorkers_;
+    static std::mutex costMutex_;
     static CostModel costModel_;
 };
 

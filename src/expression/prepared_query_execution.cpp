@@ -1254,7 +1254,8 @@ void PreparedJoinKeyFilter::buildLookup(const std::vector<RowContext>* materiali
     }
     lookupState_ = LookupState::Unavailable;
     const auto* session = currentSession();
-    const size_t workMemKb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+    const size_t workMemKb = session ? session->workMem.effective(defaultValue) : defaultValue;
     const auto workMemBytes = workMemKb > std::numeric_limits<size_t>::max() / 1024
         ? std::numeric_limits<size_t>::max() : workMemKb * 1024;
     const auto limit = workMemBytes / sizeof(LookupEntry);

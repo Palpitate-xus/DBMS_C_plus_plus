@@ -4218,7 +4218,7 @@ void StorageEngine::backgroundArchiveWAL() {
 //   external command   -> not supported for built-in copying; returns empty
 //   empty / unset      -> archiving disabled
 static std::filesystem::path archiveDestinationFromConfig() {
-    const std::string& cmd = g_config.archiveCommand;
+    const auto cmd = g_config.read(&Config::archiveCommand);
     if (cmd.rfind("dir:", 0) == 0) {
         std::string dir = cmd.substr(4);
         while (!dir.empty() && dir.back() == ' ') dir.pop_back();
@@ -18415,7 +18415,8 @@ static std::optional<DBStatus> validateStoredIndexUniqueKeys(StorageEngine& engi
     };
     const auto less = [&comparison](const Key& a, const Key& b) { return comparison.compare(a, b) < 0; };
     const auto* session = currentSession();
-    const size_t kb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+    const size_t kb = session ? session->workMem.effective(defaultValue) : defaultValue;
     const auto budget = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
     sort_detail::BoundedRuns<Key, Codec, decltype(less)> runs(budget, Codec{columns.size()}, less, std::nullopt,
         [](auto& batch, const auto& compare) {
@@ -41412,7 +41413,8 @@ static bool collectCurrentMutationRecordArray(StorageEngine& engine, const std::
     const auto& lookup = *callbacks->recordArrayLookup;
     if (!lookup.physicalRelationId || lookup.physicalRelationId != table.physicalRelationId) return false;
     const auto* session = currentSession();
-    const size_t workMemKb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+    const size_t workMemKb = session ? session->workMem.effective(defaultValue) : defaultValue;
     const size_t byteBudget = std::min(workMemKb, std::numeric_limits<size_t>::max() / 1024) * 1024;
     try {
         const auto rows = readStoredRecordArrayLookup(engine, dbname, table, lookup, byteBudget);
@@ -41440,7 +41442,8 @@ static bool collectCurrentMutationKeyRange(StorageEngine& engine, const std::str
     if (range.physicalRelationId != table.physicalRelationId || range.intervals.empty() ||
         !engine.indexReadSnapshotFence(dbname)) return false;
     const auto* session = currentSession();
-    const size_t workMemKb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+    const size_t workMemKb = session ? session->workMem.effective(defaultValue) : defaultValue;
     const size_t byteBudget = std::min(workMemKb, std::numeric_limits<size_t>::max() / 1024) * 1024;
     // Only the RIDs escape. The existing matcher and writer still read the
     // actual values and recheck the condition after any row-lock wait.
@@ -41553,7 +41556,8 @@ static bool collectJoinedSourceKeyTargets(StorageEngine& engine, const std::stri
     // space for the tree nodes and their vectors, including unmatched keys.
     // Reading the source can run SQL and must happen outside the cache lock.
     const auto* session = currentSession();
-    const size_t kb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+    const size_t kb = session ? session->workMem.effective(defaultValue) : defaultValue;
     const size_t limit = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024 / 192;
     std::map<std::string, std::vector<int64_t>> probes;
     std::map<int64_t, std::vector<size_t>> matches;
@@ -42523,7 +42527,8 @@ std::optional<IncomingIntegerKeys> incomingIntegerKeys(const TableSchema& parent
     const auto to = incomingIntegerField(child, ordinal);
     if (!from || !to) return {};
     const auto* session = currentSession();
-    const size_t kb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+    const size_t kb = session ? session->workMem.effective(defaultValue) : defaultValue;
     const size_t budget = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
     if (count > budget / sizeof(int64_t)) return {};
     IncomingIntegerKeys result{*from, *to, ordinal, {}};
@@ -42656,7 +42661,8 @@ struct CompositeIntegerReferences {
             child.rowLevelSecurity || storage.getIsolationLevel() == IsolationLevel::SERIALIZABLE)
             return {};
         const auto* session = currentSession();
-        const size_t kb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+        const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+        const size_t kb = session ? session->workMem.effective(defaultValue) : defaultValue;
         const size_t budget = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
         if (count > budget / (sizeof(std::vector<int64_t>) + width * sizeof(int64_t))) return {};
         CompositeIntegerReferences result;
@@ -49663,7 +49669,8 @@ std::vector<std::string> StorageEngine::query(
         // no candidate tuples, including from an otherwise usable index.
     } else if (arrayWhere) {
         const auto* session = currentSession();
-        const size_t kb = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+        const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+        const size_t kb = session ? session->workMem.effective(defaultValue) : defaultValue;
         const size_t budget = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
         if (auto candidates = arrayWhere->probe(budget)) {
             for (auto& row : *candidates) {
@@ -61249,8 +61256,8 @@ Lsn StorageEngine::walPageImage(const std::string& dbname, const std::string& ta
     std::vector<char> payload =
         encodeHeapPayload(tablename, pageId, forkNum, 0);
     const auto* session = currentSession();
-    const auto method = session ? session->walCompression.effective(g_config.walCompression)
-                                : g_config.walCompression;
+    const auto defaultValue = g_config.read(&dbms::Config::walCompression);
+    const auto method = session ? session->walCompression.effective(defaultValue) : defaultValue;
     heap_wal_identity::appendPageBytes(payload, pageBuf, pageSize, method == WalCompression::Pglz);
     heap_wal_identity::appendImage(payload, target->physicalId);
     uint8_t info = beforeImage ? XLOG_HEAP_PAGE_BEFORE : XLOG_HEAP_PAGE_AFTER;
@@ -75239,7 +75246,7 @@ std::vector<std::string> StorageEngine::getInheritedChildren(const std::string& 
 // Auto-VACUUM: trigger vacuum when dead tuple count exceeds threshold
 void StorageEngine::maybeAutoVacuum(const std::string& dbname,
                                     const std::string& tablename) {
-    if (!g_config.autoVacuumEnabled) return;
+    if (!g_config.read(&dbms::Config::autoVacuumEnabled)) return;
     auto key = std::make_pair(dbname, tablename);
     size_t count = 0;
     {
@@ -75248,7 +75255,7 @@ void StorageEngine::maybeAutoVacuum(const std::string& dbname,
         if (it == deadTupleCounts_.end()) return;
         count = it->second;
     }
-    if (count >= static_cast<size_t>(g_config.autoVacuumThreshold)) {
+    if (count >= static_cast<size_t>(g_config.read(&dbms::Config::autoVacuumThreshold))) {
         // Defer to the background loop: a synchronous vacuum here ran a
         // full-table compaction on the query path while holding the
         // table's locks, serializing all concurrent statements behind it
@@ -75289,7 +75296,7 @@ void StorageEngine::recordModification(const std::string& dbname,
 
 void StorageEngine::maybeAutoAnalyze(const std::string& dbname,
                                      const std::string& tablename) {
-    if (!g_config.autoAnalyzeEnabled) return;
+    if (!g_config.read(&dbms::Config::autoAnalyzeEnabled)) return;
     // A write command's MVCC view excludes its own current-command changes.
     // Analyze once after successful COMMIT, when all of them are visible.
     if (transactionContext().inTransaction) return;
@@ -75301,7 +75308,7 @@ void StorageEngine::maybeAutoAnalyze(const std::string& dbname,
         if (it == modifyCounts_.end()) return;
         count = it->second;
     }
-    if (count >= static_cast<size_t>(g_config.autoAnalyzeThreshold)) {
+    if (count >= static_cast<size_t>(g_config.read(&dbms::Config::autoAnalyzeThreshold))) {
         if (analyzeTable(dbname, tablename)) {
             std::lock_guard<std::mutex> lock(modifyMutex_);
             const auto found = modifyCounts_.find(key);

@@ -3,6 +3,8 @@
 #include "WalCompressionSetting.h"
 #include <cstddef>
 #include <string>
+#include <mutex>
+#include <utility>
 
 namespace dbms {
 
@@ -68,6 +70,30 @@ struct Config {
 
     // Validate the complete runtime configuration independently of file I/O.
     bool validate() const;
+
+    // Reload constructs and validates a private candidate. Shared readers
+    // take only the value they need, or a coherent copy for related keys.
+    // Never retain a reference to a string owned by a published Config.
+    template<class T>
+    T read(T Config::*field) const {
+        std::lock_guard<std::mutex> lock(publicationMutex());
+        return this->*field;
+    }
+    Config snapshot() const {
+        std::lock_guard<std::mutex> lock(publicationMutex());
+        return *this;
+    }
+    void publish(Config candidate) {
+        std::lock_guard<std::mutex> lock(publicationMutex());
+        *this = std::move(candidate);
+    }
+
+private:
+    static std::mutex& publicationMutex() {
+        // Background archiving can run until the global engine is destroyed.
+        static auto* const mutex = new std::mutex;
+        return *mutex;
+    }
 };
 
 } // namespace dbms

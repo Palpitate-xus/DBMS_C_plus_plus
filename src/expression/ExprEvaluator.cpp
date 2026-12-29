@@ -8189,7 +8189,7 @@ struct SqlSessionSettingFunction {
     }
 
     ExprValue invoke(const std::vector<ExprValue>& args, StorageEngine& engine) const {
-        return invokeSessionSetting(currentSession(), engine, g_config, write, args);
+        return invokeSessionSetting(currentSession(), engine, g_config.snapshot(), write, args);
     }
 };
 

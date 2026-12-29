@@ -81,7 +81,8 @@ struct GroupRowLess {
 
 size_t groupedSortBudgetBytes() {
     const auto* session = currentSession();
-    const auto kib = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+    const auto kib = session ? session->workMem.effective(defaultValue) : defaultValue;
     return kib > std::numeric_limits<size_t>::max() / 1024
         ? std::numeric_limits<size_t>::max() : std::max<size_t>(1, kib) * 1024;
 }

@@ -132,7 +132,6 @@ extern dbms::Config g_config;
 // Forward declare execute() and logSlowQuery() from main.cpp
 extern bool execute(const std::string& rawSql, Session& s);
 extern std::string resolveTableName(Session& s, const std::string& name);
-extern double g_slowQueryThresholdMs;
 extern void logSlowQuery(const std::string& sql, double ms,
                          const std::string& username,
                          const std::string& dbname);
@@ -7565,7 +7564,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
         if (interruptGuard.finishTimer())
             throw DbError("57014", "canceling statement due to statement timeout");
         checkForQueryInterrupt();
-        if (elapsed > g_slowQueryThresholdMs)
+        if (elapsed > g_config.read(&dbms::Config::slowQueryThresholdMs))
             logSlowQuery(sql, elapsed, session.username, session.currentDB);
         dbms::recordSqlStat(sql, elapsed, session.currentDB);
         dbms::recordQueryExecution(sql, elapsed, session.currentDB, true, result.rows.size());
@@ -7666,7 +7665,7 @@ QueryResult executeProtocolQuery(const std::string& sql, Session& session,
     dbms::DmlResult structuredDml = dbms::takeLastDmlResult();
     auto end = std::chrono::steady_clock::now();
     double elapsedMs = std::chrono::duration<double, std::milli>(end - start).count();
-    if (elapsedMs > g_slowQueryThresholdMs) {
+    if (elapsedMs > g_config.read(&dbms::Config::slowQueryThresholdMs)) {
         logSlowQuery(sql, elapsedMs, session.username, session.currentDB);
     }
     dbms::recordSqlStat(sql, elapsedMs, session.currentDB);

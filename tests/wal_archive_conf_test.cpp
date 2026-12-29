@@ -74,7 +74,7 @@ int main() {
         std::filesystem::remove_all(dbname);
         std::filesystem::remove_all(dbname + ".txn_backup");
         std::filesystem::remove_all(".txnid");
-        const std::string archiveDir = "/tmp/archive_conf_test_dest";
+        const std::string archiveDir = std::filesystem::absolute("archive_conf_test_dest").string();
         std::filesystem::remove_all(archiveDir);
 
         {
@@ -115,7 +115,9 @@ int main() {
         // the ready segment and flip the marker.
         {
             StorageEngine engine;
-            g_config.archiveCommand = "dir:" + archiveDir;
+            auto reloaded = g_config.snapshot();
+            reloaded.archiveCommand = "dir:" + archiveDir;
+            g_config.publish(reloaded);
             assert(engine.checkpoint(dbname));
 
             assert(std::filesystem::exists(

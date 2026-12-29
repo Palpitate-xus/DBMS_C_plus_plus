@@ -530,9 +530,7 @@ static void selectCapturedResultColumns(dbms::DmlResult& result,
 // ========================================================================
 // Slow query log enhancements
 // ========================================================================
-double g_slowQueryThresholdMs = 100.0;
 static constexpr size_t MAX_SLOW_LOG_ENTRIES = 100;
-int g_checkpointInterval = 30;  // auto checkpoint every N SQLs
 
 static void invalidatePlanCacheForConfigChange();
 
@@ -558,23 +556,25 @@ static void syncConnectionRuntimeConfig(const dbms::Config& cfg) {
         cfg.poolMode, cfg.poolSize, cfg.maxClientConnections);
 }
 
+// Serialize file read/modify/write with reload, including publication of
+// derived settings. Queries only hold the short-lived Config read lock.
+static std::mutex persistedConfigMutex;
 static bool installReloadedConfig(const dbms::Config& next) {
     // These settings size process-lifetime resources.  A reload must retain
     // their active values; the values already persisted in dbms.conf become
     // effective only when the server starts again.
+    const auto current = g_config.snapshot();
     dbms::Config applied = next;
-    applied.maxConnections = g_config.maxConnections;
-    applied.bufferPoolFrames = g_config.bufferPoolFrames;
-    applied.maxNotifyQueuePages = g_config.maxNotifyQueuePages;
+    applied.maxConnections = current.maxConnections;
+    applied.bufferPoolFrames = current.bufferPoolFrames;
+    applied.maxNotifyQueuePages = current.maxNotifyQueuePages;
     if (!next.validate() ||
         !dbms::setSqlStatsMaxEntries(next.sqlStatsMaxEntries)) {
         return false;
     }
-    g_config = applied;
+    g_config.publish(applied);
     dbms::publishTimeoutDefaults(applied.statementTimeoutMs, applied.lockTimeoutMs,
                                  applied.deadlockTimeoutMs);
-    g_slowQueryThresholdMs = applied.slowQueryThresholdMs;
-    g_checkpointInterval = applied.checkpointInterval;
     dbms::QueryPlanner::setParallelWorkers(
         applied.maxParallelWorkersPerGather);
     syncPlannerCostModel(applied);
@@ -670,8 +670,8 @@ static bool changesPlanCache(dbms::SqlCommand command) {
     }
 }
 
-static void trimPlanCacheLocked() {
-    while (g_queryPlanCache.size() > g_config.queryPlanCacheSize) {
+static void trimPlanCacheLocked(size_t capacity) {
+    while (g_queryPlanCache.size() > capacity) {
         auto oldest = g_queryPlanCache.begin();
         for (auto it = g_queryPlanCache.begin(); it != g_queryPlanCache.end(); ++it) {
             if (it->second.cachedAt < oldest->second.cachedAt) oldest = it;
@@ -683,9 +683,9 @@ static void trimPlanCacheLocked() {
 // A plan is valid only for the planner settings that produced it. Keep this
 // explicit instead of relying on schema invalidation, because SET/ALTER
 // SYSTEM can change plan selection without changing catalog metadata.
-static std::string planCacheSettingsKey() {
+static std::string planCacheSettingsKey(const dbms::Config& config) {
     const auto* session = dbms::currentSession();
-    const auto workMem = session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto workMem = session ? session->workMem.effective(config.workMemKb) : config.workMemKb;
     // This key belongs only to plain EXPLAIN's rendered-text cache. Keep
     // the exact live costs, including SET overrides, rather than rounding
     // nearby settings into the same display result. No retained plan owner
@@ -697,10 +697,10 @@ static std::string planCacheSettingsKey() {
           << cost.cpuTupleCost << ':' << cost.cpuIndexTupleCost << ':' << cost.cpuOperatorCost
           << ':' << cost.enableNestloop << ':' << cost.enableHashJoin << ':' << cost.enableMergeJoin;
     return ":cfg=" + std::to_string(workMem) +
-           ":seq=" + (g_config.enableSeqScan ? "1" : "0") +
-           ":hash=" + (g_config.enableHashJoin ? "1" : "0") +
-           ":merge=" + (g_config.enableMergeJoin ? "1" : "0") +
-           ":parallel=" + std::to_string(g_config.maxParallelWorkersPerGather) +
+           ":seq=" + (config.enableSeqScan ? "1" : "0") +
+           ":hash=" + (config.enableHashJoin ? "1" : "0") +
+           ":merge=" + (config.enableMergeJoin ? "1" : "0") +
+           ":parallel=" + std::to_string(config.maxParallelWorkersPerGather) +
            ":planner_parallel=" + std::to_string(dbms::QueryPlanner::parallelWorkers()) +
            ":live_cost=" + costs.str();
 }
@@ -3525,7 +3525,7 @@ static bool handleResetCommand(const string& sql, Session& s) {
         const auto syntax = parser.parseForBinding(sql);
         if (!syntax.success)
             throw dbms::DbError("42601", syntax.error.empty() ? "invalid RESET " + name : syntax.error);
-        dbms::assignTrackedSetting(s, g_engine, name, g_config,
+        dbms::assignTrackedSetting(s, g_engine, name, g_config.snapshot(),
                                    std::nullopt, dbms::SettingChangeScope::Session);
         cout << "RESET" << endl;
         return false;
@@ -3608,7 +3608,7 @@ static bool applyConfigParam(const string& param, const string& val, bool isGlob
         "enable_nestloop", "enable_hashjoin", "enable_merge_join",
     };
     if (!isGlobal) {
-        dbms::Config candidate = g_config;
+        dbms::Config candidate = g_config.snapshot();
         if (!candidate.setParameter(param, val)) {
             cout << "Invalid value for parameter " << param << endl;
             return true;
@@ -3644,10 +3644,9 @@ static bool applyConfigParam(const string& param, const string& val, bool isGlob
     // ALTER SYSTEM semantics: build from the persisted file so consecutive
     // changes made before a reload do not overwrite one another.  Never
     // change live process or session state on this path.
-    static std::mutex persistedConfigMutex;
     const std::lock_guard<std::mutex> persistedConfigLock(
         persistedConfigMutex);
-    dbms::Config candidate = g_config;
+    dbms::Config candidate = g_config.snapshot();
     if (std::filesystem::exists("dbms.conf") &&
         !candidate.load("dbms.conf")) {
         cout << "Failed to read persisted configuration" << endl;
@@ -4067,7 +4066,7 @@ static std::optional<bool> handleScalarSessionSetting(const string& rawSql, Sess
     using Scope = dbms::SettingChangeScope;
     const auto scope = outsideBlock && scopedSetting ? Scope::ValidateOnly
         : local ? Scope::Local : Scope::Session;
-    dbms::assignTrackedSetting(s, g_engine, name, g_config, value, scope, fromCurrent);
+    dbms::assignTrackedSetting(s, g_engine, name, g_config.snapshot(), value, scope, fromCurrent);
     cout << "SET" << endl;
     return false;
 }
@@ -5712,10 +5711,11 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
     const string& relationIdentity = {}, bool cacheRenderedPlan = true,
     const function<void()>& finishExecution = {}) {
     // A previous rendered document cannot supply this statement's timing.
+    const auto config = g_config.snapshot();
     const bool usePlanCache = cacheRenderedPlan && !opts.analyze && !opts.includeSummary() &&
                              !dbms::QueryPlanner::costModel().customCost &&
-                             g_config.enableQueryPlanCache &&
-                             g_config.queryPlanCacheSize > 0;
+                             config.enableQueryPlanCache &&
+                             config.queryPlanCacheSize > 0;
     string cacheKey = s.currentDB + "::" + inner;
     cacheKey += ":R" + std::to_string(relationIdentity.size()) + ":" + relationIdentity;
     if (opts.buffers) cacheKey += ":B";
@@ -5725,7 +5725,7 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
     if (opts.costs) cacheKey += ":C";
     if (opts.settings) cacheKey += ":S";
     cacheKey += ":P" + std::to_string(dbms::QueryPlanner::parallelWorkers());
-    cacheKey += planCacheSettingsKey();
+    cacheKey += planCacheSettingsKey(config);
     string output;
     bool cacheHit = false;
     dbms::PlanCacheEpoch::Token cacheEpoch = 0;
@@ -5791,8 +5791,8 @@ static bool publishExplainPlan(const function<dbms::OpPtr()>& buildPlan, const s
         if (usePlanCache) {
             std::lock_guard<std::mutex> lock(g_planCacheMutex);
             if (g_planCacheEpoch.accepts(cacheEpoch)) {
-                trimPlanCacheLocked();
-                if (g_queryPlanCache.size() >= g_config.queryPlanCacheSize) {
+                trimPlanCacheLocked(config.queryPlanCacheSize);
+                if (g_queryPlanCache.size() >= config.queryPlanCacheSize) {
                     auto oldest = g_queryPlanCache.begin();
                     for (auto candidate = g_queryPlanCache.begin(); candidate != g_queryPlanCache.end(); ++candidate)
                         if (candidate->second.cachedAt < oldest->second.cachedAt) oldest = candidate;
@@ -20768,6 +20768,7 @@ static bool executePgStatActivityQuery(const string& rawSql,
 // first three.  Do not let the legacy text renderer silently ignore the
 // caller's projection or predicate.
 static dbms::PreparedQueryRows preparedPgSettingsRows(const Session& session) {
+    const auto config = g_config.snapshot();
     dbms::PreparedQueryRows rows;
     const auto add = [&](string name,string value,string unit = string{}) {
         const bool nullUnit = unit.empty();
@@ -20780,36 +20781,36 @@ static dbms::PreparedQueryRows preparedPgSettingsRows(const Session& session) {
         formatted << value;
         return formatted.str();
     };
-    add("max_connections", to_string(g_config.maxConnections));
-    add("shared_buffers", to_string(g_config.bufferPoolFrames), "8kB");
-    add("wal_compression", dbms::walCompressionName(session.walCompression.effective(g_config.walCompression)));
-    add("work_mem", to_string(session.workMem.effective(g_config.workMemKb)), "kB");
+    add("max_connections", to_string(config.maxConnections));
+    add("shared_buffers", to_string(config.bufferPoolFrames), "8kB");
+    add("wal_compression", dbms::walCompressionName(session.walCompression.effective(config.walCompression)));
+    add("work_mem", to_string(session.workMem.effective(config.workMemKb)), "kB");
     add("max_notify_queue_pages",
                to_string(dbms::notificationManager().queueCapacityBytes() / 8192));
-    add("checkpoint_timeout", to_string(g_config.checkpointInterval), "s");
+    add("checkpoint_timeout", to_string(config.checkpointInterval), "s");
     add("statement_timeout", to_string(session.timeouts.get(dbms::TimeoutParameter::Statement)), "ms");
     add("lock_timeout", to_string(session.timeouts.get(dbms::TimeoutParameter::Lock)), "ms");
     add("deadlock_timeout", to_string(session.timeouts.get(dbms::TimeoutParameter::Deadlock)), "ms");
     add("lc_monetary", session.lcMonetary);
-    add("slow_query_threshold_ms", to_string(g_config.slowQueryThresholdMs), "ms");
-    add("enable_seq_scan", g_config.enableSeqScan ? "on" : "off");
-    add("enable_hash_join", g_config.enableHashJoin ? "on" : "off");
-    add("enable_merge_join", g_config.enableMergeJoin ? "on" : "off");
+    add("slow_query_threshold_ms", to_string(config.slowQueryThresholdMs), "ms");
+    add("enable_seq_scan", config.enableSeqScan ? "on" : "off");
+    add("enable_hash_join", config.enableHashJoin ? "on" : "off");
+    add("enable_merge_join", config.enableMergeJoin ? "on" : "off");
     add("max_parallel_workers_per_gather",
-               to_string(g_config.maxParallelWorkersPerGather));
+               to_string(config.maxParallelWorkersPerGather));
     add("seq_page_cost", number(cost.seqPageCost));
     add("random_page_cost", number(cost.randomPageCost));
     add("cpu_tuple_cost", number(cost.cpuTupleCost));
     add("cpu_index_tuple_cost", number(cost.cpuIndexTupleCost));
     add("cpu_operator_cost", number(cost.cpuOperatorCost));
     add("enable_nestloop", cost.enableNestloop ? "on" : "off");
-    add("auto_explain", g_config.autoExplainEnabled ? "on" : "off");
+    add("auto_explain", config.autoExplainEnabled ? "on" : "off");
     add("auto_explain.log_min_duration",
-               to_string(g_config.autoExplainThresholdMs), "ms");
-    add("auto_vacuum", g_config.autoVacuumEnabled ? "on" : "off");
-    add("auto_analyze", g_config.autoAnalyzeEnabled ? "on" : "off");
-    add("password_policy_level", to_string(g_config.passwordPolicyLevel));
-    add("audit_level", to_string(g_config.auditLevel));
+               to_string(config.autoExplainThresholdMs), "ms");
+    add("auto_vacuum", config.autoVacuumEnabled ? "on" : "off");
+    add("auto_analyze", config.autoAnalyzeEnabled ? "on" : "off");
+    add("password_policy_level", to_string(config.passwordPolicyLevel));
+    add("audit_level", to_string(config.auditLevel));
     if (dbms::isExtendedCompatMode(session.compatibilityMode)) {
         const auto poolStats = dbms::ConnectionPool::instance().stats();
         add("pool_mode", poolStats.mode);
@@ -25410,7 +25411,7 @@ static bool executeInternal(const string& rawSql, Session& s,
     dbms::checkForQueryInterrupt();
     if (settingProjection) {
         const auto arguments = dbms::sessionSettingProjectionArguments(*settingProjection, false);
-        auto value = dbms::invokeSessionSetting(&s, g_engine, g_config, settingProjection->write, arguments);
+        auto value = dbms::invokeSessionSetting(&s, g_engine, g_config.snapshot(), settingProjection->write, arguments);
         const auto& column = settingProjection->column;
         cout << column << " \n" << (value.isNull ? "NULL" : value.value) << " \n";
         std::optional<dbms::PreparedQueryRows> typedRows;
@@ -25749,7 +25750,8 @@ static bool executeInternal(const string& rawSql, Session& s,
                 }
                 if (func == "pg_reload_conf") {
                     if (!checkAdmin(s)) return true;
-                    dbms::Config reloaded = g_config;
+                    const std::lock_guard<std::mutex> reloadLock(persistedConfigMutex);
+                    dbms::Config reloaded = g_config.snapshot();
                     const bool reloadOk =
                         std::filesystem::exists("dbms.conf") &&
                         reloaded.load("dbms.conf") &&
@@ -25772,13 +25774,14 @@ static bool executeInternal(const string& rawSql, Session& s,
     }
     // Audit logging
     {
+        const auto auditLevel = g_config.read(&dbms::Config::auditLevel);
         int cat = sqlAuditCategory(sql);
         bool shouldAudit = false;
-        if (g_config.auditLevel >= 3) shouldAudit = true;
-        else if (g_config.auditLevel >= 2 && cat <= 2) shouldAudit = true;
-        else if (g_config.auditLevel >= 1 && cat == 1) shouldAudit = true;
+        if (auditLevel >= 3) shouldAudit = true;
+        else if (auditLevel >= 2 && cat <= 2) shouldAudit = true;
+        else if (auditLevel >= 1 && cat == 1) shouldAudit = true;
         if (shouldAudit) {
-            auditLog(g_config.auditLevel, s.username, s.currentDB, rawSql, "EXEC");
+            auditLog(auditLevel, s.username, s.currentDB, rawSql, "EXEC");
         }
     }
     // Phase 1: Parser integration — classify SQL command via AST parser
@@ -28874,14 +28877,14 @@ static bool executeInternal(const string& rawSql, Session& s,
         const auto* shown = dynamic_cast<const dbms::SetStmt*>(
             showParsed.stmt.get());
         if (shown && shown->isShow && shown->name == "max_parallel_workers_per_gather") {
-            const auto value = to_string(g_config.maxParallelWorkersPerGather);
+            const auto value = to_string(g_config.read(&dbms::Config::maxParallelWorkersPerGather));
             publishStructuredUtilityResult(
                 {shown->name}, {"text"}, {{value}}, {{false}}, "SHOW");
             cout << shown->name << endl << value << endl;
             return false;
         }
         if (shown && shown->isShow) {
-            if (const auto value = dbms::showTrackedSetting(s, shown->name, g_config)) {
+            if (const auto value = dbms::showTrackedSetting(s, shown->name, g_config.snapshot())) {
                 publishStructuredUtilityResult({shown->name}, {"text"}, {{*value}}, {{false}}, "SHOW");
                 cout << shown->name << endl << *value << endl;
                 return false;
@@ -29199,7 +29202,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             }
             cout << "enabled keyring" << endl;
             if (dbms::PageCrypto::enabled()) {
-                cout << "on " << g_config.tdeKeyring << endl;
+                cout << "on " << g_config.read(&dbms::Config::tdeKeyring) << endl;
             } else {
                 cout << "off (none)" << endl;
             }
@@ -29245,7 +29248,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                     "variables") << endl;
                 return true;
             }
-            g_config.printAll();
+            g_config.snapshot().printAll();
             return false;
         }
         if (startsWithKeyword(rest, "compat objects") ||
@@ -29305,7 +29308,7 @@ static bool executeInternal(const string& rawSql, Session& s,
             }
             size_t count = g_engine.getDeadTupleCount(s.currentDB, resolved);
             cout << "dead_tuples " << count << endl;
-            cout << "auto_vacuum_threshold " << g_config.autoVacuumThreshold << endl;
+            cout << "auto_vacuum_threshold " << g_config.read(&dbms::Config::autoVacuumThreshold) << endl;
             return false;
         }
         if (rest == "deadlocks") {
@@ -44360,8 +44363,6 @@ int main(int argc, char* argv[]) {
         std::cerr << "FATAL: invalid runtime configuration" << std::endl;
         return 1;
     }
-    g_slowQueryThresholdMs = g_config.slowQueryThresholdMs;
-    g_checkpointInterval = g_config.checkpointInterval;
     g_engine.getLockManager().setLockTimeout(g_config.lockTimeoutMs);
     g_engine.getLockManager().setDeadlockTimeout(g_config.deadlockTimeoutMs);
     dbms::QueryPlanner::setParallelWorkers(g_config.maxParallelWorkersPerGather);
@@ -44527,19 +44528,18 @@ int main(int argc, char* argv[]) {
             }
             auto end = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(end - start).count();
-            if (timedOut) {
-                logSlowQuery(sql, ms, s.username, s.currentDB);
-            } else if (ms > g_slowQueryThresholdMs) {
+            const auto config = g_config.snapshot();
+            if (timedOut || ms > config.slowQueryThresholdMs) {
                 logSlowQuery(sql, ms, s.username, s.currentDB);
             }
-            if (g_config.autoExplainEnabled && ms >= g_config.autoExplainThresholdMs) {
+            if (config.autoExplainEnabled && ms >= config.autoExplainThresholdMs) {
                 autoExplainLog(sql, ms, s.username, s.currentDB);
             }
             dbms::recordSqlStat(sql, ms, s.currentDB);
             dbms::recordQueryExecution(sql, ms, s.currentDB,
                                        !ok && !timedOut);
-            if (ok && !s.currentDB.empty() && g_checkpointInterval > 0) {
-                if (++sqlCount >= g_checkpointInterval) {
+            if (ok && !s.currentDB.empty() && config.checkpointInterval > 0) {
+                if (++sqlCount >= config.checkpointInterval) {
                     g_engine.checkpoint(s.currentDB);
                     sqlCount = 0;
                 }

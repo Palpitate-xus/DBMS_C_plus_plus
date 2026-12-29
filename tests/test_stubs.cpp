@@ -12,8 +12,8 @@ struct Session;
 
 int g_checkpointInterval = 0;
 double g_slowQueryThresholdMs = 0.0;
-dbms::StorageEngine g_engine __attribute__((weak));
 dbms::Config g_config __attribute__((weak));
+dbms::StorageEngine g_engine __attribute__((weak));
 
 void logSlowQuery(const std::string& sql, double ms,
                   const std::string& username, const std::string& dbname) {

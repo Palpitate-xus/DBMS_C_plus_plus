@@ -19,6 +19,7 @@
 
 // Test-local engine instance (tests don't link main.cpp's global)
 // Must be non-static so DdlExecutor.cpp's extern reference resolves
+dbms::Config g_config;
 dbms::StorageEngine g_engine;
 
 // Stubs for main.cpp helpers referenced by DdlExecutor.cpp / NetworkServer.cpp
@@ -30,7 +31,6 @@ std::string resolveTableName(Session&, const std::string& name) { return name; }
 static std::string g_currentTestDB;
 
 // Stubs for globals defined in main.cpp
-dbms::Config g_config;
 int g_slowQueryThresholdMs = 0;
 int g_checkpointInterval = 0;
 

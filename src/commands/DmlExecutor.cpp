@@ -6148,7 +6148,7 @@ static std::optional<MergeIntegerTupleCandidates> mergeIntegerTupleCandidates(co
     // Every term must be a plain integer equality. Any other term may still
     // need to run on a pair with an UNKNOWN equality, including a NULL key.
     if (!collectKeys(collectKeys, condition) || candidates.columns.size() < 2) return {};
-    const size_t kb = session.workMem.effective(g_config.workMemKb);
+    const size_t kb = session.workMem.effective(g_config.read(&dbms::Config::workMemKb));
     const size_t budget = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
     // Allow for the tree node, separately allocated tuple and row list.
     const size_t rowBytes = 192 + candidates.columns.size() * sizeof(int64_t);
@@ -6180,7 +6180,7 @@ static std::optional<MergeTargetKeys> prepareMergeTargetKeys(const Session& sess
     });
     if (column == table.cols.end()) return {};
     const size_t keyColumn = column - table.cols.begin();
-    const size_t workMemKb = session.workMem.effective(g_config.workMemKb);
+    const size_t workMemKb = session.workMem.effective(g_config.read(&dbms::Config::workMemKb));
     const size_t budget = std::min(workMemKb, std::numeric_limits<size_t>::max() / 1024) * 1024;
     std::vector<int64_t> keys;
     if (sourceRows.size() > budget / (sizeof(int64_t) + sizeof(std::pair<int64_t, int64_t>))) return {};
@@ -7344,7 +7344,7 @@ bool executeMerge(const MergeStmt& stmt, Session& s, bool& fallback,
     const bool haveSources = streamSource ? firstStreamedSource : !sourceRows.empty();
     const bool streamTargets = limitedReturning && (haveSources || !bySourceClauses.empty());
     if (streamTargets) {
-        const size_t kb = s.workMem.effective(g_config.workMemKb);
+        const size_t kb = s.workMem.effective(g_config.read(&dbms::Config::workMemKb));
         const size_t bytes = std::min(kb, std::numeric_limits<size_t>::max() / 1024) * 1024;
         targetScans.resize(access.size());
         // Open every heap on the command view before any target action.

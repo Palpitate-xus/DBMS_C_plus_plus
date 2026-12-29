@@ -195,7 +195,8 @@ public:
 };
 
 // Parallel query support
-int QueryPlanner::parallelWorkers_ = 0;
+std::atomic<int> QueryPlanner::parallelWorkers_{0};
+std::mutex QueryPlanner::costMutex_;
 QueryPlanner::CostModel QueryPlanner::costModel_{};
 
 static size_t sortWorkMemBytes();
@@ -16869,7 +16870,8 @@ void WindowOp::close() {
 
 static size_t effectiveWorkMemKb() {
     const auto* session = currentSession();
-    return session ? session->workMem.effective(g_config.workMemKb) : g_config.workMemKb;
+    const auto defaultValue = g_config.read(&dbms::Config::workMemKb);
+    return session ? session->workMem.effective(defaultValue) : defaultValue;
 }
 
 static size_t sortWorkMemBytes() {
@@ -20475,6 +20477,7 @@ bool isIntegerPrimaryCastEquality(const TableSchema& table, const Expr* predicat
 }
 
 OpPtr QueryPlanner::buildSelectPlan(StorageEngine* engine, const PlanContext& inputContext) {
+    const int configuredWorkers = parallelWorkers();
     auto ctx = inputContext;
     const auto table = engine->getTableSchema(ctx.dbname, ctx.tablename);
     PlanningRelationMetadata relation{engine, ctx, table};
@@ -20570,9 +20573,9 @@ OpPtr QueryPlanner::buildSelectPlan(StorageEngine* engine, const PlanContext& in
         }
     }
     if (!root) {
-        if (!rlsApplies && parallelWorkers_ > 1) {
+        if (!rlsApplies && configuredWorkers > 1) {
             root = std::make_unique<ParallelTableScanOp>(
-                engine, ctx.dbname, ctx.tablename, parallelWorkers_);
+                engine, ctx.dbname, ctx.tablename, configuredWorkers);
         } else {
             root = std::make_unique<TableScanOp>(engine, ctx.dbname, ctx.tablename);
         }
@@ -20675,13 +20678,13 @@ OpPtr QueryPlanner::buildSelectPlan(StorageEngine* engine, const PlanContext& in
     }
 
     if (!ctx.groupByCols.empty()) {
-        root = makeGroupedAggregate(std::move(root), table, ctx, rlsApplies ? 1 : parallelWorkers_);
+        root = makeGroupedAggregate(std::move(root), table, ctx, rlsApplies ? 1 : configuredWorkers);
     } else if (!ctx.aggregateItems.empty()) {
         const auto& tbl = table;
-        if (!rlsApplies && parallelWorkers_ > 1) {
+        if (!rlsApplies && configuredWorkers > 1) {
             root = std::make_unique<ParallelGroupAggregateOp>(
                 std::move(root), tbl, std::vector<std::string>{},
-                ctx.aggregateItems, ctx.havingConds, parallelWorkers_);
+                ctx.aggregateItems, ctx.havingConds, configuredWorkers);
         } else {
             // A plain aggregate is one implicit empty grouping set.  Reusing
             // the same node keeps filtering, visibility, FILTER, DISTINCT
@@ -20706,10 +20709,10 @@ OpPtr QueryPlanner::buildSelectPlan(StorageEngine* engine, const PlanContext& in
             // GatherMerge k-way merges the sorted streams (PG Gather Merge).
             const uint32_t pageCount = engine->tableNumPages(ctx.dbname, ctx.tablename);
             if (!rlsApplies && !ctx.hasExplicitOrderNulls &&
-                parallelWorkers_ > 1 && !engine->inTransaction() &&
+                configuredWorkers > 1 && !engine->inTransaction() &&
                 pageCount > 2 && ctx.conds.empty()) {
                 const int activeWorkers = static_cast<int>(
-                    std::min<size_t>(static_cast<size_t>(parallelWorkers_),
+                    std::min<size_t>(static_cast<size_t>(configuredWorkers),
                                      static_cast<size_t>(pageCount - 1)));
                 using Part = std::vector<std::pair<int64_t, std::string>>;
                 std::vector<Part> parts(static_cast<size_t>(activeWorkers));
@@ -20889,8 +20892,19 @@ static double estimateJoinCost(size_t leftRows, size_t rightRows,
         rightIndexed);
 }
 
+QueryPlanner::CostModel QueryPlanner::costModel() {
+    std::lock_guard<std::mutex> lock(costMutex_);
+    return costModel_;
+}
+
+void QueryPlanner::setCostModel(const CostModel& model) {
+    std::lock_guard<std::mutex> lock(costMutex_);
+    costModel_ = model;
+}
+
 void QueryPlanner::setCostParameter(const std::string& name, double value) {
     if (value < 0) return;
+    std::lock_guard<std::mutex> lock(costMutex_);
     if (name == "seq_page_cost") costModel_.seqPageCost = value;
     else if (name == "random_page_cost") costModel_.randomPageCost = value;
     else if (name == "cpu_tuple_cost") costModel_.cpuTupleCost = value;
@@ -20899,6 +20913,7 @@ void QueryPlanner::setCostParameter(const std::string& name, double value) {
 }
 
 void QueryPlanner::setCostEnable(const std::string& algo, bool on) {
+    std::lock_guard<std::mutex> lock(costMutex_);
     if (algo == "nestloop" || algo == "nlj") costModel_.enableNestloop = on;
     else if (algo == "hashjoin" || algo == "hash") costModel_.enableHashJoin = on;
     else if (algo == "mergejoin" || algo == "merge") costModel_.enableMergeJoin = on;
@@ -20907,17 +20922,17 @@ void QueryPlanner::setCostEnable(const std::string& algo, bool on) {
 double QueryPlanner::costJoinAlgorithm(const std::string& algo,
                                        double leftRows, double rightRows,
                                        bool rightIndexed) {
+    const auto cm = costModel();
     // Custom hook wins when installed and it accepts the algorithm.
-    if (costModel_.customCost) {
-        double custom = costModel_.customCost(algo, leftRows, rightRows,
+    if (cm.customCost) {
+        double custom = cm.customCost(algo, leftRows, rightRows,
                                               rightIndexed);
         if (custom >= 0) return custom;
     }
     // Disabled algorithms price themselves out of consideration.
-    if (algo == "nlj" && !costModel_.enableNestloop) return 1e18;
-    if (algo == "hash" && !costModel_.enableHashJoin) return 1e18;
-    if (algo == "merge" && !costModel_.enableMergeJoin) return 1e18;
-    const CostModel& cm = costModel_;
+    if (algo == "nlj" && !cm.enableNestloop) return 1e18;
+    if (algo == "hash" && !cm.enableHashJoin) return 1e18;
+    if (algo == "merge" && !cm.enableMergeJoin) return 1e18;
     // Costs stay on the row-touch scale so the planner's absolute
     // thresholds (small-table NLJ shortcut, selectivity override) keep
     // their meaning; the GUC parameters modulate relative preferences.
@@ -20946,11 +20961,11 @@ double QueryPlanner::costJoinAlgorithm(const std::string& algo,
 
 double QueryPlanner::costScan(const std::string& strategy,
                               double tuples, double pages) {
-    if (costModel_.customCost) {
-        double custom = costModel_.customCost(strategy, tuples, 0.0, false);
+    const auto cm = costModel();
+    if (cm.customCost) {
+        double custom = cm.customCost(strategy, tuples, 0.0, false);
         if (custom >= 0) return custom;
     }
-    const CostModel& cm = costModel_;
     if (strategy == "seq_scan") {
         return pages * cm.seqPageCost + tuples * cm.cpuTupleCost;
     }
@@ -20986,6 +21001,7 @@ OpPtr QueryPlanner::buildJoinPlan(StorageEngine* engine, const std::string& dbna
                                    const std::set<std::string>& selectCols,
                                    const TableSchema* leftSchema,
                                    const TableSchema* rightSchema) {
+    const int configuredWorkers = parallelWorkers();
     (void)conds;
     (void)selectCols;
 
@@ -21083,10 +21099,10 @@ OpPtr QueryPlanner::buildJoinPlan(StorageEngine* engine, const std::string& dbna
             lTbl, rTbl, lCol, rCol);
     }
     if (chosenAlgo == "hash" && !engine->inTransaction() &&
-        parallelWorkers_ > 1) {
+        configuredWorkers > 1) {
         return std::make_unique<ParallelHashJoinOp>(
             engine, dbname, std::move(leftScan), std::move(rightScan),
-            lTbl, rTbl, lCol, rCol, parallelWorkers_);
+            lTbl, rTbl, lCol, rCol, configuredWorkers);
     }
     if (chosenAlgo == "merge") {
         return std::make_unique<MergeJoinOp>(
@@ -21766,7 +21782,7 @@ std::string QueryPlanner::explain(OpPtr& plan, StorageEngine* engine,
     std::string result;
     CostEstimate total = explainOp(plan.get(), 0, engine, dbname, result, opts);
     if (opts.settings) {
-        auto cfg = g_config;
+        auto cfg = g_config.snapshot();
         result += "Settings: work_mem=" + std::to_string(effectiveWorkMemKb()) + "kB";
         result += ", enable_seqscan=" + std::string(cfg.enableSeqScan ? "on" : "off");
         result += ", enable_hashjoin=" + std::string(cfg.enableHashJoin ? "on" : "off");
@@ -22118,7 +22134,7 @@ static std::string explainJsonDocument(Operator* plan, StorageEngine* engine,
         result += "  \"totalRows\": " + explainInteger(total.rows);
     }
     if (opts.settings) {
-        auto cfg = g_config;
+        auto cfg = g_config.snapshot();
         result += ",\n  \"settings\": {\n";
         result += "    \"workMemKb\": " + std::to_string(effectiveWorkMemKb()) + ",\n";
         result += "    \"enableSeqScan\": " + std::string(cfg.enableSeqScan ? "true" : "false") + ",\n";
