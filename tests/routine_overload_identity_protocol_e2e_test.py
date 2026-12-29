@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Unaccepted R222 reproduction: signature identity, resolution and lifecycle.
-
-The complete corpus must pass the private PG18 reference before acceptance.
-Aliases every expression as v: the separately deferred R217 label/CTE Describe
-work is not an overload oracle and is not resumed by this fixture.
-"""
+"""Check routine signatures, overload resolution and lifecycle against PostgreSQL 18."""
 from compat.numeric_type_review import Review
 from quoted_unqualified_scalar_projection_protocol_e2e_test import Wire, MODES, WIDTHS, PACK, identifier
 import sys

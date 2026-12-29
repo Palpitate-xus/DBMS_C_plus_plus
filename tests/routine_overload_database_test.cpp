@@ -1,4 +1,4 @@
-// R222 real-engine/cold-process checks; unregistered until full acceptance.
+// Verify overload resolution and migration across independent database processes.
 #include "commands/TableManage.h"
 #include "commands/DdlExecutor.h"
 #include "catalog/CatalogService.h"
@@ -10,6 +10,7 @@
 #include "process/OutputCapture.h"
 #include "Session.h"
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <sstream>
@@ -87,9 +88,14 @@ int main(int argc,char** argv) {
     const std::string db=legacyCold?"r222_legacy":"r222_native";
     Session session;session.username="admin";session.permission=1;session.currentDB=db;session.searchPath="r222_a, r222_b, public, pg_catalog";
     auto* previous=currentSession();setCurrentSession(&session);struct Restore{Session* before;~Restore(){setCurrentSession(before);}} restore{previous};
-    if(cold){verifyFamily(checks,g_engine,db);std::cout<<"ROUTINE_DATABASE_COLD_COMPLETE "<<checks.controls<<" FAILURES "<<checks.failures<<'\n';return checks.failures?1:0;}
+    if (cold) {
+        checks.test("failed create is absent after reopen", [&] {
+            require(g_engine.getUDFBySignature(db, "pick", {701}, "r222_a").expression.empty(),
+                    "failed function survived restart");
+        });
+        verifyFamily(checks,g_engine,db);std::cout<<"ROUTINE_DATABASE_COLD_COMPLETE "<<checks.controls<<" FAILURES "<<checks.failures<<'\n';return checks.failures?1:0;}
     if(legacyCold){checks.test("migrated legacy body after exec",[&]{value(g_engine,db,"public.legacy_i(4)",23,"6");});checks.test("other overload after exec",[&]{value(g_engine,db,"public.legacy_i('x'::text)",25,"text");});std::cout<<"ROUTINE_DATABASE_LEGACY_COLD_COMPLETE "<<checks.controls<<" FAILURES "<<checks.failures<<'\n';return checks.failures?1:0;}
-    if(argc!=2)return 2;
+    if(argc!=1)return 2;
     checks.test("private database",[&]{require(g_engine.createDatabase(db)==DBStatus::OK,"create database failed");});
     for(const auto& schema:{"r222_a","r222_b"})checks.test("schema",[&]{ddl(std::string("CREATE SCHEMA ")+schema,session);});
     for(const auto& item:definitions)checks.test("create independent input signature "+item.input,[&]{ddl("CREATE FUNCTION r222_a.pick("+item.args+") RETURNS "+item.output+" LANGUAGE SQL IMMUTABLE AS $$SELECT "+item.body+"$$",session);});
@@ -105,12 +111,47 @@ int main(int argc,char** argv) {
     checks.test("typed DROP rollback",[&]{require(g_engine.beginTransaction(db)==DBStatus::OK,"begin failed");ddl("DROP FUNCTION r222_a.pick(integer)",session);require(g_engine.getUDFBySignature(db,"pick",{23},"r222_a").expression.empty(),"wrong exact drop");require(g_engine.rollbackTransaction()==DBStatus::OK,"rollback failed");require(g_engine.getUDFBySignature(db,"pick",{23},"r222_a").oid==original,"drop rollback changed oid");});
     checks.test("rename then move and return",[&]{ddl("ALTER FUNCTION r222_a.pick(integer) RENAME TO renamed",session);require(g_engine.getUDFBySignature(db,"renamed",{23},"r222_a").oid==original,"rename changed oid");ddl("ALTER FUNCTION r222_a.renamed(integer) SET SCHEMA r222_b",session);require(g_engine.getUDFBySignature(db,"renamed",{23},"r222_b").oid==original,"namespace move changed oid");ddl("ALTER FUNCTION r222_b.renamed(integer) SET SCHEMA r222_a",session);ddl("ALTER FUNCTION r222_a.renamed(integer) RENAME TO pick",session);});
     checks.test("multiple DROP validates before mutation",[&]{ddl("DROP FUNCTION r222_a.pick(integer),r222_a.pick(missing_r222_type)",session,"42704");require(g_engine.getUDFBySignature(db,"pick",{23},"r222_a").oid==original,"failed multi-drop erased existing function");});
-    checks.test("IO failure restores function/catalog state",[&]{index_file::failNextDirectorySyncForTesting();ddl("CREATE FUNCTION r222_a.pick(p double precision) RETURNS double precision LANGUAGE SQL AS $$SELECT 6.5$$",session,"58030");require(g_engine.getUDFBySignature(db,"pick",{701},"r222_a").expression.empty(),"failed create left function");});
+    const auto failedCreate = [&] {
+        index_file::failNextDirectorySyncForTesting();
+        ddl("CREATE FUNCTION r222_a.pick(p double precision) RETURNS double precision "
+            "LANGUAGE SQL AS $$SELECT 6.5$$", session, "58030");
+        require(g_engine.getUDFBySignature(db,"pick",{701},"r222_a").expression.empty(),
+                "failed create left function");
+    };
+    checks.test("I/O failure before a standalone DDL statement", [&] {
+        failedCreate();
+        require(!g_engine.inTransaction(), "failed statement left a transaction");
+    });
+    checks.test("I/O failure in an existing transaction", [&] {
+        require(g_engine.beginTransaction(db) == DBStatus::OK, "begin");
+        failedCreate();
+        require(g_engine.inTransaction(), "failed snapshot rolled back the parent transaction");
+        require(g_engine.rollbackTransaction() == DBStatus::OK, "rollback");
+    });
     verifyFamily(checks,g_engine,db);
     checks.test("real cold process catalog and bodies",[&]{child(std::filesystem::absolute(argv[0]).string(),{"--cold"});});
 
-    checks.test("actual historical producer",[&]{child(std::filesystem::absolute(argv[1]).string(),{"r222_legacy"});});
     session.currentDB="r222_legacy";session.searchPath="public, pg_catalog";
+    checks.test("legacy PARAMS2 files", [&] {
+        require(g_engine.createDatabase(session.currentDB) == DBStatus::OK, "create legacy database");
+        ddl("CREATE SCHEMA legacy_ns", session);
+        const auto root = std::filesystem::path(session.currentDB) / ".funcs";
+        const auto legacy = [&](const std::string& file, const std::string& declaration,
+                                const std::string& body, const std::string& result, bool strict) {
+            const auto path = root / (file + ".func");
+            std::filesystem::create_directories(path.parent_path());
+            // Fixed historical bytes, independent of the current writer.
+            std::ofstream output(path, std::ios::binary);
+            output << "PARAMS2:" << declaration << "\nSELECT " << body
+                   << "\ni\nsql\nRETURNS:" << result << "\nSTRICT:" << int(strict) << "\n";
+            output.close();
+            require(bool(output), "write " + path.string());
+        };
+        legacy("legacy_i", "1:p7:integer", "p+1", "integer", true);
+        legacy("legacy_zero", "", "17", "integer", false);
+        legacy(".namespaces/legacy_ns/legacy_many", "1:p7:integer1:q4:text", "p+2", "integer", false);
+        legacy("legacy_numeric", "1:p12:numeric(8,2)", "p", "numeric", false);
+    });
     checks.test("real PARAMS2 legacy declaration",[&]{const auto old=g_engine.getUDFBySignature(session.currentDB,"legacy_i",{23});require(old.paramNames==std::vector<std::string>{"p"}&&old.language=="sql"&&old.returnTypeOid==23&&old.strict,"legacy declaration changed");value(g_engine,session.currentDB,"legacy_i(4)",23,"5");value(g_engine,session.currentDB,"legacy_i(NULL::integer)",23,"",true);});
     checks.test("real zero-argument legacy",[&]{value(g_engine,session.currentDB,"legacy_zero()",23,"17");});
     checks.test("real namespaced multi-argument legacy",[&]{value(g_engine,session.currentDB,"legacy_ns.legacy_many(4,'x')",23,"6");});

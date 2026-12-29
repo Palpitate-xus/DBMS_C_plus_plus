@@ -1,4 +1,4 @@
-// Standalone R222 candidate-layer checks. Not registered or DB acceptance.
+// Storage-level tests for overload identity, legacy files and atomic writes.
 #include "commands/RoutineStore.h"
 #include "access/IndexFileUtil.h"
 #include "common/DbError.h"

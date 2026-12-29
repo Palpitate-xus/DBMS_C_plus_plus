@@ -162,12 +162,11 @@ bool DdlTransaction::begin(SnapshotTiming timing) {
                                   "could not acquire database transaction ownership");
                 engine_.lockDatabaseForDdl();
             } else if (snapshotRollbackEnabled_ && !prepareSnapshot()) {
-                active_ = false;
-                return false;
+                throw DbError("58030", "could not create DDL rollback snapshot");
             }
         } catch (const DbError&) {
-            // A lock-timeout error belongs to the surrounding SQL
-            // transaction. Do not let this statement wrapper roll it back.
+            // The caller owns the surrounding SQL transaction, including
+            // recovery from a lock timeout or a failed snapshot.
             active_ = false;
             throw;
         }
@@ -184,6 +183,8 @@ bool DdlTransaction::begin(SnapshotTiming timing) {
     if (st == DBStatus::LOCK_CONFLICT) {
         throw DbError("55P03", "could not obtain database transaction lock");
     }
+    if (st == DBStatus::IO_ERROR)
+        throw DbError(sqlstateForDBStatus(st), "could not start DDL transaction");
     active_ = (st == DBStatus::OK);
     startedByUs_ = active_;
     if (startedByUs_ && !deferSnapshot) {
@@ -193,9 +194,12 @@ bool DdlTransaction::begin(SnapshotTiming timing) {
             engine_.restoreTransactionBackupBeforeRowUndo(true);
         }
         if (snapshotRollbackEnabled_ && !engine_.createTransactionBackup()) {
-            engine_.rollbackTransaction();
+            const auto status = engine_.rollbackTransaction();
             active_ = false;
             startedByUs_ = false;
+            if (status != DBStatus::OK)
+                throw DbError(sqlstateForDBStatus(status), "could not roll back failed DDL snapshot");
+            throw DbError("58030", "could not create DDL rollback snapshot");
         }
     }
     return active_;
