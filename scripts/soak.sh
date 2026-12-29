@@ -7,47 +7,62 @@
 # mixed INSERT/SELECT/UPDATE/DELETE workload on its own key range for the
 # configured duration.
 #
-# Afterwards verifies:
-#   - the server process is still alive,
-#   - per-worker invariants hold (rows carry only their own worker id),
-#   - the database reopens cleanly after a controlled CHECKPOINT
-#     (crash-recovery sanity on the soaked state).
+# Every statement must succeed and affect exactly the expected rows. Check
+# all columns against the acknowledged workload before stopping the server,
+# on restart, and after an explicit CHECKPOINT and a second restart.
+# tests/crash_matrix_test.sh covers abrupt process termination separately.
 #
 # Usage:
 #   scripts/soak.sh [duration-seconds] [clients]
 #   DURATION=1800 CLIENTS=8 scripts/soak.sh
 #   PORT=15432 scripts/soak.sh 60 4
 #
-# Defaults: 1800s (30 min), 6 clients.  CI uses a short run:
+# Defaults: 1800s (30 min), 6 clients. Example of a short run:
 #   scripts/soak.sh 60 4
 
-set -u
+set -euo pipefail
+ulimit -c 0
 
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DBMS_MAIN="${DBMS_MAIN:-${SRC_DIR}/dbms_main}"
 DURATION="${DURATION:-${1:-1800}}"
 CLIENTS="${CLIENTS:-${2:-6}}"
-# Random free port by default so repeated runs never collide with a
-# TIME_WAIT or orphaned server from a previous invocation.
-PORT="${PORT:-$((20000 + RANDOM % 20000))}"
+# The server must confirm listening on its own port before workers start.
+if [[ -z "${PORT:-}" ]]; then
+    PORT="$(python3 - <<'PYEOF'
+import socket
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PYEOF
+)"
+fi
 
 if [ ! -x "$DBMS_MAIN" ]; then
     echo "[soak] dbms_main not found at $DBMS_MAIN" >&2
     exit 2
 fi
 
-WORK="$(mktemp -d /tmp/dbms_soak.XXXXXX)"
+if ! [[ $DURATION =~ ^[1-9][0-9]*$ && $CLIENTS =~ ^[1-9][0-9]*$ ]]; then
+    echo "[soak] duration and client count must be positive integers" >&2
+    exit 2
+fi
+DBMS_MAIN="$(realpath "$DBMS_MAIN")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/dbms_soak.XXXXXX")"
+export DBMS_DATA_DIR="$WORK"
 SERVER_PID=""
 cleanup() {
-    if [ -n "$SERVER_PID" ]; then
-        kill -9 "$SERVER_PID" 2>/dev/null
-        # Belt and braces: any dbms_main still holding this workdir must
-        # die, or its wal.lock stalls later verification runs.
-        pkill -9 -f "dbms_main .*--server $PORT" 2>/dev/null
-    fi
-    if [ "${SOAK_KEEP_DIR:-0}" != "1" ]; then rm -rf "$WORK"; fi
+    # Only stop processes launched by this shell. A port number cannot
+    # establish ownership if bind failed or two tests chose the same port.
+    local pid
+    for pid in $(jobs -pr); do
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    if [ "${SOAK_KEEP_DIR:-0}" != "1" ]; then rm -rf -- "$WORK"; fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 echo "[soak] dbms_main:  $DBMS_MAIN"
 echo "[soak] duration:   ${DURATION}s"
@@ -79,157 +94,66 @@ PYEOF
     | timeout 60 "$DBMS_MAIN" > "$WORK/setup.log" 2>&1) || {
     echo "[soak] FATAL: database setup failed"; tail -5 "$WORK/setup.log"; exit 1; }
 
-# Known v0.1 world-stop characteristic (RELEASE-NOTES.md): under
-# concurrent load the engine periodically stalls ALL connections for
-# ~30s (observed at regular intervals regardless of the statement-count
-# checkpoint interval; root cause under investigation — see the soak
-# findings in docs/production-status.md).  Clients that retry through
-# the stall recover; the soak therefore treats sub-threshold error
-# rates as pass-with-note and hard-fails only on server death,
-# invariant violations, or a dominant error rate.
-printf 'checkpoint_interval=1000000\n' > "$WORK/dbms.conf"
+# All workers use the same server. Finish schema creation before the first
+# query so a worker cannot race the CREATE TABLE statement.
+client=(python3 "$SRC_DIR/scripts/soak_client.py" --port "$PORT" --db soakdb)
+start_server() {
+    local log="$WORK/server_$1.log"
+    (cd "$WORK" && exec "$DBMS_MAIN" --data-dir "$WORK" --server "$PORT" --insecure >"$log" 2>&1) &
+    SERVER_PID=$!
+    for _ in $(seq 1 300); do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
+        if grep -qi 'listening' "$log" 2>/dev/null; then return; fi
+        sleep 0.1
+    done
+    echo "[soak] server failed to start" >&2
+    tail -10 "$log" >&2
+    return 1
+}
 
-# --- server ----------------------------------------------------------------
-# --insecure: the soak harness runs on loopback with no TLS certs; the
-# wire protocol still performs SCRAM-SHA-256 authentication.
-# NOTE: run via exec so $! is the SERVER's pid, not a subshell's — a
-# mismatched pid leaves the real server alive holding wal.lock, which
-# stalls every later process opening the database directory.
-(cd "$WORK" && exec "$DBMS_MAIN" --data-dir "$WORK" --server "$PORT" --insecure > "$WORK/server.log" 2>&1) &
-SERVER_PID=$!
+stop_server() {
+    local status=0
+    kill -TERM "$SERVER_PID"
+    for _ in $(seq 1 300); do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            wait "$SERVER_PID" || status=$?
+            SERVER_PID=""
+            if [ "$status" -eq 0 ] || [ "$status" -eq 143 ]; then return 0; fi
+            echo "[soak] unexpected server exit $status" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    echo "[soak] server shutdown timed out" >&2
+    return 1
+}
 
-# Wait for the accept loop to come up.
-for _ in $(seq 1 50); do
-    if grep -qi "listening\|server.*start\|accept" "$WORK/server.log" 2>/dev/null; then break; fi
-    if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
-    sleep 0.2
-done
-sleep 0.5
-if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "[soak] FATAL: server died during startup"; tail -10 "$WORK/server.log"; exit 1
-fi
-
-# Workload schema is created through the SERVER's own protocol connection
-# (worker 1 bootstraps; --bootstrap-sql).  A second CLI process touching
-# the same data directory while the server holds it was observed to kill
-# the server outright — the single-writer constraint documented in
-# docs/PACKAGING.md applies to the harness too.
-
-# --- clients ----------------------------------------------------------------
-echo "[soak] starting $CLIENTS protocol clients for ${DURATION}s ..."
-declare -a CPIDS
+start_server load
+"${client[@]}" --bootstrap-sql "CREATE TABLE soak_t (id BIGINT PRIMARY KEY, worker INT, seq INT, payload VARCHAR(64)); CREATE INDEX soak_idx ON soak_t (worker)"
+declare -a CPIDS=()
 for i in $(seq 1 "$CLIENTS"); do
-    if [ "$i" -eq 1 ]; then
-        ( cd "$WORK" && python3 "$SRC_DIR/scripts/soak_client.py" \
-            --port "$PORT" --db soakdb --worker "$i" --duration "$DURATION" \
-            --bootstrap-sql "CREATE TABLE soak_t (id BIGINT PRIMARY KEY, worker INT, seq INT, payload VARCHAR(64)); CREATE INDEX soak_idx ON soak_t (worker)" \
-            > "$WORK/client_$i.json" 2> "$WORK/client_$i.err" ) &
-    else
-        ( cd "$WORK" && python3 "$SRC_DIR/scripts/soak_client.py" \
-            --port "$PORT" --db soakdb --worker "$i" --duration "$DURATION" \
-            > "$WORK/client_$i.json" 2> "$WORK/client_$i.err" ) &
-    fi
+    "${client[@]}" --worker "$i" --duration "$DURATION" \
+        > "$WORK/client_$i.json" 2> "$WORK/client_$i.err" &
     CPIDS+=($!)
 done
-
-CLIENT_FAILED=0
-for pid in "${CPIDS[@]}"; do
-    wait "$pid" || CLIENT_FAILED=$((CLIENT_FAILED+1))
-done
-
-# --- aggregate ---------------------------------------------------------------
-TOTAL_OPS=0 TOTAL_ERR=0 TOTAL_ROWS=0
-for i in $(seq 1 "$CLIENTS"); do
-    if [ -s "$WORK/client_$i.json" ]; then
-        line="$(tail -1 "$WORK/client_$i.json")"
-        ops="$(echo "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ops",0))' 2>/dev/null || echo 0)"
-        errs="$(echo "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("errors",0))' 2>/dev/null || echo 1)"
-        rows="$(echo "$line" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("rows",0))' 2>/dev/null || echo 0)"
-        TOTAL_OPS=$((TOTAL_OPS+ops)); TOTAL_ERR=$((TOTAL_ERR+errs)); TOTAL_ROWS=$((TOTAL_ROWS+rows))
-        if [ "$errs" != "0" ]; then
-            echo "[soak] worker $i reported $errs errors:"
-            tail -1 "$WORK/client_$i.json" 2>/dev/null | sed 's/^/    /'
-        fi
-    else
-        TOTAL_ERR=$((TOTAL_ERR+1)); echo "[soak] worker $i produced no summary"
-        tail -3 "$WORK/client_$i.err" 2>/dev/null | sed 's/^/    /'
+for i in "${!CPIDS[@]}"; do
+    if ! wait "${CPIDS[$i]}"; then
+        echo "[soak] worker $((i+1)) failed" >&2
+        tail -10 "$WORK/client_$((i+1)).err" >&2
+        exit 1
     fi
 done
 
-echo
-echo "[soak] client processes failed: $CLIENT_FAILED"
-echo "[soak] successful statements:   $TOTAL_OPS"
-echo "[soak] errors:                 $TOTAL_ERR"
-echo "[soak] inserted rows:          $TOTAL_ROWS"
-
-# --- server liveness ---------------------------------------------------------
-if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "[soak] FATAL: server process died during the soak"
-    tail -15 "$WORK/server.log"
-    exit 1
-fi
-echo "[soak] server alive after load: yes"
-
-# Shut the server down before verifying: a second process opening the
-# same database directory while the server holds it stalls indefinitely
-# (documented single-writer constraint — docs/PACKAGING.md).  Stopping
-# here doubles as a restart-recovery check: every verification query
-# below runs through WAL recovery on a fresh process.
-kill "$SERVER_PID" 2>/dev/null
-for _ in $(seq 1 50); do
-    kill -0 "$SERVER_PID" 2>/dev/null || break
-    sleep 0.2
-done
-kill -9 "$SERVER_PID" 2>/dev/null
-wait "$SERVER_PID" 2>/dev/null
-SERVER_PID=""
-echo "[soak] server stopped cleanly; verification runs post-restart"
-
-# --- invariants + clean reopen ------------------------------------------------
-# The verification client may itself land inside a world-stop stall; the
-# 120s budget covers one full documented stall cycle.
-POST_OK=0
-for attempt in 1 2; do
-    if (cd "$WORK" && printf "admin admin\nUSE DATABASE soakdb;\nSELECT COUNT(*) FROM soak_t;\nSELECT COUNT(*) FROM soak_t WHERE worker NOT BETWEEN 1 AND $CLIENTS;\nexit\n" \
-          | timeout 120 "$DBMS_MAIN" > "$WORK/post.log" 2>&1); then
-        POST_OK=1; break
-    fi
-    sleep 5
-done
-if [ "$POST_OK" -ne 1 ]; then
-    echo "[soak] FATAL: post-soak verification query failed (after retry)"; tail -8 "$WORK/post.log"; exit 1
-fi
-if grep -qi "^error\|FATAL" "$WORK/post.log"; then
-    echo "[soak] FATAL: post-soak verification reported errors"
-    grep -i "^error\|FATAL" "$WORK/post.log" | head -4; exit 1
-fi
-echo "[soak] post-soak row counts: $(grep -cE '^[0-9]+$' "$WORK/post.log") result row(s)"
-
-if ! (cd "$WORK" && printf 'admin admin\nUSE DATABASE soakdb;\nCHECKPOINT;\nSELECT COUNT(*) FROM soak_t;\nexit\n' \
-      | timeout 90 "$DBMS_MAIN" > "$WORK/reopen.log" 2>&1); then
-    echo "[soak] FATAL: post-soak CHECKPOINT/reopen failed"; tail -8 "$WORK/reopen.log"; exit 1
-fi
-echo "[soak] checkpoint + reopen: OK"
-
-echo
-echo "=================================================================="
-# Error budget: transient stalls (known v0.1 world-stop) recover via
-# client retry; a dominant failure rate means a real defect.
-# SERVER_PID was cleared after the deliberate shutdown above, so server
-# liveness was already asserted at the "server alive after load" gate;
-# here only client crashes count as hard failures.
-if [ "$CLIENT_FAILED" -ne 0 ]; then
-    echo "[soak] RESULT: FAIL (client crash; errors=$TOTAL_ERR)" >&2
-    exit 1
-fi
-ATTEMPTED=$((TOTAL_OPS + TOTAL_ERR))
-if [ "$ATTEMPTED" -gt 0 ] && [ "$TOTAL_ERR" -gt $(( ATTEMPTED / 2 )) ]; then
-    echo "[soak] RESULT: FAIL (dominant error rate: $TOTAL_ERR/$ATTEMPTED)" >&2
-    exit 1
-fi
-if [ "$TOTAL_ERR" -eq 0 ]; then
-    echo "[soak] RESULT: PASS (ops=$TOTAL_OPS rows=$TOTAL_ROWS duration=${DURATION}s clients=$CLIENTS)"
-else
-    echo "[soak] RESULT: PASS-WITH-NOTES (ops=$TOTAL_OPS errors=$TOTAL_ERR/$ATTEMPTED — within the documented world-stop tolerance; rows=$TOTAL_ROWS)"
-fi
-exit 0
+verify=(--verify-dir "$WORK" --clients "$CLIENTS")
+echo "[soak] checking all live rows"
+"${client[@]}" "${verify[@]}"
+stop_server
+start_server recovery
+echo "[soak] checking recovered rows before checkpoint"
+"${client[@]}" "${verify[@]}" --checkpoint
+stop_server
+start_server checkpoint
+echo "[soak] checking rows after checkpoint and restart"
+"${client[@]}" "${verify[@]}"
+stop_server
+echo "[soak] RESULT: PASS (duration=${DURATION}s clients=$CLIENTS)"

@@ -7,14 +7,9 @@ postgres_protocol_test.py, but as a sustained load generator:
   usage: soak_client.py --host H --port P --user admin --pass admin \
                         --db soakdb --worker ID --duration S [--rate R]
 
-Each worker loops over a mixed INSERT/SELECT/UPDATE/DELETE workload on
-its own key range (no cross-worker contention; the interesting axis is
-concurrent access to shared buffers/WAL/locks, not logical conflicts)
-and prints a one-line JSON summary at the end:
-
-  {"worker": 1, "ops": 1234, "errors": 0, "rows": 118, "seq": 1240}
-
-Errors are counted but not fatal; the harness aggregates and decides.
+Each worker owns a distinct key range. It checks every command tag and
+read before recording its final live rows. A fresh server can compare all
+workers' summaries against its actual contents using --verify-dir.
 """
 
 import argparse
@@ -22,7 +17,9 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
+from pathlib import Path
 import socket
 import struct
 import sys
@@ -50,6 +47,8 @@ def recv_exact(sock, n: int) -> bytes:
 def recv_message(sock):
     kind = recv_exact(sock, 1)
     (length,) = struct.unpack("!I", recv_exact(sock, 4))
+    if length < 4:
+        raise RuntimeError(f"invalid message length {length}")
     body = recv_exact(sock, length - 4)
     return kind, body
 
@@ -108,13 +107,18 @@ def run_scram(sock, user: str, password: str, cnonce: str) -> None:
     (code,) = struct.unpack("!I", body[:4])
     assert code == 12, code
 
+
+
+def finish_startup(sock):
     # Drain AuthenticationOk / parameter statuses / BackendKeyData until
     # ReadyForQuery.  Ordering of S/K relative to the final R varies, so
     # accept them in any order like the protocol regression does.
     while True:
         kind, body = recv_message(sock)
         if kind == b"Z":
-            break
+            if body != b"I":
+                raise RuntimeError(f"unexpected startup status {body!r}")
+            return
         if kind == b"E":
             raise RuntimeError("post-auth error: %r" % body)
         # S, K, R(0) all fine in any order.
@@ -153,154 +157,165 @@ def connect(host: str, port: int, user: str, password: str, database: str):
     if code == 10:  # SASL
         cnonce = base64.b64encode(os.urandom(18)).decode()
         run_scram(sock, user, password, cnonce)
-    elif code == 0:
-        pass  # trust
-    else:
+    elif code != 0:
         raise RuntimeError("unsupported auth code %d" % code)
+    finish_startup(sock)
     return sock
 
 
-def simple_query(sock, sql: str) -> str:
-    payload = b"Q" + struct.pack("!I", len(sql.encode()) + 4 + 1) \
-        + sql.encode() + b"\x00"
-    send_packet(sock, payload)
-    out = []
+def simple_query(sock, sql, expected_tag=None, expected_rows=None):
+    query = sql.encode() + b"\0"
+    send_packet(sock, b"Q" + struct.pack("!I", len(query) + 4) + query)
+    rows = []
+    tags = []
     while True:
         kind, body = recv_message(sock)
         if kind == b"E":
-            fields = {}
-            for part in body.split(b"\x00"):
-                if part:
-                    fields[chr(part[0])] = part[1:].decode(errors="replace")
-            out.append("ERROR: " + fields.get("M", "?"))
+            fields = {part[:1]: part[1:].decode(errors="replace")
+                      for part in body.split(b"\0") if part}
+            raise RuntimeError(f"{sql}: {fields.get(b'C')} {fields.get(b'M')}")
+        if kind == b"D":
+            count, = struct.unpack_from("!H", body)
+            offset = 2
+            row = []
+            for _ in range(count):
+                size, = struct.unpack_from("!i", body, offset)
+                offset += 4
+                if size < -1 or offset + size > len(body):
+                    raise RuntimeError(f"invalid field length {size}")
+                row.append(None if size == -1 else body[offset:offset + size].decode())
+                offset += max(0, size)
+            if offset != len(body):
+                raise RuntimeError("unexpected bytes at the end of a row")
+            rows.append(row)
+        if kind == b"C":
+            if not body.endswith(b"\0") or b"\0" in body[:-1]:
+                raise RuntimeError(f"invalid command tag {body!r}")
+            tags.append(body[:-1].decode())
         if kind == b"Z":
-            return "\n".join(out)
+            if body != b"I" or len(tags) != 1 or (expected_tag is not None and tags != [expected_tag]):
+                raise RuntimeError(f"{sql}: expected {expected_tag}, got {tags}, status {body!r}")
+            if expected_rows is not None and rows != expected_rows:
+                first = next((i for i, (a, b) in enumerate(zip(expected_rows, rows)) if a != b),
+                             min(len(expected_rows), len(rows)))
+                raise RuntimeError(f"{sql}: mismatch at row {first + 1}, "
+                                   f"expected {expected_rows[first:first + 1]}, got {rows[first:first + 1]}")
+            return
 
 
-# ---------------------------------------------------------------------------
-# Worker loop
-# ---------------------------------------------------------------------------
+def run_worker(sock, worker, duration, rate):
+    # Grow a small working set, then evict the oldest row. Every UPDATE and
+    # DELETE must match a successful insert, even after wrapping the window.
+    live = {}
+    inserted = updated = deleted = reads = 0
+    started = time.monotonic()
+    deadline = started + duration
+    operations = 0
+    while time.monotonic() < deadline:
+        if rate:
+            delay = min(started + operations / rate, deadline) - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            if time.monotonic() >= deadline:
+                break
+        kind = operations % 4
+        seq = operations // 4 + 1
+        if kind == 0:
+            if seq >= 10_000_000:
+                raise RuntimeError("worker key range exhausted")
+            key = worker * 10_000_000 + seq
+            payload = f"p-{worker}-{seq}"
+            simple_query(sock, f"INSERT INTO soak_t VALUES ({key},{worker},{seq},'{payload}')",
+                         "INSERT 0 1", [])
+            live[seq] = [str(key), str(worker), str(seq), payload]
+            inserted += 1
+        elif kind == 2:
+            payload = f"u-{worker}-{seq}"
+            simple_query(sock, f"UPDATE soak_t SET payload = '{payload}' "
+                         f"WHERE worker = {worker} AND seq = {seq}", "UPDATE 1", [])
+            live[seq][3] = payload
+            updated += 1
+        elif kind == 3 and (seq % 2 == 0 or len(live) > 64):
+            oldest = next(iter(live))
+            simple_query(sock, f"DELETE FROM soak_t WHERE worker = {worker} AND seq = {oldest}",
+                         "DELETE 1", [])
+            del live[oldest]
+            deleted += 1
+        else:
+            simple_query(sock, f"SELECT id,worker,seq,payload FROM soak_t WHERE worker = {worker} "
+                         "ORDER BY seq", f"SELECT {len(live)}", list(live.values()))
+            reads += 1
+        operations += 1
+    return dict(worker=worker, ops=operations, errors=0, rows=inserted, reads=reads,
+                updates=updated, deletes=deleted, live=list(live.values()))
 
-def main() -> int:
+
+def verify_workers(sock, directory, clients):
+    expected = []
+    totals = dict(ops=0, rows=0, reads=0, updates=0, deletes=0)
+    for worker in range(1, clients + 1):
+        result = json.loads((directory / f"client_{worker}.json").read_text())
+        if result["worker"] != worker or result["errors"]:
+            raise RuntimeError(f"bad summary for worker {worker}")
+        for key in totals:
+            if result[key] <= 0:
+                raise RuntimeError(f"worker {worker} had no {key}, increase the duration")
+            totals[key] += result[key]
+        # Derive the exact contents independently from the number of
+        # acknowledged operations, including a partially finished cycle.
+        ops = result["ops"]
+        cycles = ops // 4
+        inserted, updated = (ops + 3) // 4, (ops + 1) // 4
+        deleted = max(cycles // 2, cycles - 64)
+        reads = ops - inserted - updated - deleted
+        if (result["rows"], result["updates"], result["deletes"], result["reads"]) != (
+                inserted, updated, deleted, reads):
+            raise RuntimeError(f"inconsistent operation counts for worker {worker}")
+        live = [[str(worker * 10_000_000 + seq), str(worker), str(seq),
+                 f"{'u' if seq <= updated else 'p'}-{worker}-{seq}"]
+                for seq in range(deleted + 1, inserted + 1)]
+        if result["live"] != live:
+            raise RuntimeError(f"inconsistent live rows for worker {worker}")
+        expected.extend(live)
+    simple_query(sock, "SELECT id,worker,seq,payload FROM soak_t ORDER BY worker,seq",
+                 f"SELECT {len(expected)}", expected)
+    print(f"[soak] matched {len(expected)} rows across {clients} workers, {totals}")
+
+
+def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--user", default="admin")
     ap.add_argument("--pass", dest="password", default="admin")
     ap.add_argument("--db", default="soakdb")
-    ap.add_argument("--worker", type=int, required=True)
-    ap.add_argument("--duration", type=int, required=True)
-    ap.add_argument("--rate", type=float, default=0.0,
-                    help="max ops/sec per worker (0 = unlimited)")
-    ap.add_argument("--bootstrap-sql", default=None,
-                    help="run these semicolon-separated statements once "
-                         "after connecting (before the load loop); used "
-                         "to create the workload schema through the "
-                         "server itself instead of a second CLI process "
-                         "touching the same data directory")
+    ap.add_argument("--worker", type=int, default=1)
+    ap.add_argument("--duration", type=int, default=0)
+    ap.add_argument("--rate", type=float, default=0.0, help="max ops/sec per worker (0 = unlimited)")
+    ap.add_argument("--bootstrap-sql", help="run these statements before loading")
+    ap.add_argument("--verify-dir", type=Path)
+    ap.add_argument("--clients", type=int)
+    ap.add_argument("--checkpoint", action="store_true")
     args = ap.parse_args()
-
-    worker = args.worker
-    deadline = time.time() + args.duration
-    ops = errors = seq = 0
-    rows_committed = 0
-    error_times = []
-    sock = None
-    last_error = ""
-
-    if args.bootstrap_sql:
-        # Worker 1 creates the schema; others just wait for it to exist
-        # (their first loop op will retry until the table is there).
-        if worker == 1:
-            b = connect(args.host, args.port, args.user,
-                        args.password, args.db)
-            for stmt in args.bootstrap_sql.split(";"):
-                stmt = stmt.strip()
-                if stmt:
-                    simple_query(b, stmt)
-            try:
-                b.close()
-            except OSError:
-                pass
-
-    def ensure_conn():
-        nonlocal sock
-        if sock is None:
-            sock = connect(args.host, args.port, args.user,
-                           args.password, args.db)
-
-    next_op = 0.0
-    while time.time() < deadline:
-        if args.rate > 0:
-            next_op += 1.0 / args.rate
-            delay = next_op - time.time()
-            if delay > 0:
-                time.sleep(delay)
-        seq += 1
-        kind = seq % 4
-        if kind == 0:
-            sql = ("INSERT INTO soak_t VALUES (%d, %d, %d, 'p-%d-%d')"
-                   % (worker * 10_000_000 + seq, worker, seq, worker, seq))
-        elif kind == 1:
-            sql = ("SELECT id, seq FROM soak_t WHERE worker = %d "
-                   "AND seq <= %d ORDER BY seq" % (worker, seq))
-        elif kind == 2:
-            prev = seq - 4 if seq > 4 else seq
-            sql = ("UPDATE soak_t SET payload = 'u-%d-%d' "
-                   "WHERE worker = %d AND seq = %d" % (worker, seq, worker, prev))
-        else:
-            prev = seq - 8 if seq > 8 else seq
-            sql = ("DELETE FROM soak_t WHERE worker = %d AND seq = %d"
-                   % (worker, prev))
-        try:
-            ensure_conn()
-            result = simple_query(sock, sql)
-            if "ERROR" in result:
-                errors += 1
-                error_times.append(round(time.time() - (deadline - args.duration), 1))
-                last_error = result
-                if "does not exist" in result and "soak_t" in result:
-                    break
-                # Reconnect on next op after an error.
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-                sock = None
-            else:
-                ops += 1
-                if kind == 0:
-                    rows_committed += 1
-        except (ConnectionError, OSError, RuntimeError, AssertionError) as exc:
-            errors += 1
-            error_times.append(round(time.time() - (deadline - args.duration), 1))
-            last_error = str(exc)
-            try:
-                if sock is not None:
-                    sock.close()
-            except OSError:
-                pass
-            sock = None
-            time.sleep(0.05)
-
-    if sock is not None:
-        try:
-            sock.close()
-        except OSError:
-            pass
-
-    print(json.dumps({
-        "worker": worker, "ops": ops, "errors": errors,
-        "rows": rows_committed, "seq": seq,
-        "last_error": last_error[:200],
-        "error_times": error_times[:10],
-    }))
-    # Per-op errors are REPORTED (JSON), not fatal: the soak harness
-    # applies the documented error budget (world-stop stalls recover by
-    # retry).  A nonzero exit would read as "client crashed without a
-    # summary", which the emitted summary itself disproves.
-    return 0
+    if args.worker < 1 or args.duration < 0 or not math.isfinite(args.rate) or args.rate < 0:
+        ap.error("invalid worker, duration or rate")
+    if args.verify_dir and (not args.clients or args.clients < 1):
+        ap.error("--verify-dir needs a positive --clients count")
+    if not (args.duration or args.bootstrap_sql or args.verify_dir or args.checkpoint):
+        ap.error("provide a duration or a setup/verification task")
+    with connect(args.host, args.port, args.user, args.password, args.db) as sock:
+        if args.bootstrap_sql and args.worker == 1:
+            for sql in args.bootstrap_sql.split(";"):
+                if sql.strip():
+                    simple_query(sock, sql.strip())
+        if args.duration:
+            print(json.dumps(run_worker(sock, args.worker, args.duration, args.rate)))
+        if args.verify_dir:
+            verify_workers(sock, args.verify_dir, args.clients)
+        if args.checkpoint:
+            simple_query(sock, "CHECKPOINT", "CHECKPOINT", [])
+        send_packet(sock, b"X\0\0\0\4")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
