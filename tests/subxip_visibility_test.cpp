@@ -216,10 +216,19 @@ int main() {
         // needs both cmin and cmax; the on-page combo ID resolves that pair.
         auto* header = resetTuple(42, 42, 1);
         header->t_infomask |= HEAP_COMBOCID;
-        rv.comboCommandIds[1] = {1, 3};
-        assert(rv.isVisible(buf, sizeof(buf), 2));
-        rv.currentCommandId = 4;
-        assert(!rv.isVisible(buf, sizeof(buf), 2));
+        // Variable-width rows can start at any byte in a heap page.
+        alignas(uint32_t) char page[sizeof(buf) + alignof(uint32_t)]{};
+        for (size_t offset = 0; offset < alignof(uint32_t); ++offset) {
+            auto* row = page + offset;
+            std::memcpy(row, buf, sizeof(buf));
+            rv.currentCommandId = 3;
+            rv.comboCommandIds.clear();
+            assert(!rv.isVisible(row, sizeof(buf), 2));
+            rv.comboCommandIds[1] = {1, 3};
+            assert(rv.isVisible(row, sizeof(buf), 2));
+            rv.currentCommandId = 4;
+            assert(!rv.isVisible(row, sizeof(buf), 2));
+        }
 
         std::cout << "[SUBXIP] command-ID visibility OK\n";
     }

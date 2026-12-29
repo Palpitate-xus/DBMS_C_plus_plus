@@ -816,11 +816,14 @@ static bool visibleHeapTuple(const StorageEngine::ReadView& view, StatusReader* 
 
     uint64_t xmin = htup->t_fields.t_xmin;
     uint64_t xmax = htup->t_fields.t_xmax;
-    uint32_t cmin = htup->t_fields.t_cid;
-    uint32_t cmax = htup->t_fields.t_cid;
+    // Tuple headers are packed. map::find takes a reference, so its key
+    // must live in aligned storage even when this row starts mid-word.
+    const uint32_t cid = htup->t_fields.t_cid;
+    uint32_t cmin = cid;
+    uint32_t cmax = cid;
     bool comboResolved = true;
     if ((htup->t_infomask & HEAP_COMBOCID) != 0) {
-        const auto combo = view.comboCommandIds.find(htup->t_fields.t_cid);
+        const auto combo = view.comboCommandIds.find(cid);
         if (combo == view.comboCommandIds.end()) {
             comboResolved = false;
         } else {
