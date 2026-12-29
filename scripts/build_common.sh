@@ -947,6 +947,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/catalog_physical_relation_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/table_privilege_list_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/table_grant_scope_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/column_grant_expression_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/table_grant_authority_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/truncate_privilege_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/ordinary_case_function_label_protocol_e2e_test.py)

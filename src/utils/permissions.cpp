@@ -558,6 +558,12 @@ bool canAlterTableOwner(const std::string& sessionUser,
     return canSetRole(sessionUser, targetOwner);
 }
 
+[[noreturn]] void denyTableAccess(const std::string& table) {
+    // Pass SQLSTATE separately and report the SQL name, not the on-disk key.
+    throw dbms::DbError("42501", "permission denied for table " +
+        dbms::CatalogService::logicalName(table).name);
+}
+
 std::string effectiveSessionRole(const Session& session) {
     return session.effectiveUser();
 }

@@ -741,8 +741,7 @@ bool checkInsertTablePermission(Session& s, const std::string& table, bool physi
              s.currentDB, table, effectiveSessionRole(s))) {
         if (permission == "insert" || permission == "all") return true;
     }
-    std::cout << "permission denied on table " << table << " (SQLSTATE 42501)" << std::endl;
-    return false;
+    denyTableAccess(table);
 }
 
 bool isDefaultValue(const ExprPtr& expr) {
@@ -786,9 +785,7 @@ bool checkInsertColumns(Session& s, const std::string& table,
     if (!g_engine.hasColumnPermission(s.currentDB, table, effectiveSessionRole(s),
                                       StorageEngine::TablePrivilege::Insert,
                                       columns)) {
-        std::cout << "permission denied: INSERT on restricted columns of table "
-                  << table << " (SQLSTATE 42501)" << std::endl;
-        return false;
+        denyTableAccess(table);
     }
     return true;
 }
@@ -1413,8 +1410,7 @@ bool checkTablePrivilege(Session& s, const std::string& table,
             permission == "all";
         if (matches) return true;
     }
-    std::cout << "permission denied on table " << table << " (SQLSTATE 42501)" << std::endl;
-    return false;
+    denyTableAccess(table);
 }
 
 // Convert the deliberately small predicate subset owned by this executor to

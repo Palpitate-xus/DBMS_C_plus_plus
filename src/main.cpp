@@ -19968,8 +19968,7 @@ static bool checkTablePermission(Session& s, const string& tname,
         g_engine.privilegeScope(s.currentDB, tname, effectiveSessionRole(s), priv);
     if (wholeTable) *wholeTable = scope == Scope::Table;
     if (scope != Scope::None) return true;
-    cout << "permission denied on table " << tname << " (SQLSTATE 42501)" << endl;
-    return false;
+    denyTableAccess(tname);
 }
 
 // Check column-level SELECT permission. columnsStr is comma-separated column list (or "*").
@@ -19977,19 +19976,6 @@ static bool checkSelectColumnPermission(Session& s, const string& tname,
                                         const string& columnsStr) {
     if (sessionIsAdmin(s)) return true;
     if (columnsStr == "*") {
-        // SELECT * requires table-level SELECT or ALL columns allowed individually
-        // For simplicity: if any column-level restrictions exist, deny SELECT *
-        auto perms = g_engine.getUserPermissions(s.currentDB, tname, effectiveSessionRole(s));
-        for (const auto& p : perms) {
-            if (p == "select" || p == "all") {
-                // Need to check if this is table-level or column-level
-                // If table-level, hasPermission would have returned true already
-                // So if we reach here, it's column-level - deny *
-            }
-        }
-        // Actually: if hasPermission is true, we already passed table-level check
-        // If hasPermission is false but hasColumnPermission might be true for some columns
-        // For SELECT *, we need all columns or table-level permission
         if (!g_engine.hasPermission(s.currentDB, tname, effectiveSessionRole(s),
                                      dbms::StorageEngine::TablePrivilege::Select)) {
             // Check if ALL columns of the table are individually allowed
@@ -19999,8 +19985,7 @@ static bool checkSelectColumnPermission(Session& s, const string& tname,
             for (size_t i = 0; i < schema.len(); ++i) allCols.push_back(schema.cols[i].dataName);
             if (!g_engine.hasColumnPermission(s.currentDB, tname, effectiveSessionRole(s),
                                                dbms::StorageEngine::TablePrivilege::Select, allCols)) {
-                cout << "permission denied: SELECT * requires access to all columns on table " << tname << " (SQLSTATE 42501)" << endl;
-                return false;
+                denyTableAccess(tname);
             }
         }
         return true;
@@ -20029,8 +20014,7 @@ static bool checkSelectColumnPermission(Session& s, const string& tname,
     if (cols.empty()) return true;
     if (!g_engine.hasColumnPermission(s.currentDB, tname, effectiveSessionRole(s),
                                        dbms::StorageEngine::TablePrivilege::Select, cols)) {
-        cout << "permission denied: SELECT on restricted columns of table " << tname << " (SQLSTATE 42501)" << endl;
-        return false;
+        denyTableAccess(tname);
     }
     return true;
 }
@@ -22032,7 +22016,7 @@ class PreparedWithDmlRuntime {
         const auto columns=selectedColumns(owner,range,schema);
         if(!columns.empty() && !g_engine.hasColumnPermission(session_.currentDB,table,
             effectiveSessionRole(session_),dbms::StorageEngine::TablePrivilege::Select,columns))
-            throw dbms::DbError("42501", "permission denied for selected columns of table " + table);
+            denyTableAccess(table);
         return false;
     }
     static bool ordinaryPhysicalRange(const dbms::PreparedQuery::SourceRange& range) {
@@ -35459,11 +35443,6 @@ static bool executeInternal(const string& rawSql, Session& s,
             originalSelect->fromClause->type == dbms::FromItem::Type::Table &&
             originalSelect->locking.empty() && originalSelect->ctes.empty() &&
             originalSelect->setOp == dbms::SetOp::None &&
-            any_of(originalSelect->selectList.begin(), originalSelect->selectList.end(),
-                   [](const auto& item) {
-                       return dynamic_cast<const dbms::ColumnRefExpr*>(item.expr.get()) ||
-                              arrayCastColumn(item.expr.get());
-                   }) &&
             !wholeTable &&
             dbms::QueryPlanner::supportsPreparedSourceSelectPlan(*originalSelect)) {
             auto query = make_shared<dbms::PreparedQuery>(g_engine.prepareBoundQuery(queryDb, effectiveRawSql));

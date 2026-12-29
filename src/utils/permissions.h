@@ -51,6 +51,7 @@ bool canAlterTableOwner(const std::string& sessionUser,
                         const std::string& tableOwner,
                         const std::string& targetOwner);
 std::string effectiveSessionRole(const Session& session);
+[[noreturn]] void denyTableAccess(const std::string& table);
 bool sessionIsAdmin(const Session& session);
 
 int checkPasswordStrength(const std::string& password);

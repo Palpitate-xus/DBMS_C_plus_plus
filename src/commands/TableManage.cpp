@@ -75547,7 +75547,14 @@ void StorageEngine::applyTablePrivileges(const std::string& dbname,
             if (!names.count(column))
                 throw DbError("42703", "column \"" + column + "\" of relation \"" +
                               CatalogService::logicalName(table).name + "\" does not exist");
-            if (!representable(column) || column == GRANT_OPTION_MARK || column.find(',') != std::string::npos)
+            // Column names occupy the remainder of the line, separated by
+            // commas. Interior spaces are preserved by every ACL reader.
+            // Keep rejecting delimiters, the grant marker and whitespace
+            // that a reader could trim off the start or end of a field.
+            if (column.empty() || column == GRANT_OPTION_MARK || column.front() == ' ' ||
+                column.back() == ' ' || std::any_of(column.begin(), column.end(), [](unsigned char c) {
+                    return c == ',' || c == '|' || c == '\0' || (c != ' ' && std::isspace(c));
+                }))
                 throw DbError("0A000", "the table privilege file cannot represent this column name");
             target.columns[column].desired |= bit;
         }
