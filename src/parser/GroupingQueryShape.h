@@ -3,6 +3,7 @@
 #include "common/DbError.h"
 #include "expression/TimestampSessionCast.h"
 #include "expression/expr_helper.h"
+#include "expression/aggregate_type.h"
 #include "parser/ast.h"
 
 #include <algorithm>
@@ -21,7 +22,9 @@ inline bool groupingExpressionContains(const Expr* value, const Predicate& match
     if (matches(*value)) return true;
     const auto contains = [&](const auto& arg) { return groupingExpressionContains(arg.get(), matches); };
     if (const auto* call = dynamic_cast<const FunctionCallExpr*>(value)) {
-        return std::any_of(call->args.begin(), call->args.end(), contains) ||
+        return contains(call->filter) || std::any_of(call->aggregateOrderKeys.begin(), call->aggregateOrderKeys.end(),
+                [&](const auto& key) { return contains(key.expr); }) ||
+            std::any_of(call->args.begin(), call->args.end(), contains) ||
             std::any_of(call->namedArgs.begin(), call->namedArgs.end(), [&](const auto& arg) { return contains(arg.value); });
     }
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(value))
@@ -127,7 +130,70 @@ inline bool hasGroupedFromChild(const FromItem* from) {
         hasGroupedFromChild(from->left.get()) || hasGroupedFromChild(from->right.get()));
 }
 
+inline bool groupingOperationIn(const Expr* expression) {
+    return groupingExpressionContains(expression, [](const Expr& node) {
+        const auto* call = dynamic_cast<const FunctionCallExpr*>(&node);
+        return call && call->schema.empty() && SQLParser::toLower(call->funcName) == "grouping";
+    });
+}
+
+inline bool joinUsesGrouping(const FromItem* from) {
+    return from && from->type == FromItem::Type::Join && (groupingOperationIn(from->joinCondition.get()) ||
+        joinUsesGrouping(from->left.get()) || joinUsesGrouping(from->right.get()));
+}
+
+// The direct receiver can sort an aggregate already in its output. A
+// hidden aggregate or an expression over it needs a bound sort key before
+// projection, including when the input is an inheritance tree.
+inline bool groupingOrderNeedsProjection(const SelectStmt& select, const Expr* expression) {
+    const auto* call = dynamic_cast<const FunctionCallExpr*>(expression);
+    const auto plain = [](const FunctionCallExpr* fn) {
+        return fn && fn->args.size() == 1 && fn->namedArgs.empty() && !fn->hasOver &&
+            !fn->filter && fn->orderBy.empty() && fn->aggregateOrderKeys.empty();
+    };
+    if (plain(call)) {
+        const auto* column = dynamic_cast<const ColumnRefExpr*>(call->args[0].get());
+        const auto* literal = dynamic_cast<const LiteralExpr*>(call->args[0].get());
+        for (const auto& item : select.selectList) {
+            const auto* target = dynamic_cast<const FunctionCallExpr*>(item.expr.get());
+            if (!plain(target) || target->schema != call->schema || target->funcName != call->funcName ||
+                target->distinct != call->distinct) continue;
+            if (column) {
+                const auto* key = dynamic_cast<const ColumnRefExpr*>(target->args[0].get());
+                if (key && key->column == column->column && key->schema == column->schema &&
+                    key->table == column->table && key->isWildcard == column->isWildcard) return false;
+            } else if (literal && literal->value == "*") {
+                const auto* arg = dynamic_cast<const LiteralExpr*>(target->args[0].get());
+                if (arg && arg->value == "*") return false;
+            }
+        }
+    }
+    return groupingExpressionContains(expression, [expression](const Expr& node) {
+        const auto* fn = dynamic_cast<const FunctionCallExpr*>(&node);
+        if (!fn || fn->hasOver || fn->setReturning) return false;
+        return (fn != expression && fn->schema.empty() && SQLParser::toLower(fn->funcName) == "grouping") ||
+            !aggregate_type_detail::builtinName(fn).empty();
+    });
+}
+
+inline bool groupingRequiresBinding(const SelectStmt& select) {
+    // GROUPING is a query-level operation. Resolve the owner and validate
+    // placement even when no GROUP BY clause or input rows are present.
+    if (groupingOperationIn(select.whereClause.get()) || joinUsesGrouping(select.fromClause.get()) ||
+        groupingOperationIn(select.limitExpr.get()) || groupingOperationIn(select.offsetExpr.get())) return true;
+    for (const auto& item : select.selectList) if (groupingOperationIn(item.expr.get())) return true;
+    if (groupingOperationIn(select.having.get())) return true;
+    if (!select.groupingClause) {
+        for (const auto& item : select.orderBy) if (groupingOperationIn(item.expr.get())) return true;
+    }
+    for (const auto& expr : select.groupBy) if (groupingOperationIn(expr.get())) return true;
+    for (const auto& item : select.groupByElems)
+        for (const auto& expr : item.exprs) if (groupingOperationIn(expr.get())) return true;
+    return false;
+}
+
 inline bool usesComposedGroupingInBody(const SelectStmt* select, bool derived = false) {
+    if (groupingRequiresBinding(*select)) return true;
     // Even an unused WINDOW declaration can introduce a regular aggregate.
     // Its terms must be bound by the same owner as the SELECT and HAVING.
     if (!select->windowDefs.empty()) return true;
@@ -149,8 +215,9 @@ inline bool usesComposedGroupingInBody(const SelectStmt* select, bool derived = 
                         groupingUsesTemporalTruncation(item.expr.get());
                 }) ||
             std::any_of(select->orderBy.begin(), select->orderBy.end(),
-                [](const auto& item) {
+                [select](const auto& item) {
                     return groupingProjectionHasWindow(item.expr.get()) || groupingOrderHasRecordArray(item.expr.get()) ||
+                        groupingOrderNeedsProjection(*select, item.expr.get()) ||
                         groupingUsesTemporalTruncation(item.expr.get());
                 }))) return true;
     return hasGroupedFromChild(select->fromClause.get()) ||

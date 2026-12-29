@@ -2389,6 +2389,8 @@ public:
             if (groupingOperation) {
                 if (call->args.size() > 31) throw DbError("54023", "GROUPING must have fewer than 32 arguments");
                 const auto* level = aggregateOwner(scopes, functionReferences);
+                if (level && windowWhereOwner == level)
+                    throw DbError("42803", "grouping operations are not allowed in WHERE");
                 if (const auto* clauseName = restrictedClause(level))
                     throw DbError("42803", std::string("grouping operations are not allowed in ") + clauseName);
                 if (!level) throw DbError("42803", "GROUPING requires a grouped query");
@@ -2857,8 +2859,11 @@ public:
                 }
                 const bool aggregate=!call->hasOver && !call->resolvedResultType.empty() &&
                     metadata.aggregateFunction && metadata.aggregateFunction(call);
-                if (aggregate && forbidden && std::string_view(forbidden) == "GROUP BY")
-                    throw DbError("42803", "aggregate functions are not allowed in GROUP BY");
+                if (forbidden && std::string_view(forbidden) == "GROUP BY") {
+                    if (call->schema.empty() && SQLParser::toLower(call->funcName) == "grouping")
+                        throw DbError("42803", "grouping operations are not allowed in GROUP BY");
+                    if (aggregate) throw DbError("42803", "aggregate functions are not allowed in GROUP BY");
+                }
                 for(const auto& argument:call->args)
                     inspect(argument.get(),call->hasOver?"window function arguments":forbidden,aggregateInput || aggregate);
                 for(const auto& argument:call->namedArgs)
@@ -3715,8 +3720,10 @@ public:
         auto merged = mergeUsing(item, left, right);
         left.insert(left.end(), right.begin(), right.end());
         auto scopes = outer; scopes.insert(scopes.begin(), left);
-        const auto condition = expression(item->joinCondition, scopes);
         if (item->joinCondition) {
+            ExpressionScope context(expressionContexts, statementOwners.empty() ? nullptr : statementOwners.back(),
+                                    "JOIN conditions");
+            const auto condition = expression(item->joinCondition, scopes);
             const auto type = common_type_detail::canonical(condition);
             if (type != "unknown" && type != "boolean")
                 throw DbError("42804", "argument of JOIN/ON must be type boolean");

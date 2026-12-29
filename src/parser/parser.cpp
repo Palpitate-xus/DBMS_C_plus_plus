@@ -4570,51 +4570,51 @@ static std::string parseRootRowCount(const std::vector<std::string>& tokens,
     return {};
 }
 
-static bool currentLevelWindowExpression(const Expr* expression) {
+static bool rowCountRequiresBinding(const Expr* expression) {
     if (!expression || expression->preparedSubquery) return false;
     if (const auto* call = dynamic_cast<const FunctionCallExpr*>(expression)) {
-        if (call->hasOver) return true;
+        if (call->hasOver || (call->schema.empty() && SQLParser::toLower(call->funcName) == "grouping")) return true;
         for (const auto& argument : call->args)
-            if (currentLevelWindowExpression(argument.get())) return true;
+            if (rowCountRequiresBinding(argument.get())) return true;
         for (const auto& argument : call->namedArgs)
-            if (currentLevelWindowExpression(argument.value.get())) return true;
+            if (rowCountRequiresBinding(argument.value.get())) return true;
         for (const auto& key : call->aggregateOrderKeys)
-            if (currentLevelWindowExpression(key.expr.get())) return true;
-        return currentLevelWindowExpression(call->filter.get());
+            if (rowCountRequiresBinding(key.expr.get())) return true;
+        return rowCountRequiresBinding(call->filter.get());
     }
     if (const auto* unary = dynamic_cast<const UnaryOpExpr*>(expression))
-        return currentLevelWindowExpression(unary->operand.get());
+        return rowCountRequiresBinding(unary->operand.get());
     if (const auto* binary = dynamic_cast<const BinaryOpExpr*>(expression))
-        return currentLevelWindowExpression(binary->left.get()) ||
+        return rowCountRequiresBinding(binary->left.get()) ||
             ((binary->op != "::" && binary->op != "COLLATE") &&
-             currentLevelWindowExpression(binary->right.get()));
+             rowCountRequiresBinding(binary->right.get()));
     if (const auto* comparison = dynamic_cast<const QuantifiedComparisonExpr*>(expression))
-        return currentLevelWindowExpression(comparison->left.get()) ||
-            currentLevelWindowExpression(comparison->right.get());
+        return rowCountRequiresBinding(comparison->left.get()) ||
+            rowCountRequiresBinding(comparison->right.get());
     if (const auto* cast = dynamic_cast<const CastExpr*>(expression))
-        return currentLevelWindowExpression(cast->operand.get());
+        return rowCountRequiresBinding(cast->operand.get());
     if (const auto* conditional = dynamic_cast<const CaseExpr*>(expression)) {
-        if (currentLevelWindowExpression(conditional->switchExpr.get()) ||
-            currentLevelWindowExpression(conditional->elseExpr.get())) return true;
+        if (rowCountRequiresBinding(conditional->switchExpr.get()) ||
+            rowCountRequiresBinding(conditional->elseExpr.get())) return true;
         for (const auto& arm : conditional->whenClauses)
-            if (currentLevelWindowExpression(arm.first.get()) ||
-                currentLevelWindowExpression(arm.second.get())) return true;
+            if (rowCountRequiresBinding(arm.first.get()) ||
+                rowCountRequiresBinding(arm.second.get())) return true;
     } else if (const auto* array = dynamic_cast<const ArrayExpr*>(expression)) {
         for (const auto& element : array->elements)
-            if (currentLevelWindowExpression(element.get())) return true;
+            if (rowCountRequiresBinding(element.get())) return true;
     } else if (const auto* row = dynamic_cast<const RowExpr*>(expression)) {
         for (const auto& element : row->elements)
-            if (currentLevelWindowExpression(element.get())) return true;
+            if (rowCountRequiresBinding(element.get())) return true;
     }
     // SQL query children are opaque LiteralExprs at raw parsing, or carry
-    // preparedSubquery above. Neither belongs to this query's window level.
+    // preparedSubquery above. Neither belongs to this query level.
     return false;
 }
 
 static bool parseSelectCountExpression(const std::vector<std::string>& tokens,
                                        size_t& pos, SelectStmt& statement, RootRowCount kind) {
     // This private syntax purpose is consumed only by the two pure
-    // RETURNING endpoints. Ordinary parse/binding keeps the window-only
+    // RETURNING endpoints. Ordinary parse/binding keeps the query-level
     // count contract below; no executable query or plan escapes this path.
     if (returningDeclarationSyntax) {
         // FETCH FIRST/NEXT ROW(S) omits its count: the original caller owns
@@ -4631,8 +4631,8 @@ static bool parseSelectCountExpression(const std::vector<std::string>& tokens,
         return true;
     }
     // Ordinary SELECT accepts a direct parameter at the row count boundary.
-    // Keep current-level OVER sites for the binder's placement diagnostic as
-    // well. Other expressions retain their existing execution receivers.
+    // Keep current-level OVER and GROUPING sites for placement checks.
+    // Other expressions retain their existing execution receivers.
     size_t next = pos;
     SelectStmt parsed;
     std::string diagnostic;
@@ -4659,7 +4659,7 @@ static bool parseSelectCountExpression(const std::vector<std::string>& tokens,
     auto& expression = kind == RootRowCount::Offset ? parsed.offsetExpr : parsed.limitExpr;
     if (!error.empty() || !diagnostic.empty() ||
         (!dynamic_cast<const ParameterExpr*>(expression.get()) &&
-         !currentLevelWindowExpression(expression.get())))
+         !rowCountRequiresBinding(expression.get())))
         return false;
     if (dynamic_cast<const ParameterExpr*>(expression.get())) {
         // The row count owns its surrounding parentheses. Replacing just

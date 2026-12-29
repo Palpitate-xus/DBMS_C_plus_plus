@@ -57,6 +57,27 @@ def main():
         check.query(wire, 'SELECT DISTINCT 1 AS n GROUP BY ALL GROUPING SETS((),())',
                     'SELECT 1', [(1,)], [('n',23)], fmt=1)
         check.query(wire, 'SELECT 2 AS a GROUP BY (+1)', 'SELECT 1', [(2,)], [('a',23)])
+        check.query(wire, 'CREATE TABLE cg_child (extra int) INHERITS (cg_left)', 'CREATE TABLE')
+        check.query(wire, 'INSERT INTO cg_child VALUES (2,60,1),(4,100,2)', 'INSERT 0 2')
+        for fmt in (None, 0, 1):
+            for misplaced in (
+                'SELECT GROUPING(k) FROM cg_left',
+                'SELECT 1 FROM cg_left WHERE GROUPING(k)=0 GROUP BY k',
+                'SELECT GROUPING(k) AS g FROM cg_left GROUP BY g,k',
+                'SELECT GROUPING(k) FROM cg_left GROUP BY 1,k',
+                'SELECT 1 FROM cg_left LIMIT GROUPING(k)',
+                'SELECT 1 FROM cg_left OFFSET GROUPING(k)',
+                'SELECT 1 FROM cg_left l JOIN cg_right r ON GROUPING(l.k)=0',
+            ):
+                check.query(wire, misplaced, state='42803', fmt=fmt)
+            check.query(wire, 'SELECT k,count(*) AS n FROM cg_left GROUP BY ROLLUP(k) '
+                        'ORDER BY GROUPING(k)+1,sum(v) DESC,k', 'SELECT 6',
+                        [(4,1),(2,2),(None,1),(3,1),(1,2),(None,7)], [('k',23),('n',20)], fmt=fmt)
+            check.query(wire, 'SELECT k,count(*) AS n FROM cg_left GROUP BY k '
+                        'ORDER BY count(*)-1 DESC,k LIMIT 3 OFFSET 1', 'SELECT 3',
+                        [(2,2),(3,1),(4,1)], [('k',23),('n',20)], fmt=fmt)
+        check.query(wire, 'DROP TABLE cg_child', 'DROP TABLE')
+
         for clause, state in (('true','42601'), ('NULL','42601'), ('(-1)','42P10'),
                               ('2','42P10'), ('count(*)','42803')):
             check.query(wire, 'SELECT 1 GROUP BY ' + clause, state=state)

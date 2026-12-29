@@ -2880,7 +2880,7 @@
         "tests/explain_json_analyze_protocol_e2e_test.py",
         "tests/typed_group_key_protocol_e2e_test.py",
         "tests/inherited_table_source_protocol_e2e_test.py",
-        "tests/compat/known_gaps/inherited_order_hidden_aggregate.sql"
+        "tests/compat/cases/inherited_grouping_qualified_order.sql"
       ],
       "verification": [
         "830c7cce binds GROUPING keys by column identity, reuses an existing output value, and creates a non-output key when needed. PostgreSQL 18.6 differential tests cover NULLs, subtotals, quoted aliases, page limits and invalid keys.",
@@ -2990,7 +2990,7 @@
         "tests/inherited_table_source_protocol_e2e_test.py",
         "tests/typed_group_key_protocol_e2e_test.py",
         "tests/compat/cases/inherited_group_having_keys.sql",
-        "tests/compat/known_gaps/grouping_placement.sql"
+        "tests/compat/cases/grouping_arguments.sql"
       ],
       "verification": [
         "9c0c2842 returns counts 2,2,1 over three physical heaps and visits a shared descendant once. Compared ordinary and virtual keys, hidden ordering, aggregate filters, rollups and GROUPING masks to PostgreSQL 18.6.",

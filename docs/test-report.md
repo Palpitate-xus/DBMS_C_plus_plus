@@ -4880,7 +4880,7 @@ GCC 13.3 的优化构建重复通过了客户端、两连接、执行计划和�
 
 单独检查了普通表的排序。已有的排序仍按会话的 `work_mem` 设置使用内存或临时文件，普通排序、带类型的排序和会话设置分别通过 47、117 和 470 项协议检查。该版本的分组排序当时不使用临时文件，后续已接入。[普通排序测试](../tests/sort_spill_protocol_e2e_test.py) · [分组磁盘排序](#inherited-group-spill-dec01)
 
-这轮还不能按任意未显示的汇总值或汇总表达式排序。继承分组带子查询时可直接执行，但带子查询的 `EXPLAIN` 仍未支持。[未支持的汇总排序复现](../tests/compat/known_gaps/inherited_order_hidden_aggregate.sql)
+这轮还不能按任意未显示的汇总值或汇总表达式排序。继承分组带子查询时可直接执行，但带子查询的 `EXPLAIN` 仍未支持。[后续汇总排序回归测试](../tests/compat/cases/inherited_grouping_qualified_order.sql)
 
 <a id="inherited-having-subqueries-dec01"></a>
 ## 2026-12-01 · 按各地区自己的门槛筛选订单统计
@@ -4928,7 +4928,7 @@ GCC 13.3 的优化构建重复通过了客户端、两连接、执行计划和�
 
 另用 768 笔订单按门店和折扣分别分组，在允许使用 0、2、4 个并行工作线程的三种设置下核对了计数、总和及按笔数筛选的结果。优化构建还通过了查询绑定和六组分组相关的 C++ 测试。[查询耗时](performance-report-2026-10-30.md#inherited-group-cost)
 
-这个版本的分组后筛选和错误位置仍有差异。后续版本修复了常见的 `HAVING` 筛选。[分组后筛选测试](#inherited-having-dec01) · [错误位置的复现](../tests/compat/known_gaps/grouping_placement.sql)
+这个版本的分组后筛选和错误位置仍有差异。后续版本修复了常见的 `HAVING` 筛选。[分组后筛选测试](#inherited-having-dec01) · [分组位置回归测试](../tests/compat/cases/grouping_arguments.sql)
 
 <a id="inherited-generation-dec01"></a>
 ## 2026-12-01 · 从哪张表查询订单金额
@@ -4982,9 +4982,9 @@ GCC 13.3 的优化构建重复通过了客户端、两连接、执行计划和�
 
 在父表、两张地区子表和它们共同的日报表中各插入一行，四行的数量都是 2。PostgreSQL 18.6 执行 `UPDATE branch_orders SET qty=qty+1 WHERE qty=2` 后，四行都变成 3，返回 `UPDATE 4`。项目版本 `d4975edc` 返回 `UPDATE 1`，子表里的三行仍是 2。撤销后从东区子表删除匹配行，PostgreSQL 删除东区和日报表的两行，项目只删除东区的一行。
 
-简单查询和扩展查询各测了 5 种目标、2 种操作，逐表核对存储的值、返回的行、命令行数和撤销结果。20 次对照中有 14 次结果不同。仓库中的 SQL 可以重现其中的更新、删除和保存点结果。[SQL 对照](../tests/compat/known_gaps/inherited_update_delete.sql)
+简单查询和扩展查询各测了 5 种目标、2 种操作，逐表核对存储的值、返回的行、命令行数和撤销结果。20 次对照中有 14 次结果不同。仓库中的 SQL 可以重现其中的更新、删除和保存点结果。[SQL 对照](../tests/compat/cases/inherited_update_delete.sql)
 
-12 月 1 日另测了子表有自己的检查条件、列顺序也与父表不同的情况。父表里有一笔数量为 1 的订单，子表里有一笔数量为 4 的订单，子表要求数量小于 5。在父表上把数量统一加 1，PostgreSQL 18.6 返回 `23514`，两笔数量仍为 1 和 4。项目版本 `c7ac0957` 却报告更新一行，数量变成 2 和 4。只把第二笔改成 3 时，PostgreSQL 的 `RETURNING *` 返回父表的两列 `id, qty` 和一行数据；本库返回零行。直接删除第二笔也少删一行。已分别用简单查询和扩展查询核对返回的列与实际存储的值。[复现 SQL](../tests/compat/known_gaps/inherited_update_delete.sql)
+12 月 1 日另测了子表有自己的检查条件、列顺序也与父表不同的情况。父表里有一笔数量为 1 的订单，子表里有一笔数量为 4 的订单，子表要求数量小于 5。在父表上把数量统一加 1，PostgreSQL 18.6 返回 `23514`，两笔数量仍为 1 和 4。项目版本 `c7ac0957` 却报告更新一行，数量变成 2 和 4。只把第二笔改成 3 时，PostgreSQL 的 `RETURNING *` 返回父表的两列 `id, qty` 和一行数据；本库返回零行。直接删除第二笔也少删一行。已分别用简单查询和扩展查询核对返回的列与实际存储的值。[复现 SQL](../tests/compat/cases/inherited_update_delete.sql)
 
 <a id="truncate-target-order"></a>
 ## 2026-11-30 · 同一条命令中为每张表选择清空范围
