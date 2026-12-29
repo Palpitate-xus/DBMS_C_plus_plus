@@ -1,7 +1,10 @@
 #pragma once
 
 #include "interfaces/table_schema.h"
+#include <deque>
 #include <map>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -18,7 +21,7 @@ namespace dbms {
 //
 // 设计原则：
 //   - 单例，启动时 bootstrap() 注册全部类型
-//   - 不保存状态，线程安全只读（构造后不再修改）
+//   - 内置类型只初始化一次，后续注册不影响读者已取得的条目
 //   - 优先兼容现有 Column 构造函数语义，再扩展 Phase 4 新类型
 // ============================================================================
 
@@ -76,7 +79,7 @@ public:
     // 将类型名归一化为规范名；未知类型返回空字符串
     std::string normalizeTypeName(const std::string& name) const;
 
-    // 根据规范名或别名查找类型条目；未知返回 nullptr
+    // 根据规范名或别名查找类型条目；未知返回 nullptr。已返回的条目在进程内保持有效。
     const TypeEntry* findType(const std::string& canonicalOrAlias) const;
 
     // 计算类型修饰符对存储宽度的影响
@@ -100,8 +103,12 @@ public:
 private:
     TypeRegistry() = default;
 
-    std::map<std::string, std::string> aliasToCanonical_; // 小写别名 -> 规范名
-    std::map<std::string, TypeEntry>   canonicalToEntry_;
+    std::once_flag bootstrapOnce_;
+    mutable std::shared_mutex mutex_;
+    // A reader can keep a const TypeEntry* after releasing the lookup lock.
+    // Appending to a deque preserves references to all earlier versions.
+    std::deque<TypeEntry> entries_;
+    std::map<std::string, const TypeEntry*> byName_;
 
     // 注册一组 Phase 4 要求的内置类型
     void registerNumericTypes();

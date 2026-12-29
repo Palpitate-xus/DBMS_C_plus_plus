@@ -42,26 +42,32 @@ TypeRegistry& TypeRegistry::instance() {
 }
 
 void TypeRegistry::registerType(const TypeEntry& entry, const std::vector<std::string>& aliases) {
-    const std::string canonical = toLower(entry.canonicalName);
     TypeEntry copy = entry;
-    copy.canonicalName = canonical;
-    canonicalToEntry_[canonical] = copy;
-    aliasToCanonical_[canonical] = canonical;
-    for (const auto& a : aliases) {
-        aliasToCanonical_[toLower(a)] = canonical;
+    copy.canonicalName = toLower(entry.canonicalName);
+    std::unique_lock lock(mutex_);
+    entries_.push_back(std::move(copy));
+    const auto* added = &entries_.back();
+    // Replacing a definition also moves aliases registered earlier to the
+    // new definition. An alias explicitly redirected elsewhere stays there.
+    if (byName_.count(added->canonicalName)) {
+        for (auto& item : byName_) {
+            if (item.second->canonicalName == added->canonicalName) item.second = added;
+        }
     }
+    byName_[added->canonicalName] = added;
+    for (const auto& alias : aliases) byName_[toLower(alias)] = added;
 }
 
 std::string TypeRegistry::normalizeTypeName(const std::string& name) const {
-    auto it = aliasToCanonical_.find(toLower(name));
-    return it == aliasToCanonical_.end() ? std::string() : it->second;
+    const auto* entry = findType(name);
+    return entry ? entry->canonicalName : std::string{};
 }
 
 const TypeEntry* TypeRegistry::findType(const std::string& canonicalOrAlias) const {
-    std::string canonical = normalizeTypeName(canonicalOrAlias);
-    if (canonical.empty()) return nullptr;
-    auto it = canonicalToEntry_.find(canonical);
-    return it == canonicalToEntry_.end() ? nullptr : &it->second;
+    const auto name = toLower(canonicalOrAlias);
+    std::shared_lock lock(mutex_);
+    const auto it = byName_.find(name);
+    return it == byName_.end() ? nullptr : it->second;
 }
 
 TypeModResult TypeRegistry::applyTypeMods(const std::string& canonicalName,
@@ -340,18 +346,20 @@ std::string TypeRegistry::validateColumn(Column& col) const {
 }
 
 void TypeRegistry::bootstrap() {
-    registerNumericTypes();
-    registerStringTypes();
-    registerBinaryTypes();
-    registerDateTimeTypes();
-    registerGeometricTypes();
-    registerNetworkTypes();
-    registerBitTypes();
-    registerTextSearchTypes();
-    registerUuidTypes();
-    registerXmlJsonTypes();
-    registerRangeTypes();
-    registerEnumCompositeDomainPseudoTypes();
+    std::call_once(bootstrapOnce_, [this] {
+        registerNumericTypes();
+        registerStringTypes();
+        registerBinaryTypes();
+        registerDateTimeTypes();
+        registerGeometricTypes();
+        registerNetworkTypes();
+        registerBitTypes();
+        registerTextSearchTypes();
+        registerUuidTypes();
+        registerXmlJsonTypes();
+        registerRangeTypes();
+        registerEnumCompositeDomainPseudoTypes();
+    });
 }
 
 void TypeRegistry::registerNumericTypes() {
