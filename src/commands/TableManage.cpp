@@ -8174,7 +8174,7 @@ ExpressionCollationLookup StorageEngine::freezeExpressionCollations(const std::s
     if (!session || !parseSessionSearchPath(session->searchPath, searchPath, canonical))
         searchPath = {"public"};
     if (session) for (auto& schema : searchPath)
-        schema = expandSessionSearchPathEntry(schema, session->username);
+        schema = expandSessionSearchPathEntry(schema, session->effectiveUser());
     if (std::find(searchPath.begin(), searchPath.end(), "pg_catalog") == searchPath.end())
         searchPath.insert(searchPath.begin(), "pg_catalog");
 
@@ -16930,7 +16930,7 @@ std::set<std::string> resolveConstraintModes(const StorageEngine& engine,
         path = {"public"};
     if (session) {
         for (auto& schema : path) {
-            schema = expandSessionSearchPathEntry(schema, session->username);
+            schema = expandSessionSearchPathEntry(schema, session->effectiveUser());
             if (schema == "pg_temp") schema = sessionTempSchemaName(*session);
         }
         const auto temp = sessionTempSchemaName(*session);
@@ -32828,7 +32828,7 @@ static ResolvedSequenceReference resolveSequenceReference(
         searchPath = {"public"};
     }
     for (auto& entry : searchPath) {
-        entry = expandSessionSearchPathEntry(entry, session->username);
+        entry = expandSessionSearchPathEntry(entry, session->effectiveUser());
         if (entry == "pg_temp") entry = sessionTempSchemaName(*session);
     }
     CatalogManager& catalog = engine.catalogService().get(dbname);
@@ -51368,7 +51368,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
                         schemas.push_back("pg_catalog");
                         std::string canonical;std::vector<std::string> path;
                         if(session && parseSessionSearchPath(session->searchPath,path,canonical))
-                            for(const auto& entry:path)schemas.push_back(expandSessionSearchPathEntry(entry,session->username));
+                            for(const auto& entry:path)schemas.push_back(expandSessionSearchPathEntry(entry,session->effectiveUser()));
                         else schemas.push_back("public");
                     }
                     for(auto schema:schemas) {
@@ -74031,7 +74031,7 @@ static std::vector<std::string> domainSearchPath() {
     std::string canonical;
     if (!session || !parseSessionSearchPath(session->searchPath, schemas, canonical)) schemas = {"public"};
     for (auto& schema : schemas)
-        schema = expandSessionSearchPathEntry(schema, session ? session->username : "");
+        schema = expandSessionSearchPathEntry(schema, session ? session->effectiveUser() : "");
     return schemas;
 }
 

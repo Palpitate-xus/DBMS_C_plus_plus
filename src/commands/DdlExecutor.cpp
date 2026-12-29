@@ -24,6 +24,7 @@
 #include "expression/QueryFunctionType.h"
 #include "expression/TimestampTruncationIndex.h"
 #include "expression/function_namespace.h"
+#include "utils/prepared_stmts.h"
 #include "commands/SequenceStorageName.h"
 #include "commands/IdentitySequenceOptions.h"
 #include "commands/SequenceParameters.h"
@@ -159,7 +160,7 @@ StoredRoutineDropTarget resolveStoredRoutineDropTarget(
         std::string canonical;
         if(!parseSessionSearchPath(session.searchPath,path,canonical))
             throw DbError("22023","invalid search_path");
-        for(auto& entry:path)entry=expandSessionSearchPathEntry(entry,session.username);
+        for(auto& entry:path)entry=expandSessionSearchPathEntry(entry,session.effectiveUser());
         if(std::find(path.begin(),path.end(),"pg_catalog")==path.end())
             path.insert(path.begin(),"pg_catalog");
     }
@@ -268,7 +269,7 @@ std::optional<RoutineDdlTarget> resolveRoutineDdl(const RoutineIdentitySpec& spe
     else {
         std::string canonical;
         if(!parseSessionSearchPath(session.searchPath,path,canonical))throw DbError("22023","invalid search_path");
-        for(auto& schema:path)schema=expandSessionSearchPathEntry(schema,session.username);
+        for(auto& schema:path)schema=expandSessionSearchPathEntry(schema,session.effectiveUser());
         if(std::find(path.begin(),path.end(),"pg_catalog")==path.end())path.insert(path.begin(),"pg_catalog");
     }
     const auto namespaces=declarationNamespaceFacts(session.currentDB);
@@ -626,7 +627,7 @@ resolveMaterializedViewForSession(Session& session,
     }
     for (const auto& rawSchema : searchPath) {
         const std::string schema = dbms::expandSessionSearchPathEntry(
-            rawSchema, session.username);
+            rawSchema, session.effectiveUser());
         if (schema == "pg_catalog" || schema == "pg_temp" ||
             schema.rfind("pg_temp_", 0) == 0 ||
             !g_engine.schemaExists(session.currentDB, schema)) {
@@ -7591,7 +7592,7 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
         }
         for (const auto& rawSchema : searchPath) {
             const std::string candidate =
-                dbms::expandSessionSearchPathEntry(rawSchema, s.username);
+                dbms::expandSessionSearchPathEntry(rawSchema, s.effectiveUser());
             if (candidate == "pg_temp" ||
                 candidate.rfind("pg_temp_", 0) == 0) {
                 continue;
@@ -9545,7 +9546,7 @@ static bool executeDropTableSingle(const DropStmt* stmt, Session& s,
             for (const auto& rawSchema : rawSearchPath) {
                 const std::string schema =
                     dbms::expandSessionSearchPathEntry(
-                        rawSchema, s.username);
+                        rawSchema, s.effectiveUser());
                 if (g_engine.schemaExists(s.currentDB, schema)) {
                     catalogSearchPath.push_back(schema);
                 }
@@ -10194,7 +10195,7 @@ bool DdlExecutor::executeCreateIndex(const CreateIndexStmt* stmt, Session& s) {
             for (const auto& rawSchema : rawSearchPath) {
                 const std::string schema =
                     dbms::expandSessionSearchPathEntry(
-                        rawSchema, s.username);
+                        rawSchema, s.effectiveUser());
                 if (g_engine.schemaExists(s.currentDB, schema)) {
                     catalogSearchPath.push_back(schema);
                 }
@@ -10726,7 +10727,7 @@ bool DdlExecutor::executeDropIndex(const DropStmt* stmt, Session& s) {
             for (const auto& rawSchema : rawSearchPath) {
                 const std::string schema =
                     dbms::expandSessionSearchPathEntry(
-                        rawSchema, s.username);
+                        rawSchema, s.effectiveUser());
                 if (g_engine.schemaExists(s.currentDB, schema)) {
                     indexSearchPath.push_back(schema);
                 }
@@ -10950,7 +10951,7 @@ static std::vector<std::string> effectiveSequenceSearchPath(
     }
     for (auto& schema : searchPath) {
         schema = dbms::expandSessionSearchPathEntry(
-            schema, session.username);
+            schema, session.effectiveUser());
         if (schema == "pg_temp") schema = sessionTempSchemaName(session);
     }
     if (session.tempNamespaceCreated &&
@@ -11787,7 +11788,7 @@ bool DdlExecutor::executeCreateDomain(const CreateObjectStmt* stmt, Session& s) 
         if (!parseSessionSearchPath(s.searchPath, path, canonical))
             throw DbError("22023","invalid search_path");
         for (const auto& entry : path) {
-            const auto schema = expandSessionSearchPathEntry(entry, s.username);
+            const auto schema = expandSessionSearchPathEntry(entry, s.effectiveUser());
             if (schema != "pg_catalog" && schema != "pg_temp" && namespaceFacts.count(schema)) {
                 declared.schema = schema;
                 break;
@@ -14663,7 +14664,7 @@ bool DdlExecutor::executeCreateView(const CreateViewStmt* stmt, Session& s) {
         }
         for (const auto& rawSchema : searchPath) {
             const std::string candidate =
-                dbms::expandSessionSearchPathEntry(rawSchema, s.username);
+                dbms::expandSessionSearchPathEntry(rawSchema, s.effectiveUser());
             if (candidate == "pg_catalog" || candidate == "pg_temp" ||
                 candidate.rfind("pg_temp_", 0) == 0 ||
                 (candidate != information_schema::schema && !g_engine.schemaExists(s.currentDB, candidate))) {
@@ -15456,7 +15457,7 @@ bool DdlExecutor::executeCreateMaterializedView(const CreateViewStmt* stmt, Sess
         }
         for (const auto& rawSchema : searchPath) {
             const std::string candidate =
-                dbms::expandSessionSearchPathEntry(rawSchema, s.username);
+                dbms::expandSessionSearchPathEntry(rawSchema, s.effectiveUser());
             if (candidate == "pg_catalog" || candidate == "pg_temp" ||
                 candidate.rfind("pg_temp_", 0) == 0 ||
                 !g_engine.schemaExists(s.currentDB, candidate)) {
@@ -15825,7 +15826,7 @@ bool DdlExecutor::executeDropMaterializedView(const DropStmt* stmt, Session& s) 
     }
     for (const auto& rawSchema : rawSearchPath) {
         const std::string schema = dbms::expandSessionSearchPathEntry(
-            rawSchema, s.username);
+            rawSchema, s.effectiveUser());
         if (g_engine.schemaExists(s.currentDB, schema)) {
             catalogSearchPath.push_back(schema);
         }
@@ -15984,6 +15985,29 @@ bool DdlExecutor::executeCreateTrigger(const CreateTriggerStmt* stmt, Session& s
     trg.event = toLower(stmt->events.front());
     trg.tableName = tname;
     trg.action = stmt->action;
+    // Pin the visible routine when the trigger is created. Subsequent SET
+    // ROLE or SET search_path must not redirect it to a namesake. Legacy
+    // unqualified actions refer to public, including forward declarations.
+    if (!stmt->functionName.empty()) {
+        CatalogManager::QualifiedName name;
+        if (!CatalogManager::parseQualifiedName(stmt->functionName, name, true))
+            return rejectDdlCommand("42601", "invalid trigger function name");
+        if (name.schema.empty()) {
+            const auto start = stmt->functionName.size() + 1;
+            if (trg.action.size() <= start || trg.action[start - 1] != '(' || trg.action.back() != ')')
+                return rejectDdlCommand("42601", "invalid trigger function arguments");
+            const auto arguments = ps_splitExecuteArgs(trg.action.substr(start, trg.action.size() - start - 1));
+            for (const auto& schema : configuredFunctionNamespaces(&s)) {
+                const auto overloads = g_engine.getUDFOverloads(s.currentDB, name.name, schema);
+                if (std::none_of(overloads.begin(), overloads.end(), [&](const auto& routine) {
+                    return routine.paramNames.size() == arguments.size();
+                })) continue;
+                if (schema != "public")
+                    trg.action = SQLParser::quoteIdentifier(schema) + "." + trg.action;
+                break;
+            }
+        }
+    }
     if (stmt->whenCondition) trg.whenCondition = stmt->whenCondition->toString();
     trg.forEachRow = stmt->forEachRow;
     trg.transitions = stmt->transitionTableNames;
@@ -16183,7 +16207,7 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
         // implicit pg_catalog. Keep the decoded namespace through actual
         // storage, replacement and the namespace-aware undo record.
         for(const auto& entry:path) {
-            const auto candidate=expandSessionSearchPathEntry(entry,s.username);
+            const auto candidate=expandSessionSearchPathEntry(entry,s.effectiveUser());
             if(namespaceExists(candidate)) {
                 functionSchema=candidate;
                 break;
@@ -16235,7 +16259,7 @@ bool DdlExecutor::executeCreateFunction(const CreateFunctionStmt* stmt, Session&
             if (!parseSessionSearchPath(s.searchPath, schemas, canonical))
                 throw DbError("22023", "invalid search_path");
             for (auto& schema : schemas)
-                schema = expandSessionSearchPathEntry(schema, s.username);
+                schema = expandSessionSearchPathEntry(schema, s.effectiveUser());
         }
         const auto quote = [](const std::string& name) {
             std::string result = "\"";
@@ -16630,7 +16654,7 @@ bool DdlExecutor::executeCreateProcedure(const CreateFunctionStmt* stmt, Session
         std::vector<std::string> path;std::string canonical;
         if(!parseSessionSearchPath(s.searchPath,path,canonical))throw DbError("22023","invalid search_path");
         for(const auto& entry:path) {
-            const auto candidate=expandSessionSearchPathEntry(entry,s.username);
+            const auto candidate=expandSessionSearchPathEntry(entry,s.effectiveUser());
             if(namespaces.count(candidate)){procedureSchema=candidate;break;}
         }
         if(procedureSchema.empty())throw DbError("3F000","no schema has been selected to create in");
@@ -16959,7 +16983,7 @@ bool DdlExecutor::executeComment(const CommentStmt* stmt, Session& s) {
         return true;
     }
     for (std::string& entry : searchPath) {
-        entry = expandSessionSearchPathEntry(entry, s.username);
+        entry = expandSessionSearchPathEntry(entry, s.effectiveUser());
     }
     if (std::find(searchPath.begin(), searchPath.end(), "pg_catalog") ==
         searchPath.end()) {

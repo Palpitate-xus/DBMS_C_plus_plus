@@ -4991,7 +4991,7 @@ static bool handleCallProcedure(const string& sql, Session& s) {
         string canonical;
         if(!dbms::parseSessionSearchPath(s.searchPath,procedurePath,canonical))
             throw dbms::DbError("22023","invalid search_path");
-        for(auto& entry:procedurePath)entry=dbms::expandSessionSearchPathEntry(entry,s.username);
+        for(auto& entry:procedurePath)entry=dbms::expandSessionSearchPathEntry(entry,s.effectiveUser());
         if(find(procedurePath.begin(),procedurePath.end(),"pg_catalog")==procedurePath.end())
             procedurePath.insert(procedurePath.begin(),"pg_catalog");
     }
@@ -5353,7 +5353,7 @@ static dbms::Oid resolvePreparedParameterType(const string& typeSpec,
     searchPath.insert(searchPath.begin(), "pg_catalog");
     for (const auto& rawSchema : searchPath) {
         const string schema = dbms::expandSessionSearchPathEntry(
-            rawSchema, s.username);
+            rawSchema, s.effectiveUser());
         const auto nameSpace = catalog.getNamespaceByName(schema);
         if (!nameSpace) continue;
         if (const auto type =
@@ -7768,7 +7768,8 @@ using TypedViewTriggerRow = map<string, dbms::ExprValue>;
 static bool executePreparedViewUpdate(Session& session, const string& viewname,
     const vector<dbms::StorageEngine::Trigger>& triggers, const string& originalSql);
 static bool executePreparedViewDelete(Session& session, const string& viewname,
-    const vector<dbms::StorageEngine::Trigger>& triggers, const string& whereClause);
+    const vector<dbms::StorageEngine::Trigger>& triggers, const dbms::DeleteStmt& target,
+    const string& originalSql);
 
 static void replaceTriggerReference(string& sql, const string& prefix,
                                     const string& column, const string& value) {
@@ -18483,7 +18484,7 @@ static bool handleAlterType(const string& sql, Session& s) {
         string canonical;
         if(!dbms::parseSessionSearchPath(s.searchPath,schemas,canonical))
             throw dbms::DbError("22023","invalid search_path");
-        for(auto& schema:schemas)schema=dbms::expandSessionSearchPathEntry(schema,s.username);
+        for(auto& schema:schemas)schema=dbms::expandSessionSearchPathEntry(schema,s.effectiveUser());
     }
     dbms::StorageEngine::CompositeType ct;
     bool conflictingComposite=false;
@@ -23994,6 +23995,17 @@ static bool executeTypedViewTriggers(Session& session, const string& viewname,
     return false;
 }
 
+// Keep SQL spelling and literal bytes when reading OLD rows. Trigger
+// metadata uses the resolved storage name, which is not a SQL identifier.
+static string viewTriggerPredicate(const string& source) {
+    const auto begin = dbms::findTopLevelSqlKeyword(source, "where");
+    const auto returning = dbms::findTopLevelSqlKeyword(source, "returning");
+    const auto end = returning == string::npos ? source.size() : returning;
+    if (begin == string::npos || end <= begin + 5)
+        throw dbms::DbError("XX000", "view trigger WHERE has no original provenance");
+    return source.substr(begin + 5, end - begin - 5);
+}
+
 static bool executePreparedViewUpdate(Session& session, const string& viewname,
         const vector<dbms::StorageEngine::Trigger>& triggers, const string& originalSql) {
     auto prepared = make_shared<dbms::PreparedQuery>(
@@ -24005,19 +24017,7 @@ static bool executePreparedViewUpdate(Session& session, const string& viewname,
     for (const auto& range : prepared->sourceRanges)
         if (range.owner == update && !range.source) target = &range;
     if (!target) throw dbms::DbError("XX000", "view trigger UPDATE has no target descriptor");
-    string predicate;
-    if (update->whereClause) {
-        // The parser retains value-leaf spans, but not every compound root
-        // owns an envelope span. After genuine whole UPDATE preparation,
-        // clip its original lexical WHERE envelope without rendering values
-        // or rebinding column names by text. Quotes/comments keep byte offsets.
-        const auto begin = dbms::findTopLevelSqlKeyword(prepared->source, "where");
-        const auto returning = dbms::findTopLevelSqlKeyword(prepared->source, "returning");
-        const auto end = returning == string::npos ? prepared->source.size() : returning;
-        if (begin == string::npos || end <= begin + 5)
-            throw dbms::DbError("XX000", "view trigger WHERE has no original provenance");
-        predicate = prepared->source.substr(begin + 5, end - begin - 5);
-    }
+    const string predicate = update->whereClause ? viewTriggerPredicate(prepared->source) : "";
     for (auto& [name, expression] : update->setClauses) {
         const auto column = find_if(target->columns.begin(), target->columns.end(),
             [&](const auto& field) { return field.name == normalizeLateralIdentifier(name); });
@@ -24029,7 +24029,7 @@ static bool executePreparedViewUpdate(Session& session, const string& viewname,
     }
     dbms::PreparedQueryExecution evaluation(prepared, &g_engine, session.currentDB);
     for (auto& assignment : update->setClauses) evaluation.prepareExpression(assignment.second.get());
-    const auto sourceRows = collectTypedViewTriggerRows(session, viewname, predicate,
+    const auto sourceRows = collectTypedViewTriggerRows(session, update->tableName, predicate,
         normalizeLateralIdentifier(update->alias));
     if (!sourceRows) return true;
     const auto& rows = *sourceRows;
@@ -24054,8 +24054,12 @@ static bool executePreparedViewUpdate(Session& session, const string& viewname,
 }
 
 static bool executePreparedViewDelete(Session& session, const string& viewname,
-        const vector<dbms::StorageEngine::Trigger>& triggers, const string& whereClause) {
-    const auto sourceRows = collectTypedViewTriggerRows(session, viewname, whereClause);
+        const vector<dbms::StorageEngine::Trigger>& triggers, const dbms::DeleteStmt& target,
+        const string& originalSql) {
+    if (target.usingClause)
+        throw dbms::DbError("0A000", "DELETE USING on a view with an INSTEAD OF trigger is unsupported");
+    const auto sourceRows = collectTypedViewTriggerRows(session, target.tableName,
+        target.whereClause ? viewTriggerPredicate(originalSql) : "", normalizeLateralIdentifier(target.alias));
     if (!sourceRows) return true;
     const auto& rows = *sourceRows;
     for (const auto& oldValues : rows)
@@ -27533,24 +27537,19 @@ static bool executeInternal(const string& rawSql, Session& s,
             (usingPos != string::npos) ? usingPos
             : (wherePos != string::npos) ? wherePos
             : delRest.size()));
-        // Check for INSTEAD OF DELETE triggers on view
-        {
-            string ioTname = targetPart;
-            string ioResolved = resolveTableName(s, ioTname);
-            if (!g_engine.tableExists(s.currentDB, ioResolved) &&
-                g_engine.viewExists(s.currentDB, ioTname)) {
+        // Resolve the view exactly as CREATE TRIGGER did, including the search path.
+        if (const auto* target = dynamic_cast<const dbms::DeleteStmt*>(statementSyntax.parse().stmt.get())) {
+            bool ordinaryView = false;
+            const auto view = resolveTableName(s, target->tableName, true, &ordinaryView);
+            if (ordinaryView) {
                 vector<dbms::StorageEngine::Trigger> viewTriggers;
-                if (!g_engine.tryGetTriggers(s.currentDB, ioTname, "instead of", "delete",
+                if (!g_engine.tryGetTriggers(s.currentDB, view, "instead of", "delete",
                                              viewTriggers)) {
                     cout << "Trigger metadata is corrupt or unreadable" << endl;
                     return true;
                 }
-                string whereClause;
-                if (wherePos != string::npos) {
-                    whereClause = trim(delRest.substr(wherePos + 5));
-                }
                 if (!viewTriggers.empty())
-                    return executePreparedViewDelete(s, ioTname, viewTriggers, whereClause);
+                    return executePreparedViewDelete(s, view, viewTriggers, *target, effectiveRawSql);
             }
         }
         if (usingPos != string::npos) {
@@ -27811,19 +27810,19 @@ static bool executeInternal(const string& rawSql, Session& s,
                 ap = sql.find(prefix, ap);
             }
         }
-        // Check for INSTEAD OF UPDATE triggers on view
-        {
-            string ioResolved = resolveTableName(s, tname);
-            if (!g_engine.tableExists(s.currentDB, ioResolved) &&
-                g_engine.viewExists(s.currentDB, tname)) {
+        // Resolve the view exactly as CREATE TRIGGER did, including the search path.
+        if (const auto* target = dynamic_cast<const dbms::UpdateStmt*>(statementSyntax.parse().stmt.get())) {
+            bool ordinaryView = false;
+            const auto view = resolveTableName(s, target->tableName, true, &ordinaryView);
+            if (ordinaryView) {
                 vector<dbms::StorageEngine::Trigger> viewTriggers;
-                if (!g_engine.tryGetTriggers(s.currentDB, tname, "instead of", "update",
+                if (!g_engine.tryGetTriggers(s.currentDB, view, "instead of", "update",
                                              viewTriggers)) {
                     cout << "Trigger metadata is corrupt or unreadable" << endl;
                     return true;
                 }
                 if (!viewTriggers.empty())
-                    return executePreparedViewUpdate(s, tname, viewTriggers, effectiveRawSql);
+                    return executePreparedViewUpdate(s, view, viewTriggers, effectiveRawSql);
             }
         }
         size_t fromPos = findTopLevelKeyword(sql, "from", setPos);
@@ -34939,11 +34938,17 @@ static bool executeInternal(const string& rawSql, Session& s,
         // in the same schema retains the current database's locks and ACLs.
         string queryDb = s.currentDB;
         dbms::CatalogManager::QualifiedName catalogSource;
-        if (tname == tnameOrig &&
-            dbms::CatalogManager::parseQualifiedName(tnameOrig, catalogSource, true) &&
-            dbms::isCatalogNamespace(catalogSource.schema)) {
-            queryDb = catalogSource.schema;
-            tnameOrig = tname = catalogSource.name;
+        if (dbms::CatalogManager::parseQualifiedName(tnameOrig, catalogSource, true)) {
+            if (tname == tnameOrig && dbms::isCatalogNamespace(catalogSource.schema)) {
+                queryDb = catalogSource.schema;
+                tnameOrig = tname = catalogSource.name;
+            } else if (catalogSource.schema.empty() && catalogSource.name.rfind("pg_", 0) == 0 &&
+                       tname != catalogSource.name && !g_engine.tableExists(queryDb, tname) &&
+                       !g_engine.viewExists(queryDb, tname)) {
+                // An unresolved lookup can return the first writable schema's
+                // storage name. Virtual catalogs use the logical name.
+                tname = catalogSource.name;
+            }
         }
 
         // Table-valued function expansion: FROM func(arg) -> FROM (sql_with_arg) AS __tvf_func
@@ -44142,27 +44147,19 @@ int main(int argc, char* argv[]) {
                 break;
             ++lp;
         }
-        if (lp > 0 && lp < actionSql.size() && actionSql[lp] == '(' && actionSql.back() == ')' &&
-            actionSql.find(' ', lp) == std::string::npos) {
+        if (lp > 0 && lp < actionSql.size() && actionSql[lp] == '(' && actionSql.back() == ')') {
             if (!activeSession->currentDB.empty()) {
                 // Literal arguments only: split on top-level commas and
                 // strip surrounding quotes.
-                const std::string_view inner(actionSql.data() + lp + 1, actionSql.size() - lp - 2);
-                std::vector<std::string> args;
-                std::string cur;
-                int depth = 0;
-                for (char ch : inner) {
-                    if (ch == '(') ++depth;
-                    else if (ch == ')') --depth;
-                    if (ch == ',' && depth == 0) {
-                        args.push_back(trim(cur));
-                        cur.clear();
-                    } else cur += ch;
-                }
-                if (!trim(cur).empty() || !args.empty()) args.push_back(trim(cur));
-                for (auto& a : args) {
-                    if (a.size() >= 2 && a.front() == '\'' && a.back() == '\'')
-                        a = a.substr(1, a.size() - 2);
+                auto args = dbms::ps_splitExecuteArgs(actionSql.substr(lp + 1, actionSql.size() - lp - 2));
+                for (auto& arg : args) {
+                    if (arg.size() < 2 || arg.front() != '\'' || arg.back() != '\'') continue;
+                    string value;
+                    for (size_t i = 1; i + 1 < arg.size(); ++i) {
+                        value += arg[i];
+                        if (arg[i] == '\'' && i + 2 < arg.size() && arg[i + 1] == '\'') ++i;
+                    }
+                    arg = std::move(value);
                 }
                 auto ctx = std::move(g_engine.getExecFunctionCtxMut());
                 g_engine.clearExecFunctionCtx();

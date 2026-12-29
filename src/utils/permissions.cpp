@@ -559,7 +559,7 @@ bool canAlterTableOwner(const std::string& sessionUser,
 }
 
 std::string effectiveSessionRole(const Session& session) {
-    return session.currentRole.empty() ? session.username : session.currentRole;
+    return session.effectiveUser();
 }
 
 bool sessionIsAdmin(const Session& session) {

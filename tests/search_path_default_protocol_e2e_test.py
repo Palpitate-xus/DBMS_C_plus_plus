@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Actual default/reset/startup search_path and effective-role namespace.
-
-Private instances only. Does not exercise the skipped default protocol main,
-ACL equivalence or RESET ALL authorization behavior under a switched role.
-"""
+"""Check startup, RESET and role-dependent search paths on both servers."""
 from compat.numeric_type_review import Review
 from trim_keyword_identity_protocol_e2e_test import Wire, MODES, WIDTHS, identifier
 import socket
@@ -185,9 +181,9 @@ def main():
             ({}, DEFAULT, user), ({'search_path': 'public'}, 'public', 'public'),
             ({'search_path': 'pg_catalog, public'}, 'pg_catalog, public', 'pg_catalog'),
             ({'options': '-c search_path=pg_catalog'}, 'pg_catalog', 'pg_catalog'),
-            ({'search_path': 'pg_catalog', 'options': '-c search_path=public'}, 'public', 'public'),
+            ({'search_path': 'pg_catalog', 'options': '-c search_path=public'}, 'pg_catalog', 'pg_catalog'),
             ({'search_path': ''}, '', None),
-            ({'options': '-c search_path=\"$user\",\ public'}, DEFAULT, user))
+            ({'options': '-c search_path="$user",\\ public'}, DEFAULT, user))
         for parameters, wanted, schema in cases:
             sock, child = startup(parameters, wanted)
             try:

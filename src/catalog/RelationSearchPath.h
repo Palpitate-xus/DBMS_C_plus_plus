@@ -24,7 +24,7 @@ inline std::vector<std::string> effectiveRelationSearchPath(const Session* sessi
         ? sessionTempSchemaName(*session) : activeTemporarySchema(session);
     if (session) {
         for (auto& schema : path) {
-            schema = expandSessionSearchPathEntry(schema, session->username);
+            schema = expandSessionSearchPathEntry(schema, session->effectiveUser());
             if (schema == "pg_temp") schema = temporary;
         }
         path.erase(std::remove(path.begin(), path.end(), std::string{}), path.end());

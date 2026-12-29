@@ -614,7 +614,7 @@ bool applyStartupRuntimeParameter(Session& session,
             error = "invalid value for parameter \"search_path\"";
             return false;
         }
-        session.searchPath = std::move(canonical);
+        session.searchPath = value;
         return true;
     }
     if (name == "wal_compression") {
@@ -711,17 +711,6 @@ bool applyStartupParameters(const PgStartupMessage& startup,
                             std::string& sqlState,
                             std::string& error) {
     session.startupParameters = startup.parameters;
-    const auto application = startup.parameters.find("application_name");
-    if (application != startup.parameters.end()) {
-        session.applicationName = application->second;
-    }
-    const auto encoding = startup.parameters.find("client_encoding");
-    if (encoding != startup.parameters.end() &&
-        !applyStartupRuntimeParameter(session, encoding->first,
-                                      encoding->second, sqlState, error)) {
-        return false;
-    }
-
     const auto replication = startup.parameters.find("replication");
     if (replication != startup.parameters.end()) {
         const std::string mode = lowerAscii(replication->second);
@@ -742,17 +731,8 @@ bool applyStartupParameters(const PgStartupMessage& startup,
     }
 
     static const std::set<std::string> special = {
-        "user", "database", "options", "replication", "application_name",
-        "client_encoding",
+        "user", "database", "options", "replication",
     };
-    for (const auto& parameter : startup.parameters) {
-        if (special.count(parameter.first)) continue;
-        if (!applyStartupRuntimeParameter(session, parameter.first,
-                                          parameter.second, sqlState, error)) {
-            return false;
-        }
-    }
-
     const auto options = startup.parameters.find("options");
     if (options != startup.parameters.end()) {
         session.startupOptions = options->second;
@@ -770,6 +750,16 @@ bool applyStartupParameters(const PgStartupMessage& startup,
             }
         }
     }
+    // Startup key/value settings are applied after the options string.
+    // Their effective values are also the connection's RESET targets.
+    for (const auto& parameter : startup.parameters) {
+        if (special.count(parameter.first)) continue;
+        if (!applyStartupRuntimeParameter(session, parameter.first,
+                                          parameter.second, sqlState, error)) {
+            return false;
+        }
+    }
+
     session.defaultApplicationName = session.applicationName;
     session.defaultClientEncoding = session.clientEncoding;
     session.defaultSearchPath = session.searchPath;
@@ -6936,7 +6926,7 @@ std::string whereUnknownFunctionError(const std::string& sql,
                         schemas = {"public"};
                 }
                 for (const auto& entry : schemas) {
-                    const auto schemaName = expandSessionSearchPathEntry(entry, session.username);
+                    const auto schemaName = expandSessionSearchPathEntry(entry, session.effectiveUser());
                     if (const auto view = g_engine.resolveMaterializedView(
                             session.currentDB, schemaName, name.name)) {
                         physical = view->backingTable;

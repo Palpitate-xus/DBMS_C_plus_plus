@@ -9846,7 +9846,7 @@ ExprValue ExprEvaluator::evalSqlValue(const FunctionCallExpr* e,const RowContext
     switch(kind) {
     case sql_value_detail::Kind::CurrentUser:
     case sql_value_detail::Kind::CurrentRole:
-        return nameValue(session?(session->currentRole.empty()?session->username:session->currentRole):std::string());
+        return nameValue(session ? session->effectiveUser() : std::string());
     case sql_value_detail::Kind::SessionUser:
         return nameValue(session?(session->originalRole.empty()?session->username:session->originalRole):std::string());
     case sql_value_detail::Kind::CurrentCatalog:
@@ -9858,7 +9858,7 @@ ExprValue ExprEvaluator::evalSqlValue(const FunctionCallExpr* e,const RowContext
         const auto database=currentDB_.empty() && session?session->currentDB:currentDB_;
         std::optional<std::vector<PgNamespaceRow>> namespaces;
         for(const auto& entry:path) {
-            auto name=expandSessionSearchPathEntry(entry,session?session->username:std::string{});
+            auto name=expandSessionSearchPathEntry(entry,session?session->effectiveUser():std::string{});
             if(name=="pg_temp") {
                 if (!session || database.empty() || session->currentDB != database) continue;
                 if (!session->tempNamespaceCreated) {

@@ -8,13 +8,12 @@
 namespace dbms {
 // Metadata-only function lookup path. Temporary namespaces are never implicit
 // routine namespaces. pg_catalog is implicit only if not explicitly placed.
-inline std::vector<std::string> configuredFunctionNamespaces() {
+inline std::vector<std::string> configuredFunctionNamespaces(const Session* session = currentSession()) {
     std::vector<std::string> path;std::string canonical;
-    const auto* session=currentSession();
     if(!session || !parseSessionSearchPath(session->searchPath,path,canonical))path={"public"};
     std::vector<std::string> actual;
     for(const auto& entry:path) {
-        const auto schema=expandSessionSearchPathEntry(entry,session?session->username:std::string{});
+        const auto schema=expandSessionSearchPathEntry(entry,session?session->effectiveUser():std::string{});
         if(schema.empty() || schema=="pg_temp" || schema.rfind("pg_temp_",0)==0)continue;
         if(std::find(actual.begin(),actual.end(),schema)==actual.end())actual.push_back(schema);
     }

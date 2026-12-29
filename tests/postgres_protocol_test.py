@@ -149,7 +149,8 @@ def complete_startup_authentication(sock, user, password, *, scram_user=None,
 def startup(sock, user, database, password="secret", fragmented=False,
             application_name="dbms-protocol-test", protocol_version=196608,
             protocol_options=None, validate_dbms_status=True,
-            startup_parameters=None, expected_application_name=None, *, scram_user=None):
+            startup_parameters=None, expected_application_name=None, *, scram_user=None,
+            expected_search_path='"$user", public'):
     protocol_options = protocol_options or {}
     startup_parameters = startup_parameters or {}
     send_startup_packet(sock, user, database, application_name,
@@ -198,7 +199,7 @@ def startup(sock, user, database, password="secret", fragmented=False,
             b"integer_datetimes": b"on",
             b"standard_conforming_strings": b"on",
             b"scram_iterations": b"4096",
-            b"search_path": b"public",
+            b"search_path": expected_search_path.encode(),
             b"TimeZone": b"UTC",
         }, statuses
     backend_key = next(body for kind, body in messages if kind == b"K")
@@ -1506,10 +1507,10 @@ def main():
                             "-c application_name=options\\ client "
                             "--search_path=public"),
             },
-            expected_application_name="options client")
+            expected_application_name="direct-client", expected_search_path="public")
         settings = simple_query(startup_settings_sock,
                                 "SELECT name, setting, unit FROM pg_settings")
-        assert setting_value(settings, "statement_timeout") == b"321"
+        assert setting_value(settings, "statement_timeout") == b"222"
         assert setting_value(settings, "lock_timeout") == b"17"
         assert setting_value(settings, "deadlock_timeout") == b"19"
         assert data_row_values(simple_query(
@@ -1576,7 +1577,7 @@ def main():
         reset_name = simple_query(startup_settings_sock,
                                   "RESET application_name")
         assert parameter_status_values(reset_name) == [
-            (b"application_name", b"options client")], reset_name
+            (b"application_name", b"direct-client")], reset_name
         startup_settings_sock.sendall(typed(b"X"))
         startup_settings_sock.close()
 
@@ -2197,7 +2198,7 @@ def main():
         assert not any(kind == b"E" for kind, _ in simple_query(
             sock, "RESET search_path"))
         assert data_row_values(simple_query(sock, "SHOW search_path")) == \
-            [[b"public"]]
+            [[b'"$user", public']]
         assert data_row_values(simple_query(
             sock, "SELECT v FROM path_pick")) == [[b"10"]]
 
@@ -2232,10 +2233,18 @@ def main():
         assert any(kind == b"C" for kind, _ in simple_query(
             sock, "ALTER DEFAULT PRIVILEGES IN SCHEMA public "
             "GRANT SELECT ON TABLES TO analyst"))
+        # RESET restored "$user", public. Alice owns a matching schema,
+        # while the default SELECT grant above is limited to public.
+        assert any(kind == b"C" for kind, _ in simple_query(
+            sock, "CREATE TABLE public.default_acl_protocol (id INT)"))
+        assert any(kind == b"C" for kind, _ in simple_query(
+            sock, "INSERT INTO public.default_acl_protocol VALUES (7)"))
         assert any(kind == b"C" for kind, _ in simple_query(
             sock, "CREATE TABLE default_acl_protocol (id INT)"))
         assert any(kind == b"C" for kind, _ in simple_query(
-            sock, "INSERT INTO default_acl_protocol VALUES (7)"))
+            sock, "INSERT INTO default_acl_protocol VALUES (8)"))
+        assert data_row_values(simple_query(
+            sock, "SELECT id FROM alice.default_acl_protocol")) == [[b"8"]]
         assert any(kind == b"C" for kind, _ in simple_query(
             sock, "CREATE TABLE protocol_truncate (id INT)"))
         assert any(kind == b"C" for kind, _ in simple_query(
@@ -3694,6 +3703,9 @@ def main():
         default_role_rows = data_row_values(simple_query(
             role_sock, "SELECT id FROM default_acl_protocol"))
         assert default_role_rows == [[b"7"]], default_role_rows
+        private_reply = simple_query(role_sock, "SELECT id FROM alice.default_acl_protocol")
+        assert any(kind == b"E" and b"C42501\0" in body
+                   for kind, body in private_reply), private_reply
         assert any(kind == b"C" for kind, _ in simple_query(
             role_sock, "GRANT analyst TO carol WITH ADMIN OPTION"))
         assert any(kind == b"C" for kind, _ in simple_query(

@@ -110,6 +110,19 @@ inline ExprValue invokeSessionSetting(Session* session, StorageEngine& engine,
     std::string name = args[0].value;
     for (char& ch : name)
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    if (name == "search_path") {
+        if (write) {
+            const auto& path = args[1].isNull ? session->defaultSearchPath : args[1].value;
+            std::vector<std::string> entries;
+            std::string canonical;
+            if (!parseSessionSearchPath(path, entries, canonical))
+                throw DbError("22023", "invalid value for parameter \"search_path\"");
+            const bool local = !args[2].isNull && args[2].asBool();
+            if (engine.inTransaction()) session->searchPathTransaction.begin(session->searchPath);
+            session->searchPathTransaction.assign(session->searchPath, path, local);
+        }
+        return ExprValue("text", session->searchPath);
+    }
     // Utility commands additionally accept project-specific _ms aliases.
     if (name != "work_mem" && name != "wal_compression" &&
         std::find(timeoutNames.begin(), timeoutNames.end(), name) == timeoutNames.end()) {

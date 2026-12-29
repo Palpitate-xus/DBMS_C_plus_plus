@@ -1,5 +1,6 @@
 #include "Session.h"
 #include "catalog/type_registry.h"
+#include "catalog/systables.h"
 #include "commands/DdlExecutor.h"
 #include "commands/TableManage.h"
 #include "expression/ExprEvaluator.h"
@@ -77,7 +78,18 @@ int main() {
                 PreparedQueryExecution execution(query,&g_engine,database);execution.planStatementConstants(select);execution.prepareExpression(target);
                 valid(execution.evaluate(target,execution.context()));});
         }
-        check("declared domain "+role,[&]{require(ExprHelper::declaredTypeInput("r210_domain",database,&g_engine)==type,"wrong declared domain input");});
+        check("declared domain " + role, [&] {
+            // A domain retains its own qualified type identity. Verify the
+            // selected declaration and its base type independently.
+            const auto input = ExprHelper::declaredTypeInput("r210_domain", database, &g_engine);
+            require(input == quote(schema) + "." + quote("r210_domain"), "wrong declared domain input " + input);
+            const auto catalog = g_engine.catalogService().acquire(database);
+            const auto space = catalog->getNamespaceByName(schema);
+            require(bool(space), "missing domain schema");
+            const auto domain = catalog->getTypeByName("r210_domain", space->oid);
+            require(domain && domain->typtype == 'd' && domain->typbasetype == mapBuiltinTypeNameToOid(type),
+                    "wrong underlying domain type");
+        });
         check("stored domain "+role,[&]{require(g_engine.resolveDomainAncestry(database,"r210_domain").baseType==type,"wrong stored domain ancestry");});
         check("bound table "+role,[&]{const auto query=g_engine.prepareBoundQuery(database,"SELECT v FROM r210_lookup");
             require(query.output.size()==1 && query.output[0].type==type,"wrong relation namespace/type");});

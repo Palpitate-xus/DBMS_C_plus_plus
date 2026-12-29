@@ -144,7 +144,10 @@ struct Session {
     std::string applicationName;
     std::string clientEncoding = "UTF8";
     std::string replicationMode = "false";
-    std::string searchPath = "public";
+    // Keep the placeholder in the GUC. Role changes affect namespace
+    // resolution without changing SHOW, RESET or ParameterStatus.
+    static constexpr const char* builtinSearchPath = "\"$user\", public";
+    std::string searchPath = builtinSearchPath;
     struct SearchPathTransaction {
         bool active=false;
         std::string original,persistent;
@@ -181,7 +184,7 @@ struct Session {
     std::string timeZone = "UTC";
     std::string defaultApplicationName;
     std::string defaultClientEncoding = "UTF8";
-    std::string defaultSearchPath = "public";
+    std::string defaultSearchPath = builtinSearchPath;
     std::string defaultTimeZone = "UTC";
     std::map<std::string, std::string> preparedStmts;
     // PostgreSQL PREPARE name(types) AS ...: declared parameter types
@@ -209,6 +212,9 @@ struct Session {
     std::set<std::string> tempTablesCreatedInTransaction;
     int timezoneOffsetMinutes = 0; // Session timezone offset from UTC (e.g. +480 for Asia/Shanghai)
     std::string currentRole;      // SET ROLE target (empty = use original user)
+    const std::string& effectiveUser() const noexcept {
+        return currentRole.empty() ? username : currentRole;
+    }
     std::string originalRole;     // Session user's role (set at login)
 
     // SET ROLE and SET SESSION AUTHORIZATION change a single effective

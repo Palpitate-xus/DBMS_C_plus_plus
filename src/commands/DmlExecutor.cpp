@@ -10850,7 +10850,7 @@ void notePreparedTemporaryObjectAccess(const std::string& sql, Session& session)
         searchPath = {"public"};
     const std::string temporarySchema = sessionTempSchemaName(session);
     for (auto& entry : searchPath) {
-        entry = expandSessionSearchPathEntry(entry, session.username);
+        entry = expandSessionSearchPathEntry(entry, session.effectiveUser());
         if (entry == "pg_temp") entry = temporarySchema;
     }
     if (session.tempNamespaceCreated &&
