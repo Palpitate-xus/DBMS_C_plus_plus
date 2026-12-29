@@ -6,6 +6,7 @@
 
 #include "commands/DmlExecutor.h"
 #include "catalog/RelationSearchPath.h"
+#include "catalog/StoredCatalogRelation.h"
 
 #include "access/BPTree.h"
 #include "access/HashIndex.h"
@@ -592,6 +593,10 @@ std::string resolveTable(Session& s, const std::string& name,
         if (temporary && isTempTable(s, table)) {
             return temporaryPhysicalName(table);
         }
+        if (dbms::isCatalogNamespace(schema)) {
+            const auto stored = dbms::storedCatalogTable(g_engine, s.currentDB, schema, table);
+            return stored.empty() ? name : stored;
+        }
         if (g_engine.schemaExists(s.currentDB, schema)) {
             std::string physical = schema == "public"
                 ? table : schema + "__" + table;
@@ -639,33 +644,21 @@ std::string resolveTable(Session& s, const std::string& name,
         return name;
     }
     const std::string& table = qualified.name;
-    std::vector<std::string> entries;
-    if (checkCatalogTarget) {
-        entries = effectiveRelationSearchPath(&s);
-    } else {
-        std::string canonical;
-        if (!parseSessionSearchPath(s.searchPath, entries, canonical)) entries = {"public"};
-    }
-    const std::string temporarySchema = sessionTempSchemaName(s);
-    const bool explicitTemporary = checkCatalogTarget || std::any_of(entries.begin(), entries.end(),
-        [&](const std::string& entry) {
-            const auto schema = expandSessionSearchPathEntry(entry, s.username);
-            return schema == "pg_temp" || schema == temporarySchema;
-        });
-    // The implicit TEMP namespace is first only when it was not explicitly
-    // positioned in search_path. Keep target selection and the writer aligned.
-    if (!explicitTemporary && isTempTable(s, table))
-        return temporaryPhysicalName(table);
+    const auto entries = dbms::effectiveRelationSearchPath(&s);
+    const auto temporarySchema = sessionTempSchemaName(s);
     std::string firstCandidate;
-    for (const auto& rawSchema : entries) {
-        const std::string schema = checkCatalogTarget ? rawSchema :
-            expandSessionSearchPathEntry(rawSchema, s.username);
+    for (const auto& schema : entries) {
         if (checkCatalogTarget) requireWritableBuiltinRelation(schema, table);
         if (schema == "pg_temp" || schema == temporarySchema) {
             if (isTempTable(s, table)) return temporaryPhysicalName(table);
             continue;
         }
-        if (schema == "pg_catalog" || schema == "pg_temp" ||
+        if (dbms::isCatalogNamespace(schema)) {
+            const auto stored = dbms::storedCatalogTable(g_engine, s.currentDB, schema, table);
+            if (!stored.empty()) return stored;
+            continue;
+        }
+        if (schema == "pg_temp" ||
             schema.rfind("pg_temp_", 0) == 0 ||
             !g_engine.schemaExists(s.currentDB, schema)) {
             continue;

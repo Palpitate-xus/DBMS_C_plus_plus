@@ -2056,15 +2056,8 @@ ProtocolPhysicalSource protocolPhysicalSourceFromSyntax(const ParseResult& parse
     if (!source.schema.empty()) {
         schemas.push_back(source.schema == "pg_temp"
             ? sessionTempSchemaName(session) : source.schema);
-    } else if (source.name == "pg_type" || source.name == "pg_cast") {
-        schemas = effectiveRelationSearchPath(&session);
     } else {
-        schemas.push_back(sessionTempSchemaName(session));
-        schemas.push_back("pg_catalog");
-        std::vector<std::string> entries; std::string canonical;
-        if (!parseSessionSearchPath(session.searchPath, entries, canonical)) entries = {"public"};
-        for (const auto& entry : entries)
-            schemas.push_back(expandSessionSearchPathEntry(entry, session.username));
+        schemas = effectiveRelationSearchPath(&session);
     }
     std::string actualSchema;
     for (auto schema : schemas) {

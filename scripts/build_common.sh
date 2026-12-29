@@ -940,6 +940,8 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/tsvector_input_codec_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/qualified_table_grant_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/qualified_relation_length_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/table_schema_move_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/catalog_physical_relation_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/table_privilege_list_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/table_grant_scope_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/table_grant_authority_protocol_e2e_test.py)

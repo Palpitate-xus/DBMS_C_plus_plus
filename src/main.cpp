@@ -5,6 +5,7 @@
 #include "parser/RelationTarget.h"
 #include "catalog/pg_owned_catalog_query.h"
 #include "catalog/RelationSearchPath.h"
+#include "catalog/StoredCatalogRelation.h"
 #include "parser/BetweenSyntax.h"
 #include "commands/CopyRelation.h"
 #include "commands/CopyFile.h"
@@ -7502,6 +7503,10 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
         } else if (schema.rfind("pg_temp_", 0) == 0) {
             throw dbms::DbError("0A000", "cannot access temporary relations of other sessions");
         }
+        if (dbms::isCatalogNamespace(schema)) {
+            const auto stored = dbms::storedCatalogTable(g_engine, s.currentDB, schema, table);
+            return stored.empty() ? name : stored;
+        }
         if (g_engine.schemaExists(s.currentDB, schema)) {
             string physical = schema == "public"
                 ? table : schema + "__" + table;
@@ -7540,24 +7545,11 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
     }
 
     const string& table = qualified.name;
-    const bool orderedCatalogPath = table == "pg_type" || table == "pg_cast" || s.tempNamespaceCreated;
-    std::vector<std::string> entries;
-    std::string temporarySchema;
-    if (orderedCatalogPath) {
-        entries = dbms::effectiveRelationSearchPath(&s);
-        temporarySchema = sessionTempSchemaName(s);
-    } else {
-        if (s.tempTables.count(table) || s.transientTempTables.count(table))
-            return temporaryPhysicalName(table);
-        std::string canonical;
-        if (!dbms::parseSessionSearchPath(s.searchPath, entries, canonical))
-            entries = {"public"};
-    }
+    const auto entries = dbms::effectiveRelationSearchPath(&s);
+    const auto temporarySchema = sessionTempSchemaName(s);
     std::string firstCandidate;
-    for (const auto& rawEntry : entries) {
-        const string schema = orderedCatalogPath ? rawEntry :
-            dbms::expandSessionSearchPathEntry(rawEntry, s.username);
-        if (orderedCatalogPath && schema == temporarySchema) {
+    for (const auto& schema : entries) {
+        if (schema == temporarySchema) {
             if (s.tempTables.count(table) || s.transientTempTables.count(table))
                 return temporaryPhysicalName(table);
             const auto storage = schema + "." + table;
@@ -7566,7 +7558,12 @@ string resolveTableName(Session& s, const string& name, bool foldUnquoted,
                 return viewName(storage);
             }
         }
-        if (schema == "pg_catalog" || schema == "pg_temp" ||
+        if (dbms::isCatalogNamespace(schema)) {
+            const auto stored = dbms::storedCatalogTable(g_engine, s.currentDB, schema, table);
+            if (!stored.empty()) return stored;
+            continue;
+        }
+        if (schema == "pg_temp" ||
             schema.rfind("pg_temp_", 0) == 0 ||
             !g_engine.schemaExists(s.currentDB, schema)) {
             continue;
@@ -34938,16 +34935,15 @@ static bool executeInternal(const string& rawSql, Session& s,
         }
         string tname = resolveTableName(s, tnameOrig, true);
 
-        // Support dbname.tablename syntax for special catalogs
+        // Synthetic catalogs use a separate reader. A stored user table
+        // in the same schema retains the current database's locks and ACLs.
         string queryDb = s.currentDB;
-        size_t dotPos = tnameOrig.find('.');
-        if (dotPos != string::npos) {
-            string maybeDb = trim(tnameOrig.substr(0, dotPos));
-            if (maybeDb == "pg_catalog" || maybeDb == "information_schema") {
-                queryDb = maybeDb;
-                tname = trim(tnameOrig.substr(dotPos + 1));
-                tnameOrig = tname;
-            }
+        dbms::CatalogManager::QualifiedName catalogSource;
+        if (tname == tnameOrig &&
+            dbms::CatalogManager::parseQualifiedName(tnameOrig, catalogSource, true) &&
+            dbms::isCatalogNamespace(catalogSource.schema)) {
+            queryDb = catalogSource.schema;
+            tnameOrig = tname = catalogSource.name;
         }
 
         // Table-valued function expansion: FROM func(arg) -> FROM (sql_with_arg) AS __tvf_func
@@ -35306,6 +35302,9 @@ static bool executeInternal(const string& rawSql, Session& s,
                 "0A000", "system catalog relation \"pg_catalog." +
                              catalogName + "\" is not implemented");
         }
+
+        if (dbms::isCatalogNamespace(queryDb) && queryDb != s.currentDB)
+            throw dbms::DbError("42P01", "relation \"" + queryDb + "." + tname + "\" does not exist");
 
         if (queryDb != "information_schema" && queryDb != "pg_catalog" &&
             !g_engine.tableExists(queryDb, tname)) {

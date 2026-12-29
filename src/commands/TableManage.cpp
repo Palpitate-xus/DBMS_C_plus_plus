@@ -51001,11 +51001,11 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
         };
         metadata.relationCollations = [&](const std::string& schema, const std::string& name) {
             std::map<std::string, ExpressionCollation> declarations;
-            if (schema == "pg_catalog" || schema == "information_schema") return declarations;
             const auto* session = currentSession();
             const bool temporary = session && (schema == "pg_temp" || schema == sessionTempSchemaName(*session));
             const auto physical = temporary ? tempTablePrefix(*session, name) :
                 (schema.empty() || schema == "public") ? name : schema + "__" + name;
+            if (isCatalogNamespace(schema) && !tableExists(dbname, physical)) return declarations;
             const auto table = getTableSchema(dbname, physical);
             for (size_t i=0; i<table.len(); ++i) {
                 const auto& column = table.cols[i];
@@ -51095,28 +51095,7 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             std::vector<std::string> schemas;
             const Session* session = currentSession();
             if (!requested.schema.empty()) schemas.push_back(requested.schema);
-            else if (requested.name == "pg_type" || requested.name == inheritance_catalog::name ||
-                     requested.name == access_method_catalog::name || requested.name == cast_catalog::name ||
-                     requested.name == collation_catalog::name ||
-                     requested.name == foreign_key_catalog::name || requested.name == roles_catalog::name ||
-                     requested.name == publication_tables::name || requested.name == sequence_view::name ||
-                     requested.name == index_catalog::name || requested.name == description_catalog::name)
-                schemas = effectiveRelationSearchPath(session);
-            else {
-                std::string canonical; std::vector<std::string> path;
-                if (!session || !parseSessionSearchPath(session->searchPath, path, canonical))
-                    path = {"public"};
-                std::vector<std::string> explicitSchemas;
-                for (const auto& entry : path)
-                    explicitSchemas.push_back(session ? expandSessionSearchPathEntry(entry, session->username) : entry);
-                const bool explicitTemporary = session &&
-                    std::any_of(explicitSchemas.begin(), explicitSchemas.end(), [&](const auto& schema) {
-                        return schema == "pg_temp" || schema == sessionTempSchemaName(*session);
-                    });
-                if (session && !explicitTemporary) schemas.push_back(sessionTempSchemaName(*session));
-                schemas.push_back("pg_catalog");
-                schemas.insert(schemas.end(), explicitSchemas.begin(), explicitSchemas.end());
-            }
+            else schemas = effectiveRelationSearchPath(session);
             for (auto schema : schemas) {
                 if (schema == "pg_temp" && session) schema = sessionTempSchemaName(*session);
                 QueryRelationMetadata description{schema, requested.name, {}, {}};

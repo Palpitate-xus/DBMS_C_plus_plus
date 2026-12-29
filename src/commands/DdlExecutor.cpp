@@ -7592,11 +7592,11 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
         for (const auto& rawSchema : searchPath) {
             const std::string candidate =
                 dbms::expandSessionSearchPathEntry(rawSchema, s.username);
-            if (candidate == "pg_catalog" || candidate == "pg_temp" ||
+            if (candidate == "pg_temp" ||
                 candidate.rfind("pg_temp_", 0) == 0) {
                 continue;
             }
-            if (g_engine.schemaExists(s.currentDB, candidate)) {
+            if (isCatalogNamespace(candidate) || g_engine.schemaExists(s.currentDB, candidate)) {
                 targetSchema = candidate;
                 break;
             }
@@ -7609,7 +7609,7 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
     }
     if (temporary && !targetName.schema.empty() &&
         targetName.schema != "pg_temp") {
-        if (!g_engine.schemaExists(s.currentDB, targetName.schema)) {
+        if (!isCatalogNamespace(targetName.schema) && !g_engine.schemaExists(s.currentDB, targetName.schema)) {
             std::cout << "ERROR: schema \"" << targetName.schema
                       << "\" does not exist (SQLSTATE 3F000)" << std::endl;
         } else {
@@ -7620,7 +7620,9 @@ bool DdlExecutor::executeCreateTable(const CreateTableStmt* stmt, Session& s) {
         return true;
     }
     if (temporary) targetSchema = sessionTempSchemaName(s);
-    if (!temporary && !g_engine.schemaExists(s.currentDB, targetSchema)) {
+    if (!temporary && targetSchema == "pg_catalog")
+        throw DbError("42501", "permission denied to create relation in pg_catalog");
+    if (!temporary && !isCatalogNamespace(targetSchema) && !g_engine.schemaExists(s.currentDB, targetSchema)) {
         std::cout << "ERROR: schema \"" << targetSchema
                   << "\" does not exist (SQLSTATE 3F000)" << std::endl;
         return true;

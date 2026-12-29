@@ -52,6 +52,7 @@ def main():
 
     try:
         command('CREATE SCHEMA '+ident(schema))
+        command('CREATE SCHEMA '+ident('stage_' + token))
         for i,name in enumerate(tables):
             for namespace,value in [('public',900+i),(schema,700+i)]:
                 source=target(namespace,name)
@@ -61,7 +62,16 @@ def main():
             for i,name in enumerate(tables):
                 value=100*(j+1)+i
                 source=target(namespace,name);ordinary=target(namespace,name,False)
-                command('CREATE TABLE '+source+'(n integer)');owned.append(source)
+                if namespace == 'pg_catalog':
+                    # PG18 refuses direct CREATE TABLE even for the owner of
+                    # the test database. SET SCHEMA on a user table is legal.
+                    command('CREATE TABLE '+source+'(n integer)', '42501')
+                    stage = target('stage_' + token, name)
+                    command('CREATE TABLE '+stage+'(n integer)')
+                    command('ALTER TABLE '+stage+' SET SCHEMA pg_catalog')
+                else:
+                    command('CREATE TABLE '+source+'(n integer)')
+                owned.append(source)
                 command('INSERT INTO '+source+' VALUES('+str(value)+')')
                 read(source,value);read(ordinary,value)
                 binary(source,value)
@@ -110,9 +120,10 @@ def main():
         command('RESET search_path')
         for source in reversed(owned):
             command('DROP TABLE IF EXISTS '+source)
+        command('DROP SCHEMA IF EXISTS '+ident('stage_' + token)+' CASCADE')
         command('DROP SCHEMA IF EXISTS '+ident(schema)+' CASCADE')
         r.close()
-    r.complete(350)
+    r.complete(348)
 
 
 if __name__=='__main__':

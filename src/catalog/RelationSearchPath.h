@@ -18,7 +18,10 @@ inline std::vector<std::string> effectiveRelationSearchPath(const Session* sessi
     if (!session || !parseSessionSearchPath(session->searchPath, path, canonical))
         path = {"public"};
 
-    const auto temporary = activeTemporarySchema(session);
+    // Materialized CTEs and derived tables can be present before the user
+    // has created a TEMP namespace. They are visible only to this session.
+    const auto temporary = session && (!session->transientTempTables.empty() || !session->tempTables.empty())
+        ? sessionTempSchemaName(*session) : activeTemporarySchema(session);
     if (session) {
         for (auto& schema : path) {
             schema = expandSessionSearchPathEntry(schema, session->username);
@@ -31,6 +34,10 @@ inline std::vector<std::string> effectiveRelationSearchPath(const Session* sessi
     if (!temporary.empty() && std::find(path.begin(), path.end(), temporary) == path.end())
         path.insert(path.begin(), temporary);
     return path;
+}
+
+inline bool isCatalogNamespace(std::string_view schema) {
+    return schema == "pg_catalog" || schema == "information_schema";
 }
 
 inline void requireWritableBuiltinRelation(std::string_view schema, std::string_view name) {

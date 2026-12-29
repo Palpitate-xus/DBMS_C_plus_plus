@@ -83,7 +83,7 @@ int main(int argc,char** argv) {
             c.check("cold type "+name,[&]{const auto row=typeRow("b224",name);return row && row->oid==expected;});
         }
         c.check("cold rows",[&]{return count("b224__parent")==2;});
-        c.check("cold FK",[&]{const auto s=engine.getTableSchema(database,"c224__child");return s.fkLen==1 && s.fks[0].refTable=="b224__parent";});
+        c.check("cold FK",[&]{const auto s=engine.getTableSchema(database,"c224__child");return s.fkLen()==1 && s.fks[0].refTable=="b224__parent";});
         c.check("cold comment",[&]{return engine.getTableComment(database,"b224__parent")=="retained";});
         return c.done("TABLE_SCHEMA_DATABASE_COLD_COMPLETE");
     }
@@ -91,22 +91,16 @@ int main(int argc,char** argv) {
     const auto original=classRow("a224","parent");
     const auto originalIndex=classRow("a224","r224_idx");
     const auto originalSequence=classRow("a224","parent_id_seq");
-    // Native catalog APIs can already own associated composite/array rows.
-    // Seed actual persisted rows to verify migration of existing metadata;
-    // this does not claim SQL CREATE TABLE now creates its missing row type.
+    // CREATE TABLE publishes the record and its array, including their
+    // I/O routines and ownership edges. Verify the real persisted pair.
     Oid rowType=0,arrayType=0;
     c.check("real associated type metadata",[&]{
-        if(!original)return false;
-        auto& cat=engine.catalogService().get(database);
-        PgTypeRow row;row.typname="parent";row.typnamespace=original->relnamespace;
-        row.typtype='c';row.typcategory='C';row.typrelid=original->oid;rowType=cat.createType(row);
-        PgTypeRow array;array.typname="_parent";array.typnamespace=original->relnamespace;
-        array.typcategory='A';array.typelem=rowType;arrayType=cat.createType(array);
-        row.oid=rowType;row.typarray=arrayType;if(!cat.updateType(rowType,row))return false;
-        auto relation=*original;relation.reltype=rowType;if(!cat.updateClass(relation.oid,relation))return false;
-        PgDependRow dep;dep.classid=PgClassOid_Type;dep.objid=rowType;dep.refclassid=PgClassOid_Class;dep.refobjid=relation.oid;dep.deptype='i';cat.addDepend(dep);
-        dep.objid=arrayType;dep.refclassid=PgClassOid_Type;dep.refobjid=rowType;cat.addDepend(dep);
-        return cat.persistAll();
+        const auto row=typeRow("a224","parent"), array=typeRow("a224","_parent");
+        if(!original || !row || !array || original->reltype!=row->oid ||
+           row->typrelid!=original->oid || !isNamedRecordArray(*array,*row))return false;
+        rowType=row->oid;
+        arrayType=array->oid;
+        return true;
     });
     const Oid tableOid=original?original->oid:0,indexOid=originalIndex?originalIndex->oid:0,sequenceOid=originalSequence?originalSequence->oid:0;
     c.check("native move",[&]{return engine.alterTableSetSchema(database,"a224__parent","b224")==DBStatus::OK;});
