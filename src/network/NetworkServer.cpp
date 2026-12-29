@@ -1734,10 +1734,20 @@ bool isTransactionControlStatement(const std::string& sql) {
            keyword == "savepoint" || keyword == "release";
 }
 
-bool isStandaloneCheckpoint(const std::string& sql) {
-    if (firstSqlKeyword(sql) != "checkpoint") return false;
-    const auto tokens = SQLParser::tokenize(sql);
-    return tokens.size() == 1 || (tokens.size() == 2 && tokens.back() == ";");
+// These commands own their transaction boundary. An idle Execute must
+// not synthesize BEGIN on their behalf. A user's explicit BEGIN and any
+// already-executed implicit batch still reach the ordinary utility checks.
+bool isStandaloneMaintenance(const std::string& sql) {
+    const auto keyword = firstSqlKeyword(sql);
+    if (keyword == "checkpoint") {
+        const auto tokens = SQLParser::tokenize(sql);
+        return tokens.size() == 1 || (tokens.size() == 2 && tokens.back() == ";");
+    }
+    if (keyword == "vacuum") return true;
+    if (keyword != "alter" && keyword != "create" && keyword != "drop") return false;
+    const auto command = SQLParser::classify(sql);
+    return command == SqlCommand::AlterSystem || command == SqlCommand::CreateDatabase ||
+           command == SqlCommand::DropDatabase;
 }
 
 bool isStandaloneDiscardAllStatement(const std::string& sql) {
@@ -9491,7 +9501,8 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             }
 
             if (statements.size() == 1 &&
-                (isStandaloneDiscardAllStatement(statements.front()) ||
+                (isStandaloneMaintenance(statements.front()) ||
+                 isStandaloneDiscardAllStatement(statements.front()) ||
                  isStandaloneCompatibilityModeSetting(statements.front())) &&
                 extendedImplicitTransaction && !extendedImplicitExecuted &&
                 !transactionFailed) {
@@ -10245,7 +10256,8 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                 continue;
             }
             if (!portalIt->second.executed &&
-                (isStandaloneDiscardAllStatement(portalIt->second.sql) ||
+                (isStandaloneMaintenance(portalIt->second.sql) ||
+                 isStandaloneDiscardAllStatement(portalIt->second.sql) ||
                  isStandaloneCompatibilityModeSetting(portalIt->second.sql) ||
                  isStandaloneCanonicalLockTableStatement(portalIt->second.sql, session)) &&
                 extendedImplicitTransaction && !extendedImplicitExecuted &&
@@ -10349,9 +10361,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
                     !isMaintenanceProgressQuery(portalState.preparedSql) &&
                     !isTransactionControlStatement(portalState.sql) &&
                     !SQLParser::isSetTransactionStatement(portalState.sql) &&
-                    // A standalone checkpoint needs exclusive database
-                    // ownership. Never start a transaction on its behalf.
-                    !isStandaloneCheckpoint(portalState.sql) &&
+                    !isStandaloneMaintenance(portalState.sql) &&
                     !isStandaloneDiscardAllStatement(portalState.sql) &&
                     !isStandaloneCompatibilityModeSetting(portalState.sql) &&
                     !isStandaloneCanonicalLockTableStatement(portalState.sql, session)) {

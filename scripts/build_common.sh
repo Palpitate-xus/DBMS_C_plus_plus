@@ -986,6 +986,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/identity_conflict_default_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/system_catalog_metadata_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/config_reload_concurrency_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/standalone_utility_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/soak_verification_test.py)
     DBMS_E2E_TESTS+=(tests/test_registration_inventory_test.py)
     DBMS_CXXFLAGS=(-std=c++17 -O2 -pthread -Wall -Wextra)
