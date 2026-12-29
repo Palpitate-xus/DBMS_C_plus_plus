@@ -208,10 +208,15 @@ public:
     DBStatus alterTableAddCheckConstraint(const std::string& dbname, const std::string& tablename,
                                            const std::string& name, const std::string& expr,
                                            bool validateExisting);
+    // SQL distinguishes existing NULLs, duplicate keys and invalid key definitions.
+    // Keep the original DBStatus results for native callers.
+    enum class KeyDiagnostics { Native, Sql };
     DBStatus alterTableAddUniqueConstraint(const std::string& dbname, const std::string& tablename,
-                                            const std::string& name, const std::vector<std::string>& colNames);
+                                            const std::string& name, const std::vector<std::string>& colNames,
+                                            KeyDiagnostics diagnostics = KeyDiagnostics::Native);
     DBStatus alterTableAddPrimaryKey(const std::string& dbname, const std::string& tablename,
-                                      const std::string& name, const std::vector<std::string>& colNames);
+                                      const std::string& name, const std::vector<std::string>& colNames,
+                                      KeyDiagnostics diagnostics = KeyDiagnostics::Native);
     DBStatus alterTableAddFKConstraint(const std::string& dbname, const std::string& tablename,
                                         const std::string& name, const std::vector<std::string>& localCols,
                                         const std::string& refTable, const std::vector<std::string>& refCols,

@@ -4768,11 +4768,11 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 } else if (type == "primary key") {
                     if (tc.notValid) throw DbError("0A000", "PRIMARY KEY constraints cannot be marked NOT VALID");
                     status = g_engine.alterTableAddPrimaryKey(
-                        s.currentDB, tableName, constraintName, tc.columns);
+                        s.currentDB, tableName, constraintName, tc.columns, StorageEngine::KeyDiagnostics::Sql);
                 } else if (type == "unique") {
                     if (tc.notValid) throw DbError("0A000", "UNIQUE constraints cannot be marked NOT VALID");
                     status = g_engine.alterTableAddUniqueConstraint(
-                        s.currentDB, tableName, constraintName, tc.columns);
+                        s.currentDB, tableName, constraintName, tc.columns, StorageEngine::KeyDiagnostics::Sql);
                 } else if (type == "foreign key") {
                     status = g_engine.alterTableAddFKConstraint(
                         s.currentDB, tableName, constraintName, tc.columns,
@@ -4785,7 +4785,7 @@ bool DdlExecutor::executeAlterTable(const AlterTableStmt* stmt, Session& s) {
                 }
                 if (status == DBStatus::FOREIGN_KEY_VIOLATION)
                     throw DbError("23503", "foreign key constraint \"" + constraintName + "\" is violated by some row");
-                if (type == "unique" && status == DBStatus::DUPLICATE_KEY)
+                if ((type == "unique" || type == "primary key") && status == DBStatus::DUPLICATE_KEY)
                     throw DbError("23505", "could not create unique constraint \"" + constraintName + "\"");
                 if (!alterStatusOk(status, "Constraint")) return true;
                 if (type == "check") {

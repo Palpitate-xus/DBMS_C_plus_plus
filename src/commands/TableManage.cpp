@@ -31161,16 +31161,17 @@ DBStatus StorageEngine::alterTableAddCheckConstraint(const std::string& database
 DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
                                                          const std::string& tablename,
                                                          const std::string& name,
-                                                         const std::vector<std::string>& colNames) {
+                                                         const std::vector<std::string>& colNames,
+                                                         KeyDiagnostics diagnostics) {
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
     if (!validStoredIdentifier(name, MAX_TABLE_NAME_LEN)) return DBStatus::INVALID_VALUE;
     if (colNames.size() > MAX_SCHEMA_KEY_COLUMNS)
         throw DbError("54011", "cannot use more than 32 columns in an index");
-    if (!lockManager_.lockMetadata(tablename)) return DBStatus::LOCK_CONFLICT;
+    ConstraintMetadataLocks locks(lockManager_, {tablename});
+    if (!locks.acquire()) return DBStatus::LOCK_CONFLICT;
 
     TableSchema tbl = getTableSchema(dbname, tablename);
     if (colNames.empty()) {
-        lockManager_.unlock(tablename);
         return DBStatus::INVALID_VALUE;
     }
     std::vector<size_t> colIndices;
@@ -31180,7 +31181,6 @@ DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
         for (size_t i = 0; i < tbl.len(); ++i) {
             if (tbl.cols[i].dataName == cname) {
                 if (!distinctColumns.insert(i).second) {
-                    lockManager_.unlock(tablename);
                     return DBStatus::INVALID_VALUE;
                 }
                 colIndices.push_back(i);
@@ -31189,14 +31189,12 @@ DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
             }
         }
         if (!found) {
-            lockManager_.unlock(tablename);
             return DBStatus::INVALID_VALUE;
         }
     }
     // Check for duplicate constraint name
     for (const auto& n : tbl.uniqueConstraintNames) {
         if (n == name) {
-            lockManager_.unlock(tablename);
             return DBStatus::TABLE_ALREADY_EXISTS;
         }
     }
@@ -31204,11 +31202,8 @@ DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
     // Adding a constraint validates the rows that already exist. Publishing
     // metadata without this scan leaves a table that advertises uniqueness
     // while retaining duplicate keys from before the ALTER statement.
-    std::optional<DBStatus> typedValidation;
-    try { typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, colIndices); }
-    catch (...) { lockManager_.unlock(tablename); throw; }
+    const auto typedValidation = validateStoredIndexUniqueKeys(*this, dbname, tbl, colIndices);
     if (typedValidation && *typedValidation != DBStatus::OK) {
-        lockManager_.unlock(tablename);
         return *typedValidation;
     }
     const bool needsCollationScan =
@@ -31216,8 +31211,7 @@ DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
     std::set<std::vector<std::string>> seenBinaryKeys;
     std::vector<std::vector<std::string>> seenCollatedKeys;
     bool duplicate = false;
-    const bool scanOk = typedValidation || forEachRow(
-        dbname, tablename,
+    const bool scanOk = typedValidation || forEachConstraintRow(*this, dbname, tablename,
         [&](uint32_t pageId, uint16_t slotId, const char* data, size_t len) {
             if (duplicate) return;
             const std::string row(data, len);
@@ -31253,35 +31247,32 @@ DBStatus StorageEngine::alterTableAddUniqueConstraint(const std::string& dbname,
             }
         });
     if (!scanOk) {
-        lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
     }
-    if (duplicate) {
-        lockManager_.unlock(tablename);
-        return DBStatus::INVALID_VALUE;
-    }
+    if (duplicate)
+        return diagnostics == KeyDiagnostics::Sql ? DBStatus::DUPLICATE_KEY : DBStatus::INVALID_VALUE;
 
     // Older/native schemas may omit the trailing unnamed slots.
     tbl.uniqueConstraintNames.resize(tbl.uniqueConstraints.size());
     tbl.uniqueConstraints.push_back(colIndices);
     tbl.uniqueConstraintNames.push_back(name);
     if (!writeSchemaFile(dbname, tablename, tbl)) {
-        lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
     }
-    lockManager_.unlock(tablename);
     return DBStatus::OK;
 }
 
 DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
                                                 const std::string& tablename,
                                                 const std::string& name,
-                                                const std::vector<std::string>& colNames) {
+                                                const std::vector<std::string>& colNames,
+                                                KeyDiagnostics diagnostics) {
     if (!tableExists(dbname, tablename)) return DBStatus::TABLE_NOT_FOUND;
     if (!validStoredIdentifier(name, MAX_TABLE_NAME_LEN)) return DBStatus::INVALID_VALUE;
     if (colNames.size() > MAX_SCHEMA_KEY_COLUMNS)
         throw DbError("54011", "cannot use more than 32 columns in an index");
-    if (!lockManager_.lockMetadata(tablename)) return DBStatus::LOCK_CONFLICT;
+    ConstraintMetadataLocks locks(lockManager_, {tablename});
+    if (!locks.acquire()) return DBStatus::LOCK_CONFLICT;
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
 
     TableSchema tbl = getTableSchema(dbname, tablename);
@@ -31291,8 +31282,9 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
     for (size_t i = 0; i < tbl.len() && !hasPk; ++i)
         if (tbl.cols[i].isPrimaryKey) hasPk = true;
     if (hasPk) {
-        lockManager_.unlock(tablename);
-        return DBStatus::INVALID_VALUE;  // multiple primary keys not allowed
+        if (diagnostics == KeyDiagnostics::Sql)
+            throw DbError("42P16", "multiple primary keys for table \"" + tablename + "\" are not allowed");
+        return DBStatus::INVALID_VALUE;
     }
 
     // Resolve the named columns to indices.
@@ -31303,7 +31295,6 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
         for (size_t i = 0; i < tbl.len(); ++i) {
             if (tbl.cols[i].dataName == cname) {
                 if (!distinctColumns.insert(i).second) {
-                    lockManager_.unlock(tablename);
                     return DBStatus::INVALID_VALUE;
                 }
                 colIndices.push_back(i);
@@ -31312,12 +31303,10 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
             }
         }
         if (!found) {
-            lockManager_.unlock(tablename);
             return DBStatus::INVALID_VALUE;
         }
     }
     if (colIndices.empty()) {
-        lockManager_.unlock(tablename);
         return DBStatus::INVALID_VALUE;
     }
 
@@ -31327,11 +31316,14 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
         constraintNeedsCollationComparison(tbl, colIndices);
     std::set<std::vector<std::string>> seenBinaryKeys;
     std::vector<std::vector<std::string>> seenCollatedKeys;
-    bool violation = false;
-    if (!forEachRow(dbname, tablename,
+    bool duplicate = false;
+    std::optional<size_t> nullColumn;
+    if (!forEachConstraintRow(*this, dbname, tablename,
                [&](uint32_t pageId, uint16_t slotId,
                    const char* data, size_t len) {
-                   if (violation) return;
+                   // Unique-index validation precedes the NOT NULL check.
+                   // Skip nullable keys but remember the column for SQL.
+                   if (duplicate) return;
                    const int64_t rid = encodeRid(pageId, slotId);
                    const std::string row(data, len);
                    std::vector<std::string> key;
@@ -31339,21 +31331,20 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
                    for (size_t ci : colIndices) {
                        if (tbl.cols[ci].isNull &&
                            dbms::detail::storedRowColumnIsNull(*this, dbname, tablename, tbl, rid, ci)) {
-                           violation = true;
+                           if (!nullColumn) nullColumn = ci;
                            return;
                        }
-                       key.push_back(extractColumnValue(
-                           row, tbl, ci, dbname));
+                       key.push_back(extractColumnValue(row, tbl, ci, dbname));
                    }
                    if (needsCollationScan) {
-                       violation = std::any_of(
+                       duplicate = std::any_of(
                            seenCollatedKeys.begin(),
                            seenCollatedKeys.end(),
                            [&](const std::vector<std::string>& existingKey) {
                                return constraintKeyValuesEqual(
                                    tbl, colIndices, existingKey, key);
                            });
-                       if (!violation) {
+                       if (!duplicate) {
                            seenCollatedKeys.push_back(std::move(key));
                        }
                    } else {
@@ -31363,16 +31354,18 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
                                tbl.cols[colIndices[valueIndex]],
                                key[valueIndex]);
                        }
-                       violation =
+                       duplicate =
                            !seenBinaryKeys.insert(std::move(key)).second;
                    }
                })) {
-        lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
     }
-    if (violation) {
-        lockManager_.unlock(tablename);
-        return DBStatus::INVALID_VALUE;  // existing data violates the primary key
+    if (duplicate)
+        return diagnostics == KeyDiagnostics::Sql ? DBStatus::DUPLICATE_KEY : DBStatus::INVALID_VALUE;
+    if (nullColumn) {
+        if (diagnostics == KeyDiagnostics::Sql)
+            throw DbError("23502", "column \"" + tbl.cols[*nullColumn].dataName + "\" contains null values");
+        return DBStatus::INVALID_VALUE;
     }
 
     // Record the primary key: composite indices plus per-column flags.
@@ -31382,7 +31375,6 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
         tbl.cols[ci].isNull = false;  // PK columns are implicitly NOT NULL
     }
     if (!writeSchemaFile(dbname, tablename, tbl)) {
-        lockManager_.unlock(tablename);
         return DBStatus::IO_ERROR;
     }
 
@@ -31396,11 +31388,10 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
         std::filesystem::remove(path);
         BPTree pkIdx(path);
         if (!openNewPrimaryIndex(pkIdx, tbl)) {
-            lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
         }
         bool indexWriteOk = true;
-        if (!forEachRow(dbname, tablename,
+        if (!forEachConstraintRow(*this, dbname, tablename,
                        [&](uint32_t pageId, uint16_t slotId, const char* data, size_t len) {
                            if (!indexWriteOk) return;
                            std::string row(data, len);
@@ -31409,13 +31400,11 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
                                    tbl, pkIdx, pkVal, encodeRid(pageId, slotId)))
                                indexWriteOk = false;
                        }) || !indexWriteOk) {
-            lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
         }
         // A successful ALTER must leave a usable index even if the process
         // stops before dirty buffers can be flushed by normal shutdown.
         if (!pkIdx.flush() || !index_file::syncDirectory(path.parent_path())) {
-            lockManager_.unlock(tablename);
             return DBStatus::IO_ERROR;
         }
     }
@@ -31423,11 +31412,9 @@ DBStatus StorageEngine::alterTableAddPrimaryKey(const std::string& dbname,
         dbname, tablename,
         {{PRIMARY_KEY_CONSTRAINT_NAME_PARAM, name}});
     if (metadataStatus != DBStatus::OK) {
-        lockManager_.unlock(tablename);
         return metadataStatus;
     }
     invalidateCatalogSchema(dbname, tablename);
-    lockManager_.unlock(tablename);
     return DBStatus::OK;
 }
 
