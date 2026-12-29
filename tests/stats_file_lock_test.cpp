@@ -105,14 +105,25 @@ void legacyHolder(const fs::path& snapshot) {
     ::close(ready[1]);::close(release[0]);char result='0';
     const bool peerReady=::read(ready[0],&result,1)==1&&result=='1';
     ::close(ready[0]);check(peerReady,"legacy peer holds POSIX lock");
-    struct sigaction handler{},previous{};handler.sa_handler=interrupted;::sigemptyset(&handler.sa_mask);
-    const bool installed=::sigaction(SIGUSR1,&handler,&previous)==0;check(installed,"signal handler setup");
+    // Repeated pending instances of a single signal may coalesce while
+    // the waiter is in fcntl. Use three distinct signals and serialize
+    // their handlers so the count is independent of delivery timing.
+    const int signals[] = {SIGUSR1, SIGUSR2, SIGRTMIN};
+    struct sigaction handler{}, previous[3]{};
+    handler.sa_handler=interrupted;
+    ::sigemptyset(&handler.sa_mask);
+    for (int signal : signals) ::sigaddset(&handler.sa_mask,signal);
+    size_t installed=0;
+    while (installed<3 && ::sigaction(signals[installed],&handler,&previous[installed])==0)
+        ++installed;
+    check(installed==3,"signal handler setup");
     std::promise<void> started,acquired,finish;auto begin=started.get_future();auto done=acquired.get_future();auto end=finish.get_future();
     std::atomic<bool> ok{false};
     std::thread worker([&]{started.set_value();dbms::StatsFileLock lock(snapshot);ok=lock.ok();acquired.set_value();end.wait();});
     begin.wait();check(done.wait_for(120ms)==std::future_status::timeout,"waits for legacy peer");
-    if(installed){
-        for(int i=0;i<3;++i){::pthread_kill(worker.native_handle(),SIGUSR1);std::this_thread::sleep_for(20ms);}
+    for(size_t i=0;i<installed;++i){
+        ::pthread_kill(worker.native_handle(),signals[i]);
+        std::this_thread::sleep_for(20ms);
     }
     check(done.wait_for(120ms)==std::future_status::timeout,"signals do not abandon held-lock wait");
     const char go='1';(void)::write(release[1],&go,1);::close(release[1]);
@@ -121,7 +132,7 @@ void legacyHolder(const fs::path& snapshot) {
     check(ok.load(),"lock succeeds after interrupted wait");
     finish.set_value();worker.join();
     check(interruptions==3,"three real signals delivered to waiter");
-    if(installed)::sigaction(SIGUSR1,&previous,nullptr);
+    for(size_t i=0;i<installed;++i)::sigaction(signals[i],&previous[i],nullptr);
     check(legacyProbe(snapshot)==0,"legacy interoperability cleanup");
 }
 int incrementSnapshot(const fs::path& snapshot,int threads,int repetitions) {
@@ -138,10 +149,16 @@ int incrementSnapshot(const fs::path& snapshot,int threads,int repetitions) {
     });
     for(auto& worker:workers)worker.join();return errors.load();
 }
-void snapshotConcurrency(const fs::path& snapshot,bool processes) {
+void snapshotConcurrency(const fs::path& snapshot,const char* executable=nullptr) {
+    const bool processes=executable!=nullptr;
     {std::ofstream out(snapshot);out<<0<<'\n';}
     const pid_t child=processes?::fork():-1;
-    if(processes&&child==0)::_exit(incrementSnapshot(snapshot,2,20)==0?0:1);
+    if(processes&&child==0){
+        // Start the peer's threads in a fresh process, outside the forked
+        // copy of the parent process and its runtime locks.
+        ::execl(executable,executable,"--publish",snapshot.c_str(),static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
     check(!processes||child>0,"snapshot child setup");
     check(incrementSnapshot(snapshot,3,20)==0,"all threaded snapshot publications succeed");
     if(processes&&child>0)check(waitChild(child)==0,"peer process threaded publications succeed");
@@ -154,7 +171,9 @@ void snapshotConcurrency(const fs::path& snapshot,bool processes) {
     check(!temporary,"no publication temporary remains");
 }
 }
-int main(){
+int main(int argc,char** argv){
+    if(argc==3 && std::string(argv[1])=="--publish")
+        return incrementSnapshot(argv[2],2,20)==0?0:1;
     char pattern[]="/tmp/dbms-stats-lock-test.XXXXXX";const char* made=::mkdtemp(pattern);
     if(!made){std::cerr<<"SETUP_ERROR mkdtemp\n";return 2;}
     const fs::path root(made);
@@ -182,8 +201,8 @@ int main(){
             dbms::StatsFileLock directory(root/"directory.bin");check(!directory.ok(),"directory lock fails");
         }
         legacyHolder(root/"legacy.bin");
-        snapshotConcurrency(root/"threaded.bin",false);
-        snapshotConcurrency(root/"multiprocess.bin",true);
+        snapshotConcurrency(root/"threaded.bin");
+        snapshotConcurrency(root/"multiprocess.bin",argv[0]);
     }catch(const std::exception& e){++failures;std::cerr<<"SETUP_ERROR "<<e.what()<<'\n';}
     std::error_code cleanupError;fs::remove_all(root,cleanupError);
     check(!cleanupError,"private fixture cleanup");

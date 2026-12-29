@@ -63,9 +63,11 @@ int main(int argc, char** argv) {
     int pipeFds[2];
     assert(pipe(pipeFds) == 0);
     const auto firstChild = writer(executable, pipeFds[1], 1);
+    // This child writes a single uint64_t. Reap it before reading so a
+    // failed exec cannot leave us waiting on our own copy of the writer.
+    finished(firstChild);
     uint64_t firstXid = 0;
     readExact(pipeFds[0], &firstXid, sizeof(firstXid));
-    finished(firstChild);
     const auto refreshedHorizon = generator.maxCommittedTxId();
     const auto parentXid = generator.nextTxId();
     std::cerr << "[TXNID CROSS PROCESS] child=" << firstXid
@@ -77,6 +79,8 @@ int main(int argc, char** argv) {
     constexpr size_t allocations = 12;
     for (size_t process = 0; process < processes; ++process)
         children.push_back(writer(executable, pipeFds[1], allocations));
+    // A short write from any peer must end in EOF, not a hung test.
+    close(pipeFds[1]);
     std::set<uint64_t> ids;
     for (size_t i = 0; i < processes * allocations; ++i) {
         uint64_t xid = 0;
@@ -89,7 +93,6 @@ int main(int argc, char** argv) {
     assert(generator.maxCommittedTxId() == *ids.rbegin());
     assert(generator.nextTxId() == *ids.rbegin() + 1);
     close(pipeFds[0]);
-    close(pipeFds[1]);
     // A warmed singleton must not conceal later durable corruption behind
     // an old snapshot horizon, nor overwrite it with another allocation.
     std::ifstream input(".txnid", std::ios::binary);
