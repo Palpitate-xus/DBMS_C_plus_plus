@@ -409,6 +409,7 @@ struct MaintenanceCompletion {
 
 std::shared_ptr<std::shared_mutex> databaseTxnLockFor(
     const std::string& dbname);
+std::shared_ptr<std::shared_mutex> databaseTxnLockByKey(const std::string& key);
 bool databaseRollbackPending(const std::string& dbname);
 void setDatabaseRollbackPending(const std::string& dbname, uint64_t xid, bool pending);
 bool anyDatabaseRollbackPending();
@@ -11111,12 +11112,30 @@ void StorageEngine::pruneMissingDatabaseCaches() {
         if (localTransaction.inTransaction && localTransaction.txnDB == dbname) {
             continue;
         }
+        // Caches belong to the original directory entry. If it has been
+        // replaced by a symlink, resolving the leaf now can yield a different
+        // mutex from the one still held by BEGIN. Protect the name as well
+        // as the current target, without waiting under cacheMutex_.
+        std::shared_ptr<std::shared_mutex> entryMutex;
+        std::unique_lock<std::shared_mutex> entryLock;
+        if (validStoredIdentifier(dbname, MAX_TABLE_NAME_LEN)) {
+            std::error_code ec;
+            auto parent = std::filesystem::current_path(ec);
+            if (ec) continue;
+            entryMutex = databaseTxnLockByKey((parent / dbname).string());
+            if (entryMutex == localTransaction.databaseTxnMutex) continue;
+            entryLock = std::unique_lock<std::shared_mutex>(*entryMutex, std::try_to_lock);
+            if (!entryLock.owns_lock()) continue;
+        }
         const auto databaseMutex = databaseTxnLockFor(dbname);
         // The normal lock order is database lock -> cacheMutex_. We already
         // hold cacheMutex_, so never wait for the database lock here.
-        std::unique_lock<std::shared_mutex> databaseLock(
-            *databaseMutex, std::try_to_lock);
-        if (!databaseLock.owns_lock()) continue;
+        std::unique_lock<std::shared_mutex> databaseLock;
+        if (databaseMutex != entryMutex) {
+            if (databaseMutex == localTransaction.databaseTxnMutex) continue;
+            databaseLock = std::unique_lock<std::shared_mutex>(*databaseMutex, std::try_to_lock);
+            if (!databaseLock.owns_lock()) continue;
+        }
         // CREATE may have republished the name after stale collection.
         if (!databaseExists(dbname)) closeDatabaseCaches(dbname);
     }
@@ -68441,8 +68460,11 @@ std::string databaseLockName(const std::string& dbname) {
 }
 
 std::shared_ptr<std::shared_mutex> databaseTxnLockFor(const std::string& dbname) {
+    return databaseTxnLockByKey(databaseLockName(dbname));
+}
+
+std::shared_ptr<std::shared_mutex> databaseTxnLockByKey(const std::string& key) {
     auto& registry = databaseTransactionLockRegistry();
-    const auto key = databaseLockName(dbname);
     std::lock_guard<std::mutex> guard(registry.mutex);
     auto& lock = registry.locks[key];
     if (!lock) lock = std::make_shared<std::shared_mutex>();

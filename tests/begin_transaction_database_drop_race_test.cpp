@@ -1,4 +1,5 @@
 #include "TableManage.h"
+#include "storage/CommitLog.h"
 #include "test_utils.h"
 
 #include <atomic>
@@ -29,6 +30,14 @@ int main() {
     assert(engine.createDatabase(db) == dbms::DBStatus::OK);
     assert(engine.beginTransaction(db, true) == dbms::DBStatus::OK);
 
+    // A pending bit on an otherwise untouched segment makes eviction
+    // observable: destroying this cache entry would flush it to disk.
+    using Log = dbms::CommitLog;
+    constexpr auto marker = 17 * Log::kXidsPerSegment + 1;
+    auto* const log = engine.getCommitLog(db);
+    log->setStatus(marker, Log::Status::Aborted);
+    assert(Log(db).getStatus(marker) == Log::Status::InProgress);
+
     std::atomic<bool> started{false};
     std::atomic<bool> finished{false};
     dbms::DBStatus result = dbms::DBStatus::OK;
@@ -50,6 +59,16 @@ int main() {
     // reject that name as a different, invalid database generation.
     fs::rename(db, moved);
     fs::create_directory_symlink(moved, db);
+    // CREATE invokes the same cache pruning synchronously in a different
+    // backend. A lock on the symlink target alone misses the active owner.
+    const auto other = testDbPath("force_cache_prune");
+    std::thread pruner([&] {
+        assert(engine.createDatabase(other) == dbms::DBStatus::OK);
+    });
+    pruner.join();
+    assert(Log(moved).getStatus(marker) == Log::Status::InProgress);
+    assert(engine.getCommitLog(db) == log);
+    assert(log->getStatus(marker) == Log::Status::Aborted);
     // Give the real background pruner time to observe the replaced name
     // while this transaction still owns its WAL/CLOG and exclusive lock.
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -57,4 +76,5 @@ int main() {
     starter.join();
     assert(result == dbms::DBStatus::DATABASE_NOT_FOUND);
     assert(!engine.databaseExists(db));
+    assert(Log(moved).getStatus(marker) == Log::Status::Aborted);
 }
