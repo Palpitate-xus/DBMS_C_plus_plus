@@ -20893,8 +20893,14 @@ static double estimateJoinCost(size_t leftRows, size_t rightRows,
 }
 
 QueryPlanner::CostModel QueryPlanner::costModel() {
-    std::lock_guard<std::mutex> lock(costMutex_);
-    return costModel_;
+    CostModel result;
+    {
+        std::lock_guard<std::mutex> lock(costMutex_);
+        result = costModel_;
+    }
+    if (const auto* session = currentSession())
+        session->plannerSettings.applyTo(result);
+    return result;
 }
 
 void QueryPlanner::setCostModel(const CostModel& model) {

@@ -14,7 +14,8 @@
 namespace dbms {
 
 inline bool isTrackedSessionSetting(std::string_view name) {
-    return name == "work_mem" || name == "wal_compression" || findTimeoutParameter(name).has_value();
+    return name == "work_mem" || name == "wal_compression" || isPlannerSetting(name) ||
+           findTimeoutParameter(name).has_value();
 }
 
 inline bool isSessionSettingFunction(std::string_view name) {
@@ -37,7 +38,7 @@ inline std::optional<std::string> showTrackedSetting(const Session& session,
         return walCompressionName(session.walCompression.effective(config.walCompression));
     if (name == "work_mem")
         return formatWorkMemKb(session.workMem.effective(config.workMemKb));
-    return std::nullopt;
+    return session.plannerSettings.show(name, config);
 }
 
 enum class SettingChangeScope { Session, Local, ValidateOnly };
@@ -84,6 +85,13 @@ inline void assignTrackedSetting(Session& session, StorageEngine& engine,
         }
         return;
     }
+    if (isPlannerSetting(name)) {
+        const bool validateOnly = scope == SettingChangeScope::ValidateOnly;
+        if (!validateOnly && engine.inTransaction()) session.plannerSettings.begin();
+        if (!session.plannerSettings.set(name, config, text, fromCurrent, local, validateOnly))
+            invalidValue();
+        return;
+    }
     if (name != "work_mem")
         throw DbError("42704", "unrecognized configuration parameter \"" + name + "\"");
 
@@ -124,7 +132,7 @@ inline ExprValue invokeSessionSetting(Session* session, StorageEngine& engine,
         return ExprValue("text", session->searchPath);
     }
     // Utility commands additionally accept project-specific _ms aliases.
-    if (name != "work_mem" && name != "wal_compression" &&
+    if (name != "work_mem" && name != "wal_compression" && !isPlannerSetting(name) &&
         std::find(timeoutNames.begin(), timeoutNames.end(), name) == timeoutNames.end()) {
         if (!write && args.size() == 2 && args[1].asBool()) return ExprValue("text", "", true);
         throw DbError("42704", "unrecognized configuration parameter \"" + args[0].value + "\"");

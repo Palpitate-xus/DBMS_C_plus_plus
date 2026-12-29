@@ -27,8 +27,8 @@ def main():
     def nodes(node):
         yield node
         for child in node.get('children',[]):yield from nodes(child)
-    def explain(sql,kind):
-        document=json.loads('\n'.join(row[0]for row in query('EXPLAIN (FORMAT JSON) '+sql)))
+    def explain(sql,kind,sock=None):
+        document=json.loads('\n'.join(row[0]for row in query('EXPLAIN (FORMAT JSON) '+sql,sock=sock)))
         actual=list(nodes(document['plan']));assert any(n['nodeType']==kind for n in actual),(sql,document)
         if kind=='TableScan':assert not any(n['nodeType']=='IndexScan'for n in actual),(sql,document)
         return document
@@ -48,9 +48,15 @@ def main():
             explain(select(value),'TableScan'if int(value)==7 else'IndexScan')
             wanted=sorted((r for r in rows if r[1]is not None and int(r[1])==int(value)),key=lambda r:int(r[0]))
             assert query(select(value))==wanted,(value,'all values and NULL population')
+        other=socket.create_connection(('127.0.0.1',server['port']),timeout=runner.wire_timeout())
+        client.startup(other,'alice','info')
         query('SET random_page_cost=0.000001')
         indexed=explain(select('7'),'IndexScan');assert indexed['totalRows']==800,indexed
         assert query(select('7'))==[r for r in rows if r[1]=='7']
+        # An independent backend must still use the default plan, even
+        # when both requests have identical SQL and share the plan cache.
+        explain(select('7'),'TableScan',other)
+        explain(select('7'),'IndexScan')
         # These two costs differ beyond six decimal places and straddle
         # the actual ordinary path boundary. Reuse the identical SQL text.
         query('SET seq_page_cost=0')
@@ -115,8 +121,6 @@ def main():
             delta=[b-a for a,b in zip(previous,current)]
             assert delta==[0,0,1,1],(kind,'current snapshot uses actual index',delta)
             initial_access.append({'node':kind,'delta':delta})
-        other=socket.create_connection(('127.0.0.1',server['port']),timeout=runner.wire_timeout())
-        client.startup(other,'alice','info')
         query('BEGIN ISOLATION LEVEL REPEATABLE READ',ready=b'T')
         assert query('SELECT id,k,tag FROM equality_snapshot_wire WHERE id=2',ready=b'T')==[['2','7','bbb']]
         query("UPDATE equality_snapshot_wire SET id=20,k=70,tag='zzz' WHERE id=2",sock=other)

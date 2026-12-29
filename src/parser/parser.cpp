@@ -15,6 +15,7 @@
 #include "common/DbError.h"
 #include "common/IntegerTextCodec.h"
 #include "common/TimeoutSetting.h"
+#include "common/PlannerCostSetting.h"
 #include "types/numeric.h"
 #include "expression/sql_value.h"
 #include "expression/aggregate_type.h"
@@ -7697,7 +7698,7 @@ ParseResult SQLParser::parseSet(const std::string& sql) {
     const auto settingName = pos < tokens.size()
         ? toLower(parseRoutineIdentifier(tokens[pos])) : std::string{};
     const bool tracked = findTimeoutParameter(settingName).has_value() ||
-        ((settingName == "work_mem" || settingName == "wal_compression") &&
+        ((settingName == "work_mem" || settingName == "wal_compression" || isPlannerSetting(settingName)) &&
          (pos + 1 == tokens.size() || tokens[pos + 1] != "."));
     const bool dedicatedTimeZone = pos + 1 < tokens.size() &&
         toLower(tokens[pos]) == "time" && toLower(tokens[pos + 1]) == "zone";
@@ -7974,7 +7975,7 @@ ParseResult SQLParser::parseShow(const std::string& sql) {
     const bool parallelName = parameter == "max_parallel_workers_per_gather" ||
                               parameter == "\"max_parallel_workers_per_gather\"";
     const auto settingName = toLower(parseRoutineIdentifier(stmt->name));
-    const bool tracked = settingName == "work_mem" || settingName == "wal_compression" ||
+    const bool tracked = settingName == "work_mem" || settingName == "wal_compression" || isPlannerSetting(settingName) ||
         (findTimeoutParameter(settingName).has_value() &&
          (pos == tokens.size() || tokens[pos].rfind('.', 0) != 0));
     if (parameter == "transaction") {
@@ -8017,7 +8018,7 @@ ParseResult SQLParser::parseReset(const std::string& sql) {
         stmt->name = tokens[pos++];
     }
     const auto name = toLower(parseRoutineIdentifier(stmt->name));
-    if (name == "work_mem" || name == "wal_compression" || (findTimeoutParameter(name) &&
+    if (name == "work_mem" || name == "wal_compression" || isPlannerSetting(name) || (findTimeoutParameter(name) &&
                               (pos == tokens.size() || tokens[pos].rfind('.', 0) != 0))) {
         stmt->name = name;
         if (pos < tokens.size() && tokens[pos] == ";") ++pos;

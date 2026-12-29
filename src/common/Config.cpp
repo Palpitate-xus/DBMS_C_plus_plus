@@ -142,7 +142,7 @@ bool assignParameter(Config& config, const std::string& key,
     }
     else if (key == "enable_seq_scan") parsed = parseBool(value, config.enableSeqScan);
     else if (key == "enable_hash_join" || key == "enable_hashjoin") parsed = parseBool(value, config.enableHashJoin);
-    else if (key == "enable_merge_join") parsed = parseBool(value, config.enableMergeJoin);
+    else if (key == "enable_merge_join" || key == "enable_mergejoin") parsed = parseBool(value, config.enableMergeJoin);
     else if (key == "max_parallel_workers_per_gather") {
         parsed = parseInt(value, config.maxParallelWorkersPerGather);
     } else if (key == "archive_command") {

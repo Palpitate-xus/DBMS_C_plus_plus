@@ -3029,6 +3029,7 @@ static bool handleBeginTransaction(const string& sql, Session& s) {
     if (!hadTransaction) {
         s.searchPathTransaction.begin(s.searchPath);
         s.workMem.begin();
+        s.plannerSettings.begin();
         s.walCompression.begin();
         s.timeouts.begin();
         s.transactionChainOrigin = false;
@@ -3058,6 +3059,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
         s.searchPathTransaction.finish(s.searchPath,false);
         s.finishAuthorization(false);
         s.workMem.finish(false);
+        s.plannerSettings.finish(false);
         s.walCompression.finish(false);
         s.timeouts.finish(false, g_engine.getLockManager());
         rollbackNotificationTransaction(s);
@@ -3071,6 +3073,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
             s.searchPathTransaction.finish(s.searchPath, false);
             s.finishAuthorization(false);
             s.workMem.finish(false);
+            s.plannerSettings.finish(false);
             s.walCompression.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
         }
@@ -3085,6 +3088,7 @@ static bool commitBeforeLegacyDdl(Session& s) {
     s.searchPathTransaction.finish(s.searchPath,true);
     s.finishAuthorization(true);
     s.workMem.finish(true);
+    s.plannerSettings.finish(true);
     s.walCompression.finish(true);
     s.timeouts.finish(true, g_engine.getLockManager());
     dbms::advisoryLockManager().releaseTransaction(advisoryOwner(s));
@@ -3119,6 +3123,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
         s.searchPathTransaction.finish(s.searchPath,false);
         s.finishAuthorization(false);
         s.workMem.finish(false);
+        s.plannerSettings.finish(false);
         s.walCompression.finish(false);
         s.timeouts.finish(false, g_engine.getLockManager());
         rollbackNotificationTransaction(s);
@@ -3131,6 +3136,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
             s.searchPathTransaction.finish(s.searchPath,false);
             s.finishAuthorization(false);
             s.workMem.finish(false);
+            s.plannerSettings.finish(false);
             s.walCompression.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
             rollbackNotificationTransaction(s);
@@ -3144,6 +3150,7 @@ static bool handleCommitTransaction(const string& sql, Session& s) {
     s.searchPathTransaction.finish(s.searchPath,true);
     s.finishAuthorization(true);
     s.workMem.finish(true);
+    s.plannerSettings.finish(true);
     s.walCompression.finish(true);
     s.timeouts.finish(true, g_engine.getLockManager());
     if (hadTransaction)
@@ -3216,6 +3223,7 @@ static bool handleRollbackTransaction(const string& sql, Session& s) {
     s.searchPathTransaction.finish(s.searchPath,false);
     s.finishAuthorization(false);
     s.workMem.finish(false);
+    s.plannerSettings.finish(false);
     s.walCompression.finish(false);
     s.timeouts.finish(false, g_engine.getLockManager());
     if (hadTransaction) {
@@ -3300,6 +3308,7 @@ static bool handleSavepoint(const string& sql, Session& s) {
     s.searchPathTransaction.save(name,s.searchPath);
     s.saveAuthorization(name);
     s.workMem.save(name);
+    s.plannerSettings.save(name);
     s.walCompression.save(name);
     s.timeouts.save(name);
     cout << "Savepoint " << name << " created" << endl;
@@ -3331,6 +3340,7 @@ static bool handleReleaseSavepoint(const string& sql, Session& s) {
     s.searchPathTransaction.release(name);
     s.restoreAuthorization(name, true);
     s.workMem.release(name);
+    s.plannerSettings.release(name);
     s.walCompression.release(name);
     s.timeouts.release(name);
     cout << "Savepoint " << name << " released" << endl;
@@ -3363,6 +3373,7 @@ static bool handleRollbackToSavepoint(const string& sql, Session& s) {
     s.searchPathTransaction.rollback(name,s.searchPath);
     s.restoreAuthorization(name, false);
     s.workMem.rollback(name);
+    s.plannerSettings.rollback(name);
     s.walCompression.rollback(name);
     s.timeouts.rollback(name, g_engine.getLockManager());
     cout << "Rolled back to savepoint " << name << endl;
@@ -3545,10 +3556,12 @@ static bool handleResetCommand(const string& sql, Session& s) {
         s.lcMonetary = s.defaultLcMonetary;
         if (g_engine.inTransaction()) {
             s.workMem.begin();
+            s.plannerSettings.begin();
             s.walCompression.begin();
             s.timeouts.begin();
         }
         s.workMem.assign(std::nullopt, false);
+        s.plannerSettings.assign({}, false);
         s.walCompression.assign(std::nullopt, false);
         s.timeouts.resetAll();
         s.timeouts.syncLocks(g_engine.getLockManager());
@@ -3600,41 +3613,11 @@ static bool applyConfigParam(const string& param, const string& val, bool isGlob
     // Only settings represented in Session may be changed with ordinary SET.
     // Silently writing process-global state here would make one connection
     // change the behavior of every other connection.
-    // Planner cost GUCs are session-scoped like PostgreSQL's: they retune
-    // this session's cost model without touching the persisted config.
-    static const std::set<std::string> kCostParams = {
-        "seq_page_cost", "random_page_cost", "cpu_tuple_cost",
-        "cpu_index_tuple_cost", "cpu_operator_cost",
-        "enable_nestloop", "enable_hashjoin", "enable_merge_join",
-    };
     if (!isGlobal) {
         dbms::Config candidate = g_config.snapshot();
         if (!candidate.setParameter(param, val)) {
             cout << "Invalid value for parameter " << param << endl;
             return true;
-        }
-        if (kCostParams.count(param)) {
-            // Session-scoped: patch the live cost model in place so
-            // earlier session overrides survive (they are not written
-            // back to g_config).
-            if (param == "seq_page_cost")
-                dbms::QueryPlanner::setCostParameter("seq_page_cost", candidate.seqPageCost);
-            else if (param == "random_page_cost")
-                dbms::QueryPlanner::setCostParameter("random_page_cost", candidate.randomPageCost);
-            else if (param == "cpu_tuple_cost")
-                dbms::QueryPlanner::setCostParameter("cpu_tuple_cost", candidate.cpuTupleCost);
-            else if (param == "cpu_index_tuple_cost")
-                dbms::QueryPlanner::setCostParameter("cpu_index_tuple_cost", candidate.cpuIndexTupleCost);
-            else if (param == "cpu_operator_cost")
-                dbms::QueryPlanner::setCostParameter("cpu_operator_cost", candidate.cpuOperatorCost);
-            else if (param == "enable_nestloop")
-                dbms::QueryPlanner::setCostEnable("nestloop", candidate.enableNestloop);
-            else if (param == "enable_hashjoin")
-                dbms::QueryPlanner::setCostEnable("hashjoin", candidate.enableHashJoin);
-            else if (param == "enable_merge_join")
-                dbms::QueryPlanner::setCostEnable("mergejoin", candidate.enableMergeJoin);
-            cout << "Set " << param << " = " << val << " (session)" << endl;
-            return false;
         }
         cout << "Parameter " << param
              << " is process-global; use SET GLOBAL or ALTER SYSTEM" << endl;
@@ -4045,7 +4028,7 @@ static std::optional<bool> handleScalarSessionSetting(const string& rawSql, Sess
     if (!setting || setting->name != name)
         throw dbms::DbError("42601", parsed.error.empty() ? "invalid SET " + name : parsed.error);
     const bool local = setting->scope == dbms::SetStmt::Scope::Local;
-    const bool scopedSetting = name == "work_mem" || name == "wal_compression";
+    const bool scopedSetting = name == "work_mem" || name == "wal_compression" || dbms::isPlannerSetting(name);
     const bool localAllowed = scopedSetting ? dbms::ScopedWorkMemUtilityContext::localAllowed()
                                       : dbms::ScopedWorkMemUtilityContext::insideBlock();
     const bool outsideBlock = local && (!g_engine.inTransaction() ||
@@ -5381,6 +5364,7 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
             s.searchPathTransaction.finish(s.searchPath,false);
             s.finishAuthorization(false);
             s.workMem.finish(false);
+            s.plannerSettings.finish(false);
             s.walCompression.finish(false);
             s.timeouts.finish(false, g_engine.getLockManager());
         }
@@ -5388,6 +5372,7 @@ static bool handlePrepare(const string& sql, const string& originalSql, Session&
             s.searchPathTransaction.finish(s.searchPath,true);
             s.finishAuthorization(true);
             s.workMem.finish(true);
+            s.plannerSettings.finish(true);
             s.walCompression.finish(true);
             s.timeouts.finish(true, g_engine.getLockManager());
             rollbackNotificationTransaction(s);
@@ -20775,12 +20760,8 @@ static dbms::PreparedQueryRows preparedPgSettingsRows(const Session& session) {
         rows.push_back({dbms::ExprValue("text",std::move(name),false),
             dbms::ExprValue("text",std::move(value),false),dbms::ExprValue("text",std::move(unit),nullUnit)});
     };
-    const auto& cost = dbms::QueryPlanner::costModel();
-    const auto number = [](double value) {
-        std::ostringstream formatted;
-        formatted << value;
-        return formatted.str();
-    };
+    auto cost = config;
+    session.plannerSettings.applyTo(cost);
     add("max_connections", to_string(config.maxConnections));
     add("shared_buffers", to_string(config.bufferPoolFrames), "8kB");
     add("wal_compression", dbms::walCompressionName(session.walCompression.effective(config.walCompression)));
@@ -20794,15 +20775,17 @@ static dbms::PreparedQueryRows preparedPgSettingsRows(const Session& session) {
     add("lc_monetary", session.lcMonetary);
     add("slow_query_threshold_ms", to_string(config.slowQueryThresholdMs), "ms");
     add("enable_seq_scan", config.enableSeqScan ? "on" : "off");
-    add("enable_hash_join", config.enableHashJoin ? "on" : "off");
-    add("enable_merge_join", config.enableMergeJoin ? "on" : "off");
+    add("enable_hashjoin", cost.enableHashJoin ? "on" : "off");
+    add("enable_mergejoin", cost.enableMergeJoin ? "on" : "off");
+    add("enable_hash_join", cost.enableHashJoin ? "on" : "off");
+    add("enable_merge_join", cost.enableMergeJoin ? "on" : "off");
     add("max_parallel_workers_per_gather",
                to_string(config.maxParallelWorkersPerGather));
-    add("seq_page_cost", number(cost.seqPageCost));
-    add("random_page_cost", number(cost.randomPageCost));
-    add("cpu_tuple_cost", number(cost.cpuTupleCost));
-    add("cpu_index_tuple_cost", number(cost.cpuIndexTupleCost));
-    add("cpu_operator_cost", number(cost.cpuOperatorCost));
+    add("seq_page_cost", dbms::formatPlannerValue(cost.seqPageCost));
+    add("random_page_cost", dbms::formatPlannerValue(cost.randomPageCost));
+    add("cpu_tuple_cost", dbms::formatPlannerValue(cost.cpuTupleCost));
+    add("cpu_index_tuple_cost", dbms::formatPlannerValue(cost.cpuIndexTupleCost));
+    add("cpu_operator_cost", dbms::formatPlannerValue(cost.cpuOperatorCost));
     add("enable_nestloop", cost.enableNestloop ? "on" : "off");
     add("auto_explain", config.autoExplainEnabled ? "on" : "off");
     add("auto_explain.log_min_duration",
@@ -29723,43 +29706,6 @@ static bool executeInternal(const string& rawSql, Session& s,
             for (const auto& row : rows) cout << row[0] << endl;
             return false;
         }
-        // Planner cost GUCs: SHOW from the live cost model (session-scoped
-        // SET is reflected immediately).
-        {
-            const auto& cm = dbms::QueryPlanner::costModel();
-            if (rest == "seq_page_cost") {
-                cout << "seq_page_cost " << cm.seqPageCost << endl;
-                return false;
-            }
-            if (rest == "random_page_cost") {
-                cout << "random_page_cost " << cm.randomPageCost << endl;
-                return false;
-            }
-            if (rest == "cpu_tuple_cost") {
-                cout << "cpu_tuple_cost " << cm.cpuTupleCost << endl;
-                return false;
-            }
-            if (rest == "cpu_index_tuple_cost") {
-                cout << "cpu_index_tuple_cost " << cm.cpuIndexTupleCost << endl;
-                return false;
-            }
-            if (rest == "cpu_operator_cost") {
-                cout << "cpu_operator_cost " << cm.cpuOperatorCost << endl;
-                return false;
-            }
-            if (rest == "enable_nestloop") {
-                cout << "enable_nestloop " << (cm.enableNestloop ? "on" : "off") << endl;
-                return false;
-            }
-            if (rest == "enable_hashjoin") {
-                cout << "enable_hashjoin " << (cm.enableHashJoin ? "on" : "off") << endl;
-                return false;
-            }
-            if (rest == "enable_merge_join") {
-                cout << "enable_merge_join " << (cm.enableMergeJoin ? "on" : "off") << endl;
-                return false;
-            }
-        }
         // DIV-12: PgBouncer-style pool GUC names are project extensions;
         // PostgreSQL has no such server parameters.
         if (rest == "pool_mode" || rest == "pool_size" || rest == "max_client_conn") {
@@ -30081,6 +30027,7 @@ static bool executeInternal(const string& rawSql, Session& s,
         s.lastUsedSequenceDatabase.clear();
         // Reset session variables
         s.workMem.assign(std::nullopt, false);
+        s.plannerSettings.assign({}, false);
         s.walCompression.assign(std::nullopt, false);
         s.timezoneOffsetMinutes = 0;
         s.timeouts.resetAll();
@@ -43724,6 +43671,7 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
             : session(value), owns(outer && !g_engine.inTransaction()) {
             if (owns) {
                 session.workMem.begin();
+                session.plannerSettings.begin();
                 session.walCompression.begin();
                 session.timeouts.begin();
             }
@@ -43735,6 +43683,7 @@ static bool executeWithCteInheritance(const std::string& inputSql, Session& s,
                 session.searchPathTransaction.finish(session.searchPath, success);
                 session.finishAuthorization(success);
                 session.workMem.finish(success);
+                session.plannerSettings.finish(success);
                 session.walCompression.finish(success);
                 session.timeouts.finish(success, g_engine.getLockManager());
             }

@@ -631,6 +631,14 @@ bool applyStartupRuntimeParameter(Session& session,
         session.walCompression.setStartup(*method);
         return true;
     }
+    if (isPlannerSetting(name)) {
+        if (!session.plannerSettings.setStartup(name, value)) {
+            sqlState = "22023";
+            error = "invalid value for parameter \"" + name + "\"";
+            return false;
+        }
+        return true;
+    }
     if (name == "work_mem") {
         const auto parsed = parseWorkMemKb(value);
         if (!parsed) {
@@ -8746,6 +8754,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
             session.searchPathTransaction.rollback(*recovery,session.searchPath);
             session.restoreAuthorization(*recovery, false);
             session.workMem.rollback(*recovery);
+            session.plannerSettings.rollback(*recovery);
             session.walCompression.rollback(*recovery);
             session.timeouts.rollback(*recovery, g_engine.getLockManager());
             (void)notificationManager().rollbackToSavepoint(
@@ -8763,6 +8772,7 @@ void handleClient(SecureSocket socket, std::string clientHost, CopyQueryFactory 
         session.searchPathTransaction.finish(session.searchPath,false);
         session.finishAuthorization(false);
         session.workMem.finish(false);
+        session.plannerSettings.finish(false);
         session.walCompression.finish(false);
         session.timeouts.finish(false, g_engine.getLockManager());
         notificationManager().rollbackTransaction(session.pid);

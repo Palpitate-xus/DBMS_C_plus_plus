@@ -11,6 +11,7 @@
 #include <vector>
 #include "common/SqlClock.h"
 #include "common/WorkMemSetting.h"
+#include "common/PlannerCostSetting.h"
 #include "common/WalCompressionSetting.h"
 #include "common/TimeoutSetting.h"
 
@@ -321,6 +322,7 @@ struct Session {
     // Runtime work_mem belongs to this connection; an unset value follows
     // its startup option or the current reloaded instance default.
     dbms::SessionWorkMem workMem;
+    dbms::SessionPlannerSettings plannerSettings;
     dbms::SessionTimeouts timeouts;
     dbms::SessionWalCompression walCompression;
     dbms::SqlClock sqlClock;
