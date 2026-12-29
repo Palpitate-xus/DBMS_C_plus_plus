@@ -241,6 +241,8 @@ public:
     static QueryComparisonBinding resolveComparison(const std::string& op,
         const std::string& leftType, const std::string& rightType);
     static std::vector<ExprValue> arrayElements(const ExprValue& array);
+    // Both operands must be non-NULL values of compatible resolved types.
+    static int compareValues(const ExprValue& a, const ExprValue& b);
     static int compareArrayValues(const ExprValue& left, const ExprValue& right);
     // Validate only the ESCAPE input, without matching a pattern or invoking
     // routines. Text admits one code point; bytea admits one decoded byte.
@@ -372,7 +374,6 @@ private:
         const RowContext& ctx) const;
 
     // 辅助
-    static int compareValues(const ExprValue& a, const ExprValue& b);
     static ExprValue applyComparison(const std::string& op, const ExprValue& l, const ExprValue& r);
     static ExprValue applyArithmetic(const std::string& op, const ExprValue& l, const ExprValue& r);
     static std::optional<bool> rangesOverlap(const ExprValue& left,

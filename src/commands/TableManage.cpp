@@ -1119,6 +1119,16 @@ static std::string orderedOidKey(Oid oid) {
 
 static std::string canonicalColumnKeyValue(const Column& column,
                                            const std::string& value) {
+    if (!column.isArray && (column.dataType == "inet" || column.dataType == "cidr")) {
+        NetworkAddressValue address;
+        const bool cidr = column.dataType == "cidr";
+        if (parseNetworkAddress(value, address, cidr)) return address.toString(cidr);
+    }
+    if (!column.isArray && (column.dataType == "macaddr" || column.dataType == "macaddr8")) {
+        std::array<uint8_t, 8> bytes{};
+        const size_t size = column.dataType == "macaddr" ? 6 : 8;
+        if (parseMacAddress(value, size, bytes)) return formatMacAddress(bytes.data(), size);
+    }
     if (value.empty()) return {};
     if (column.storageCodec == Column::StorageCodec::TemporalMicros ||
         column.storageCodec == Column::StorageCodec::ZonedClock) {
@@ -6290,7 +6300,16 @@ bool textValuesEqual(const Column& column, const std::string& left,
     return left == right;
 }
 
+static int compareTypedColumnValues(const Column& column, const std::string& left, const std::string& right) {
+    auto type = ExprHelper::canonicalResultTypeName(column.dataType);
+    if (column.isArray && (type.size() < 2 || type.compare(type.size()-2, 2, "[]") != 0))
+        type += "[]";
+    if (type == "cidr") type = "inet";
+    return ExprEvaluator::compareValues(ExprValue(type, left), ExprValue(type, right));
+}
+
 bool columnUsesCanonicalEquality(const Column& column) {
+    if (primary_key_index::needsTypedEquality(column)) return false;
     return column.collation.empty() || columnUsesBinaryCollation(column);
 }
 
@@ -6332,6 +6351,8 @@ DBStatus lockSinglePrimaryKey(LockManager& locks, const std::string& relation,
 bool constraintColumnValuesEqual(const Column& column,
                                  const std::string& left,
                                  const std::string& right) {
+    if (primary_key_index::needsTypedEquality(column))
+        return compareTypedColumnValues(column, left, right) == 0;
     if (ordinaryDateColumn(column)) {
         const Date a(left.c_str()), b(right.c_str());
         return a.year && b.year && a == b;
@@ -6629,6 +6650,8 @@ public:
             const auto& column = table_.cols[columns_[i]];
             const int order = typed(i)
                 ? ExprEvaluator::compareArrayValues(a[i], b[i])
+                : primary_key_index::needsTypedEquality(column)
+                ? compareTypedColumnValues(column, a[i].value, b[i].value)
                 : columnUsesBinaryCollation(column)
                     ? canonicalColumnKeyValue(column, a[i].value).compare(canonicalColumnKeyValue(column, b[i].value))
                     : compareTextValues(column, a[i].value, b[i].value);
@@ -12464,6 +12487,21 @@ std::pair<std::string, std::string> primary_key_index::suffixRangeKeys(
     return {std::move(first), std::move(last)};
 }
 
+std::optional<size_t> primary_key_index::prefixKeyColumn(const TableSchema& table) {
+    if (table.partitionType != TableSchema::PartitionType::None) return {};
+    const auto column = singleKeyColumn(table);
+    if (!column) return {};
+    const auto& key = table.cols[*column];
+    // Use the encoded index value, not the size of the heap field. For
+    // example, an interval or double can have a long textual index key.
+    if (!key.isArray && (isIntegerStorageType(key.dataType) || ordinaryDateColumn(key) ||
+        key.storageCodec == Column::StorageCodec::TemporalMicros ||
+        key.storageCodec == Column::StorageCodec::ZonedClock || fixedObjectNumber(key) ||
+        key.dataType == "uuid" || key.dataType == "money" || key.dataType == "boolean"))
+        return {};
+    return column;
+}
+
 std::string primary_key_index::keyForValues(const TableSchema& table, const BPTree& index,
         const std::map<std::string, std::string>& values) {
     if (!index.usesCompositePrimaryFingerprints()) return table.buildPKValue(values);
@@ -12569,7 +12607,7 @@ static bool openNewPrimaryIndex(BPTree& index, const TableSchema& table) {
         return index.openWithCompositePrimaryRanges();
     if (primary_key_index::isCompoundKey(table))
         return index.openWithCompositePrimaryFingerprints();
-    if (primary_key_index::isSingleTextKey(table))
+    if (primary_key_index::prefixKeyColumn(table))
         return index.openWithCompletePrimaryPrefixes();
     const auto primary = primary_key_index::singleKeyColumn(table);
     if (primary && ordinaryDateColumn(table.cols[*primary])) return index.openWithDateKeys();
@@ -34312,6 +34350,9 @@ StorageEngine::PredicateTruth StorageEngine::compareValues(
         return result ? PredicateTruth::True : PredicateTruth::False;
     };
 
+    if (primary_key_index::needsTypedEquality(col) ||
+        (!col.isArray && (col.dataType == "blob" || col.dataType == "bytea")))
+        return fromCompare(compareTypedColumnValues(col, left, right));
     if (fixedObjectNumber(col)) {
         const Oid l = stored_regtype_detail::rawOid(left);
         const Oid r = stored_regtype_detail::rawOid(right);
@@ -35104,6 +35145,9 @@ bool StorageEngine::evalConditionOnRowWithSyntax(const Condition& cond,
             if (rightComputedNull) {
                 return false;
             }
+            if (primary_key_index::needsTypedEquality(col) && col.dataType == tbl.cols[rci].dataType &&
+                col.isArray == tbl.cols[rci].isArray)
+                return compareValues(col,val,false,rval,false,cond.op)==PredicateTruth::True;
             if (!col.isArray && !tbl.cols[rci].isArray &&
                 (col.dataType=="bit" || col.dataType=="bit varying") &&
                 (tbl.cols[rci].dataType=="bit" || tbl.cols[rci].dataType=="bit varying"))
@@ -35217,6 +35261,11 @@ bool StorageEngine::evalConditionOnRowWithSyntax(const Condition& cond,
     // value is a real empty string (storage distinguishes empty from NULL),
     // so comparisons proceed - including empty = empty.
 
+    if ((primary_key_index::needsTypedEquality(col) ||
+         (!col.isArray && (col.dataType == "blob" || col.dataType == "bytea"))) &&
+        (cond.op == "=" || cond.op == "<>" || cond.op == "!=" || cond.op == "<" || cond.op == ">" ||
+         cond.op == "<=" || cond.op == ">="))
+        return compareValues(col, val, false, cond.value, false, cond.op) == PredicateTruth::True;
     if (col.dataType == "uuid") {
         UuidValue valueUuid;
         if (!parseUuidValue(val, valueUuid)) return false;
@@ -35469,61 +35518,13 @@ bool StorageEngine::evalConditionOnRowWithSyntax(const Condition& cond,
             if (cond.op == ">"  && !(canonicalPoint > canonicalCondition)) return false;
         }
     } else if (col.dataType == "inet" || col.dataType == "cidr") {
-        // Parse INET from string representation: "192.168.1.1" or "192.168.1.0/24"
-        auto parseINet = [](const std::string& s) -> std::tuple<uint8_t, uint8_t, uint32_t> {
-            uint8_t family = 0, prefix = 32;
-            uint32_t addr = 0;
-            std::string clean = s;
-            if (clean.size() >= 2 && clean.front() == '\'' && clean.back() == '\'')
-                clean = clean.substr(1, clean.size() - 2);
-            if (clean.empty()) return {family, prefix, addr};
-            size_t slash = clean.find('/');
-            std::string addrPart = clean;
-            if (slash != std::string::npos) {
-                try { prefix = static_cast<uint8_t>(std::stoi(clean.substr(slash + 1))); }
-                catch (...) { prefix = 32; }
-                addrPart = clean.substr(0, slash);
-            }
-            int a = 0, b = 0, c = 0, d = 0;
-            if (sscanf(addrPart.c_str(), "%d.%d.%d.%d", &a, &b, &c, &d) == 4) {
-                family = 2;
-                addr = (static_cast<uint32_t>(a) << 24) |
-                       (static_cast<uint32_t>(b) << 16) |
-                       (static_cast<uint32_t>(c) << 8) |
-                        static_cast<uint32_t>(d);
-            }
-            return {family, prefix, addr};
-        };
-        auto [vfam, vpref, vaddr] = parseINet(val);
-        auto [cfam, cpref, caddr] = parseINet(cond.value);
-        if (vfam == 0 || cfam == 0) return false;
-        if (cond.op == "=") {
-            if (vaddr != caddr || vpref != cpref) return false;
-        } else if (cond.op == "!=") {
-            if (vaddr == caddr && vpref == cpref) return false;
-        } else if (cond.op == "<<") {
-            // subnet of: this network is contained within the given network
-            // Given network must have smaller or equal prefix (be a supernet)
-            if (cpref > vpref) return false;
-            uint32_t mask = (cpref == 0) ? 0 : (0xFFFFFFFF << (32 - cpref));
-            if ((vaddr & mask) != (caddr & mask)) return false;
-        } else if (cond.op == ">>") {
-            // contains: this network contains the given network
-            if (vpref > cpref) return false;
-            uint32_t mask = (vpref == 0) ? 0 : (0xFFFFFFFF << (32 - vpref));
-            if ((vaddr & mask) != (caddr & mask)) return false;
-        } else if (cond.op == "&&") {
-            // overlap: two networks share any addresses
-            uint32_t vmask = (vpref == 0) ? 0 : (0xFFFFFFFF << (32 - vpref));
-            uint32_t cmask = (cpref == 0) ? 0 : (0xFFFFFFFF << (32 - cpref));
-            uint32_t vnet = vaddr & vmask;
-            uint32_t cnet = caddr & cmask;
-            uint32_t vbroad = vaddr | ~vmask;
-            uint32_t cbroad = caddr | ~cmask;
-            if (vnet > cbroad || cnet > vbroad) return false;
-        } else {
-            return false;
-        }
+        NetworkAddressValue value, input;
+        if (!parseNetworkAddress(val, value, col.dataType == "cidr") ||
+            !parseNetworkAddress(cond.value, input, false)) return false;
+        if (cond.op == "<<" || cond.op == "<<=") return networkContains(input, value, cond.op == "<<=");
+        if (cond.op == ">>" || cond.op == ">>=") return networkContains(value, input, cond.op == ">>=");
+        if (cond.op == "&&") return networkOverlaps(value, input);
+        return compareValues(col, val, false, cond.value, false, cond.op) == PredicateTruth::True;
     } else {
         const auto parsedNum = parseStoredInteger(val);
         if (!parsedNum) return false;
@@ -37203,9 +37204,9 @@ DBStatus StorageEngine::insertInternal(
                 return DBStatus::CORRUPTED_DATA;
             }
             const std::string pkVal = tbl.buildPKValue(actualValues);
-            const auto textKey = primary_key_index::textKeyColumn(tbl);
+            const auto prefixKey = primary_key_index::prefixKeyColumn(tbl);
             const bool compound = primary_key_index::isCompoundKey(tbl);
-            if (compound || textKey || (!replacement && usesVersionedPrimaryKeyLocks(tbl))) {
+            if (compound || prefixKey || (!replacement && usesVersionedPrimaryKeyLocks(tbl))) {
                 const auto status = lockBeforeUniqueProbe(lockManager_, tablename,
                     canReleaseInsertRelation ? &holdsInsertRelationLock : nullptr,
                     [&](bool noWait) {
@@ -37229,7 +37230,10 @@ DBStatus StorageEngine::insertInternal(
                 // eligibility. Bulk validation instead compares full keys.
                 const bool needsRowScan = primary_key_index::sharesPrefix(tbl, pkVal) ||
                     std::any_of(primaryColumns.begin(), primaryColumns.end(),
-                    [&](size_t index) { return !columnUsesBinaryCollation(tbl.cols[index]); });
+                    [&](size_t index) {
+                        return primary_key_index::needsTypedEquality(tbl.cols[index]) ||
+                               !columnUsesBinaryCollation(tbl.cols[index]);
+                    });
                 if (needsRowScan) {
                     std::vector<std::string> candidateValues;
                     candidateValues.reserve(primaryColumns.size());
@@ -37255,7 +37259,7 @@ DBStatus StorageEngine::insertInternal(
                                 duplicate = constraintKeyValuesEqual(
                                     tbl, primaryColumns, existingValues,
                                     candidateValues);
-                            }, nullptr, {}, true, textKey.has_value())) {
+                            }, nullptr, {}, true, prefixKey.has_value())) {
                         return DBStatus::IO_ERROR;
                     }
                 } else {
@@ -38461,9 +38465,8 @@ DBStatus StorageEngine::insertInternal(
                 }
                 const Column& referencedColumn =
                     refTbl.cols[referencedColumns[valueIndex]];
-                if (canonicalColumnKeyValue(referencedColumn, pendingValue->second) !=
-                    canonicalColumnKeyValue(referencedColumn,
-                        referenceValue(valueIndex))) {
+                if (!foreignKeyColumnValuesEqual(referencedColumn, pendingValue->second,
+                                                 referenceValue(valueIndex))) {
                     referencesPendingRow = false;
                     break;
                 }
@@ -38511,11 +38514,7 @@ DBStatus StorageEngine::insertInternal(
                     const auto storedValue = extractColumnValue(
                         row, refTbl, referencedColumns[valueIndex], dbname);
                     const auto& localValue = referenceValue(valueIndex);
-                    const bool equal = referenceView
-                        ? foreignKeyColumnValuesEqual(referencedColumn, storedValue, localValue)
-                        : canonicalColumnKeyValue(referencedColumn, storedValue) ==
-                          canonicalColumnKeyValue(referencedColumn, localValue);
-                    if (!equal) return;
+                    if (!foreignKeyColumnValuesEqual(referencedColumn, storedValue, localValue)) return;
                 }
                 found = true;
             }, referenceView ? &*referenceView : nullptr)) {
@@ -41120,6 +41119,7 @@ std::set<int64_t> StorageEngine::filterRows(const std::string& dbname,
                     break;
                 }
             }
+            if (searchColumn && primary_key_index::needsTypedEquality(*searchColumn)) continue;
             const bool zonedClock = searchColumn &&
                 searchColumn->storageCodec == Column::StorageCodec::ZonedClock;
             if (zonedClock) {
@@ -41138,7 +41138,7 @@ std::set<int64_t> StorageEngine::filterRows(const std::string& dbname,
             if (hasPK) {
                 BPTree* idx = getPKIndex(dbname, tablename);
                 if (!idx) return failIndexScan();
-                const auto key = primary_key_index::isSingleTextKey(tbl)
+                const auto key = !tbl.pkColIndices.empty()
                     ? tbl.buildPKValue({{c.colName, c.value}}) : searchValue;
                 if (primary_key_index::lookupNeedsHeap(tbl, *idx, key)) continue;
                 if (primary_key_index::sharesPrefix(tbl, key)) {
@@ -43400,11 +43400,7 @@ DBStatus StorageEngine::removeInternal(
                                         oidOutOfRange = true;
                                         return false;
                                     }
-                                    const bool equal = guarded
-                                        ? foreignKeyColumnValuesEqual(referencedColumn, localValue, referencedValue)
-                                        : canonicalColumnKeyValue(referencedColumn, localValue) ==
-                                          canonicalColumnKeyValue(referencedColumn, referencedValue);
-                                    if (!equal) {
+                                    if (!foreignKeyColumnValuesEqual(referencedColumn, localValue, referencedValue)) {
                                         allMatch = false;
                                         break;
                                     }
@@ -43645,7 +43641,7 @@ DBStatus StorageEngine::removeInternal(
     }
     const auto keyColumn = usesVersionedPrimaryKeyLocks(tbl)
         ? primary_key_index::singleKeyColumn(tbl)
-        : primary_key_index::textKeyColumn(tbl);
+        : primary_key_index::prefixKeyColumn(tbl);
     const bool compoundPrimary = primary_key_index::isCompoundKey(tbl);
     std::vector<size_t> primaryColumns;
     if (compoundPrimary && !collectPrimaryKeyColumns(tbl, primaryColumns)) {
@@ -46012,31 +46008,18 @@ DBStatus StorageEngine::updateInternal(
                     pendingColumnIsNull(referencedColumnIndex);
                 const Column& referencedColumn =
                     tbl.cols[referencedColumnIndex];
-                const std::string oldReferencedValue =
-                    oldReferencedIsNull
-                    ? std::string()
-                    : canonicalColumnKeyValue(
-                          referencedColumn,
-                          valueFromRowMap(
-                              oldLogicalValues,
-                              referencedColumn.dataName));
-                const std::string newReferencedValue =
-                    newReferencedIsNull
-                    ? std::string()
-                    : canonicalColumnKeyValue(
-                          referencedColumn,
-                          valueFromRowMap(
-                              rowValues,
-                              referencedColumn.dataName));
-                referencedKeyChanged = referencedKeyChanged ||
-                    oldReferencedIsNull != newReferencedIsNull ||
+                const auto oldReferencedValue = oldReferencedIsNull ? std::string()
+                    : valueFromRowMap(oldLogicalValues, referencedColumn.dataName);
+                const auto newReferencedValue = newReferencedIsNull ? std::string()
+                    : valueFromRowMap(rowValues, referencedColumn.dataName);
+                referencedKeyChanged = referencedKeyChanged || oldReferencedIsNull != newReferencedIsNull ||
                     (!oldReferencedIsNull && !newReferencedIsNull &&
-                     oldReferencedValue != newReferencedValue);
+                     !foreignKeyColumnValuesEqual(referencedColumn, oldReferencedValue, newReferencedValue));
                 const auto& localColumn = tbl.cols[localColumnIndex];
                 auto oldLocalValue = valueFromRowMap(oldLogicalValues, localColumn.dataName);
                 if (oldLocalIsNull || oldReferencedIsNull ||
                     !normalizeForeignKeyValue(localColumn, referencedColumn, oldLocalValue) ||
-                    canonicalColumnKeyValue(referencedColumn, oldLocalValue) != oldReferencedValue) {
+                    !foreignKeyColumnValuesEqual(referencedColumn, oldLocalValue, oldReferencedValue)) {
                     oldRowReferencesOldKey = false;
                 }
                 oldReferencedValues.push_back(oldReferencedValue);
@@ -46094,7 +46077,7 @@ DBStatus StorageEngine::updateInternal(
                     auto newLocalValue = valueFromRowMap(rowValues, local.dataName);
                     if (pendingColumnIsNull(localColumnIndex) ||
                         !normalizeForeignKeyValue(local, target, newLocalValue) ||
-                        canonicalColumnKeyValue(target, newLocalValue) != oldReferencedValues[valueIndex]) {
+                        !foreignKeyColumnValuesEqual(target, newLocalValue, oldReferencedValues[valueIndex])) {
                         newRowStillReferencesOldKey = false;
                         break;
                     }
@@ -46654,7 +46637,7 @@ DBStatus StorageEngine::updateInternal(
             }
         }
         const std::string newPK = tbl.buildPKValue(rowValues);
-        const auto textKeyColumn = primary_key_index::textKeyColumn(tbl);
+        const auto prefixKeyColumn = primary_key_index::prefixKeyColumn(tbl);
         const bool versionedPrimary = !primaryColumns.empty() && usesVersionedPrimaryKeyLocks(tbl);
         if (versionedPrimary) {
             // The old key stays reserved through the deciding transaction.
@@ -46971,8 +46954,8 @@ DBStatus StorageEngine::updateInternal(
                 lockManager_.unlock(tablename);
                 return status;
             }
-        } else if (!versionedPrimary && textKeyColumn) {
-            const auto& column = tbl.cols[*textKeyColumn];
+        } else if (!versionedPrimary && prefixKeyColumn) {
+            const auto& column = tbl.cols[*prefixKeyColumn];
             auto status = lockSinglePrimaryKey(lockManager_, tablename, column, oldPK);
             if (status == DBStatus::OK && oldPK != newPK)
                 status = lockSinglePrimaryKey(lockManager_, tablename, column, newPK);
@@ -46989,10 +46972,11 @@ DBStatus StorageEngine::updateInternal(
             }
             bool duplicate = false;
             bool checked = true;
-            if (textKeyColumn) {
-                const size_t columnIndex = *textKeyColumn;
+            if (prefixKeyColumn) {
+                const size_t columnIndex = *prefixKeyColumn;
                 const auto& column = tbl.cols[columnIndex];
-                if (primary_key_index::sharesPrefix(tbl, newPK) || !columnUsesBinaryCollation(column)) {
+                if (primary_key_index::sharesPrefix(tbl, newPK) ||
+                    primary_key_index::needsTypedEquality(column) || !columnUsesBinaryCollation(column)) {
                     const auto& candidate = rowValues.at(column.dataName);
                     checked = forEachRow(dbname, tablename,
                         [&](uint32_t pageId, uint16_t slotId, const char* data, size_t length) {
@@ -47206,13 +47190,6 @@ DBStatus StorageEngine::updateInternal(
                             composite = CompositeIntegerReferences::prepare(*this, tbl, otherTbl, definition, 1);
                             if (composite && !composite->add(oldReferencedValues)) composite.reset();
                         }
-                        if (!guarded) {
-                            for (size_t i = 0; i < oldReferencedValues.size(); ++i) {
-                                oldReferencedValues[i] = canonicalColumnKeyValue(
-                                    tbl.cols[referencedColumnIndices[i]], oldReferencedValues[i]);
-                            }
-                        }
-
                         std::optional<ReadView> referenceView;
                         if (lockKey) referenceView = foreignKeyReadView();
                         auto integers = incomingIntegerKeys(tbl, otherTbl, definition, 1);
@@ -47243,10 +47220,7 @@ DBStatus StorageEngine::updateInternal(
                                     return false;
                                 }
                                 const auto& oldValue = oldReferencedValues[valueIndex];
-                                const bool equal = guarded
-                                    ? foreignKeyColumnValuesEqual(referencedColumn, localValue, oldValue)
-                                    : canonicalColumnKeyValue(referencedColumn, localValue) == oldValue;
-                                if (!equal) {
+                                if (!foreignKeyColumnValuesEqual(referencedColumn, localValue, oldValue)) {
                                     matched = false;
                                     break;
                                 }

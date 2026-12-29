@@ -388,11 +388,9 @@ fixture修正后正常0/repeat0；核对六Main源输入、全部头/flags及对
 仍含原十个及R147两个未接受入口。无新1450全注册/TLS/整库sanitizer证明。
 R146/R137/R140及其它用户暂缓保持；原273的22/166/70/15不变，不push、Actions禁用。
 
-[R146主键完整值/前缀碰撞](issue-review-r146-primary-key-full-value.md)按用户“skip it”暂缓。
-实际PG1347全过；冻结Root和已接受组合各1365完整控制/696断言失败，原日志保留。
-本项未实施生产源码修改，协议草稿未注册、未提交，不计已修复；普通继续不重开。
-本次只提交暂缓记录，测试仍903native+542Python+3Main=1448，已接受MD568，
-工作区MD571另含未接受草稿。R137等暂缓仍有效，原273状态不变，不push、Actions禁用。
+[R146 主键前缀相同时如何判断重复](issue-review-r146-primary-key-full-value.md)已纳入回归。
+主键协议测试对照 PostgreSQL 18.6 检查 1,347 项，本地另有 35 项强制重启检查。
+早期暂缓记录已由本轮全量测试和修复替代。
 
 [R145搜索路径参数语义](issue-review-r145-search-path-value-identity.md)完成有限修复：
 SQL SET按raw AST的独立参数逐项list-quote，不再把Sconst当已格式化列表；

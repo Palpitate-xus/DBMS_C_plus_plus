@@ -58,14 +58,32 @@ inline bool isSingleTextKey(const TableSchema& table) {
     return textKeyColumn(table).has_value();
 }
 
+// A fixed-width disk key can represent the prefix of an arbitrary-length
+// datum. Keep those rows separate by RID, even at the exact width boundary.
+std::optional<size_t> prefixKeyColumn(const TableSchema& table);
+
 inline bool sharesPrefix(const TableSchema& table, const std::string& key) {
     // Compound keys can also share a short physical key when a column
     // contains the separator used by the original disk encoding.
-    return isCompoundKey(table) || (key.size() >= BP_KEY_LEN && isSingleTextKey(table));
+    return isCompoundKey(table) || (key.size() >= BP_KEY_LEN && prefixKeyColumn(table));
+}
+
+// SQL equality can equate different display spellings. The physical
+// bytes are still used to maintain the existing index by row identity.
+inline bool needsTypedEquality(const Column& column) {
+    const auto& type = column.dataType;
+    if (column.isArray)
+        return column.enumValues.empty() && column.domainName.empty() &&
+            (type == "numeric" || type == "text" || type == "varchar" ||
+             type == "interval" || type == "jsonb" || type == "inet" || type == "cidr");
+    return type == "jsonb" || type == "interval" || type == "inet" || type == "cidr" ||
+        type == "macaddr" || type == "macaddr8";
 }
 
 inline bool lookupNeedsHeap(const TableSchema& table, const BPTree& index,
                             const std::string& key) {
+    const auto column = singleKeyColumn(table);
+    if (column && needsTypedEquality(table.cols[*column])) return true;
     return sharesPrefix(table, key) && !index.hasCompletePrimaryKeys();
 }
 

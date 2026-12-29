@@ -54,6 +54,7 @@
 #include "common/NetworkValue.h"
 #include "commands/AnalyzedRangeInput.h"
 #include "types/jsonb.h"
+#include "types/bytea.h"
 #include "common/TemporalStorageCodec.h"
 #include "common/ZonedClockInput.h"
 #include "commands/StoredIndexOwnership.h"
@@ -13883,6 +13884,11 @@ static std::string canonicalEqualityValue(const TableSchema& table,
     for (size_t i = 0; i < table.len(); ++i) {
         if (table.cols[i].dataName != column) continue;
         const auto& type = table.cols[i].dataType;
+        if (!table.cols[i].isArray && (type == "blob" || type == "bytea")) {
+            ByteaValue bytes;
+            if (!ByteaValue::parse(value, bytes)) throw DbError("22P02", "invalid input syntax for type bytea");
+            return bytes.toString();
+        }
         if (type == "oid" && !table.cols[i].isArray) return std::to_string(parseOidInput(value));
         if(stored_regtype_detail::scalarType(type) && !table.cols[i].isArray && engine) {
             const auto catalog=regtype_detail::metadata(*engine,database);
@@ -14108,6 +14114,11 @@ bool IndexScanOp::open() {
     }
     if(!beforeFence)return heapFallback();
     if (isPK_ && primary_key_index::lookupNeedsHeap(tbl_, *idx, key)) return heapFallback();
+    if (!isPK_) {
+        for (const auto& column : tbl_.cols)
+            if (column.dataName == colname_ && primary_key_index::needsTypedEquality(column))
+                return heapFallback();
+    }
     if (!collectIndexRids(*idx, key, *beforeFence, isPK_ && !primary_key_index::sharesPrefix(tbl_, key)))
         return heapFallback();
     referenceGuard.keep=true;
@@ -14202,6 +14213,9 @@ static bool collectEqualityIndexCandidates(
     const StorageEngine::Condition& condition,
     std::set<int64_t>& candidates) {
     if (condition.op != "=" || equalityIndexKeyIsEmpty(tbl, condition)) return false;
+    for (const auto& column : tbl.cols)
+        if (column.dataName == condition.colName && primary_key_index::needsTypedEquality(column))
+            return false;
     std::string value; bool reference=false;
     for(size_t i=0;i<tbl.len();++i)
         if (tbl.cols[i].dataName == condition.colName && !tbl.cols[i].isArray &&

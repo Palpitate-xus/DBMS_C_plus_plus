@@ -3124,8 +3124,13 @@ static int compareValuesImpl(const ExprValue& a, const ExprValue& b, bool equali
         if (!comparison) throw DbError("22007", "invalid time with time zone datum in comparison");
         return *comparison;
     }
-    if (ta == "jsonb" && tb == "jsonb")
+    if (ta == "jsonb" || tb == "jsonb") {
+        // Never feed a JSON number and its literal to the generic integer
+        // or floating point comparison. JSONB keeps the full decimal value.
+        if ((ta != "jsonb" && ta != "unknown") || (tb != "jsonb" && tb != "unknown"))
+            throw DbError("42883", "operator does not exist for jsonb and non-jsonb operands");
         return JsonbValue::parse(a.value).compare(JsonbValue::parse(b.value));
+    }
     if (isBitStringTypeName(ta) && isBitStringTypeName(tb)) {
         // Ordered bits compare lexicographically, then by length. Leading
         // zeroes and empty values are significant, not decimal decoration.
@@ -3442,6 +3447,7 @@ QueryComparisonBinding ExprEvaluator::resolveComparison(const std::string& rawOp
     const bool timestamps=temporal.count(binding.leftType) && temporal.count(binding.rightType);
     const bool same=binding.leftType==binding.rightType &&
         (binding.leftType=="oid" || binding.leftType=="boolean" || binding.leftType=="\"char\"" || binding.leftType=="uuid" || binding.leftType=="bytea" ||
+         binding.leftType=="jsonb" || binding.leftType=="inet" ||
          binding.leftType=="time" || binding.leftType=="timetz" || binding.leftType=="interval" || binding.leftType=="record" ||
          binding.leftType=="macaddr" || binding.leftType=="macaddr8" || binding.leftType=="pg_lsn" ||
          isBitStringTypeName(binding.leftType) || common_type_detail::array(binding.leftType));
@@ -4464,10 +4470,17 @@ static ExprValue subscriptSource(ExprValue input) {
     return result;
 }
 
-// NAME takes a direct UNKNOWN literal through its own input codec. Do
-// this on already evaluated values, preserving explicit TEXT operands,
-// collation and the evaluation order of each predicate.
-static void coerceNameLiterals(const Expr* lhs, ExprValue& left, const Expr* rhs, ExprValue& right) {
+// Coerce direct UNKNOWN literals on already evaluated values, preserving
+// explicit TEXT operands, collation and the evaluation order of each predicate.
+static void coerceComparisonLiterals(const Expr* lhs, ExprValue& left, const Expr* rhs, ExprValue& right) {
+    const auto input = [](const std::string& type, const Expr* expression, ExprValue& value) {
+        if (type != "jsonb" && type != "inet" && type != "cidr" && type != "macaddr" &&
+            type != "macaddr8" && type != "interval" && !common_type_detail::array(type)) return;
+        if (value.typeName == "unknown" || pg_name::unknownString(expression))
+            value.typeName = type == "cidr" ? "inet" : type;
+    };
+    input(left.typeName, rhs, right);
+    input(right.typeName, lhs, left);
     const auto asName = [](ExprValue& value) {
         value.value.resize(pg_name::clip(value.value).size());
         value.typeName = "name";
@@ -4798,7 +4811,7 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
             ++candidateIndex;
             if(unknownLiteral && isBitStringTypeName(candidate.typeName))left.typeName="unknown";
             if (listInput == NameListInput::Separate || dynamic_cast<const ColumnRefExpr*>(element.get()))
-                coerceNameLiterals(e->left.get(), left, element.get(), candidate);
+                coerceComparisonLiterals(e->left.get(), left, element.get(), candidate);
             else if (listInput == NameListInput::Name) {
                 // The common type applies to the array only. A known
                 // VARCHAR on the left keeps its full cross-type operand.
@@ -4965,7 +4978,7 @@ ExprValue ExprEvaluator::evalBinaryOp(const BinaryOpExpr* e, const RowContext& c
                 inputType(e->left.get(), l), inputType(e->right.get(), r));
             return comparePrepared(binding, l, r);
         }
-        coerceNameLiterals(e->left.get(), l, e->right.get(), r);
+        coerceComparisonLiterals(e->left.get(), l, e->right.get(), r);
         return applyComparison(operation, l, r);
     };
 
@@ -10232,7 +10245,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             // Each logical comparison owns its actual left occurrence. A
             // demanded second pair repeats the left expression, not its value.
             auto left = input(lhs), right = input(bound);
-            coerceNameLiterals(e->args[lhs].get(), left, e->args[bound].get(), right);
+            coerceComparisonLiterals(e->args[lhs].get(), left, e->args[bound].get(), right);
             if (bound < e->predicateArgumentCollations.size())
                 applyPredicateCollation(e->predicateArgumentCollations[bound], left, right);
             return preparedType(left.typeName) || preparedType(right.typeName)
@@ -10596,7 +10609,7 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
         if (args.size() < 2) return ExprValue("unknown", "", true);
         ExprValue first = args[0];
         ExprValue second = args[1];
-        coerceNameLiterals(e->args[0].get(), first, e->args[1].get(), second);
+        coerceComparisonLiterals(e->args[0].get(), first, e->args[1].get(), second);
         if (second.typeName == "name" && common_type_detail::canonical(first.typeName) == "varchar")
             first.typeName = "text";
         const auto collation = resolvedExplicitResultCollation(e);

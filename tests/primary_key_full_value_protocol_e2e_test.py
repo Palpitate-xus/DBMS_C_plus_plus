@@ -1,7 +1,4 @@
-"""Deferred R146 draft: complete PK values and exact-RID maintenance.
-
-User skipped this issue; this is not an accepted or registered regression.
-"""
+"""Check full primary keys, row-level index maintenance and restart recovery."""
 import importlib.util
 from pathlib import Path
 import socket
@@ -281,26 +278,33 @@ def main():
             for op in ops: run(op, mode)
         print("PK_FULL_COMMON_COMPLETE", controls, "EXPECTED", expected_common, "FAILURES", len(failures), flush=True)
         if not reference:
-            table = prefix + "_durable"
-            p = "abcdefghijklmnopqrst"
-            run(("CREATE TABLE " + table + '(v TEXT COLLATE "C" PRIMARY KEY,p INT)', None, "CREATE TABLE", None, b"I"), "simple")
-            for i, ch in enumerate("ABC", 1):
-                run(("INSERT INTO " + table + " VALUES(" + literal(p + ch) + "," + str(i) + ")", None, "INSERT 0 1", None, b"I"), "simple")
+            # Keep two independent physical indexes across the same forced
+            # restarts. The first crash checks committed rows. The second
+            # must undo mutations sharing a physical prefix with those rows.
+            durable = [
+                (prefix + "_text", 'TEXT COLLATE "C"', [literal("abcdefghijklmnopqrst" + x) for x in "ABCDE"]),
+                (prefix + "_num", "NUMERIC", [str(123456789012345678900 + n) for n in range(5)]),
+            ]
+            for table, declaration, keys in durable:
+                run((f"CREATE TABLE {table}(v {declaration} PRIMARY KEY,p INT)", None, "CREATE TABLE", None, b"I"), "simple")
+                for i, key in enumerate(keys[:3], 1):
+                    run((f"INSERT INTO {table} VALUES({key},{i})", None, "INSERT 0 1", None, b"I"), "simple")
             cold_restart()
-            for i, ch in enumerate("ABC", 1):
-                run(("SELECT p FROM " + table + " WHERE v=" + literal(p + ch), [[str(i)]], None, None, b"I"), 1)
+            for table, _, keys in durable:
+                for i, key in enumerate(keys[:3], 1):
+                    run((f"SELECT p FROM {table} WHERE v={key}", [[str(i)]], None, None, b"I"), 1)
             run(("BEGIN", None, "BEGIN", None, b"T"), "simple")
-            run(("DELETE FROM " + table + " WHERE v=" + literal(p + "A"), None, "DELETE 1", None, b"T"), "simple")
-            run(("UPDATE " + table + " SET v=" + literal(p + "D") + " WHERE v=" + literal(p + "B"), None, "UPDATE 1", None, b"T"), "simple")
-            run(("INSERT INTO " + table + " VALUES(" + literal(p + "E") + ",5)", None, "INSERT 0 1", None, b"T"), "simple")
+            for table, _, keys in durable:
+                run((f"DELETE FROM {table} WHERE v={keys[0]}", None, "DELETE 1", None, b"T"), "simple")
+                run((f"UPDATE {table} SET v={keys[3]} WHERE v={keys[1]}", None, "UPDATE 1", None, b"T"), "simple")
+                run((f"INSERT INTO {table} VALUES({keys[4]},5)", None, "INSERT 0 1", None, b"T"), "simple")
             cold_restart()
-            for i, ch in enumerate("ABC", 1):
-                run(("SELECT p FROM " + table + " WHERE v=" + literal(p + ch), [[str(i)]], None, None, b"I"), 1)
-            for ch in "DE":
-                run(("SELECT p FROM " + table + " WHERE v=" + literal(p + ch), [], None, None, b"I"), 1)
-            run(("REINDEX TABLE " + table, None, "REINDEX", None, b"I"), "simple")
-            run(("SELECT p FROM " + table + " ORDER BY v", [["1"], ["2"], ["3"]], None, None, b"I"), 1)
-        expected = expected_common + (18 if not reference else 0)
+            for table, _, keys in durable:
+                for i, key in enumerate(keys, 1):
+                    run((f"SELECT p FROM {table} WHERE v={key}", [[str(i)]] if i <= 3 else [], None, None, b"I"), 1)
+                run((f"REINDEX TABLE {table}", None, "REINDEX", None, b"I"), "simple")
+                run((f"SELECT p FROM {table} ORDER BY v", [["1"], ["2"], ["3"]], None, None, b"I"), 1)
+        expected = expected_common + (35 if not reference else 0)
         print("PK_FULL_PROTOCOL_COMPLETE", controls, "EXPECTED", expected, "FAILURES", len(failures), "RECOVERIES", recoveries, flush=True)
         assert controls == expected and not failures, (controls, expected, len(failures), failures[:30])
     finally:
