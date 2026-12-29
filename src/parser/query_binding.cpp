@@ -2058,6 +2058,8 @@ public:
                 }
                 for(auto& member:list->elements) {
                     const auto memberType=ExprHelper::canonicalResultTypeName(ExprHelper::inferParsedInputType(member.get(),{}));
+                    if (listLeftType=="boolean" || memberType=="boolean")
+                        (void)ExprEvaluator::resolveComparison("=",listLeftType,memberType);
                     if(!(listLeftType=="unknown" && !bitMemberType.empty()) &&
                        listLeftType!="bit" && listLeftType!="bit varying" &&
                        memberType!="bit" && memberType!="bit varying")continue;

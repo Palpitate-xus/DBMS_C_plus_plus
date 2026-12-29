@@ -2354,6 +2354,8 @@ void ExprHelper::prepareArrayTypes(Expr* expression,
                 }
                 for(auto& member:list->elements) {
                     const auto memberType=canonicalResultTypeName(type(member.get()));
+                    if (listLeftType=="boolean" || memberType=="boolean")
+                        (void)ExprEvaluator::resolveComparison("=",listLeftType,memberType);
                     if(!(listLeftType=="unknown" && !bitMemberType.empty()) &&
                        listLeftType!="bit" && listLeftType!="bit varying" && listLeftType!="pg_lsn" &&
                        memberType!="bit" && memberType!="bit varying")continue;

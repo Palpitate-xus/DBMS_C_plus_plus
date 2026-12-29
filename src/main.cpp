@@ -36709,12 +36709,20 @@ static bool executeInternal(const string& rawSql, Session& s,
                     continue;
                 }
                 WindowFunc wf;
-                dbms::SQLParser extractParser;
-                const auto parsedExtract = extractParser.parse("SELECT " + item);
-                const auto* extractSelect = parsedExtract.success
-                    ? dynamic_cast<const dbms::SelectStmt*>(parsedExtract.stmt.get()) : nullptr;
-                const auto* extractCall = extractSelect && extractSelect->selectList.size() == 1
-                    ? dynamic_cast<const dbms::FunctionCallExpr*>(extractSelect->selectList.front().expr.get()) : nullptr;
+                const auto* extractSelect = columnSelect;
+                const auto* extractCall = dynamic_cast<const dbms::FunctionCallExpr*>(target);
+                // A list or a parenthesized operand belongs to its predicate.
+                // Do not treat the text before '(' as a function name.
+                const auto* predicate = dynamic_cast<const dbms::BinaryOpExpr*>(target);
+                const auto predicateOp = predicate ? dbms::SQLParser::toLower(predicate->op) : "";
+                const auto* unary = dynamic_cast<const dbms::UnaryOpExpr*>(target);
+                const bool parenthesizedPredicate = item.find('(') != string::npos &&
+                    ((unary && dbms::SQLParser::toLower(unary->op) == "not") ||
+                     (extractCall && dbms::betweenSyntax(*extractCall)) ||
+                     predicateOp == "in" || predicateOp == "not in" || predicateOp == "=" ||
+                     predicateOp == "<>" || predicateOp == "!=" || predicateOp == "<" ||
+                     predicateOp == ">" || predicateOp == "<=" || predicateOp == ">=" ||
+                     predicateOp == "and" || predicateOp == "or");
                 if (extractCall && (extractCall->schema.empty() || extractCall->schema == "pg_catalog") &&
                     dbms::SQLParser::toLower(extractCall->funcName) == "extract") {
                     dbms::StorageEngine::SelectExpr expression;
@@ -36729,7 +36737,7 @@ static bool executeInternal(const string& rawSql, Session& s,
                         const auto referenced = dbms::ExprHelper::referencesColumn(item, tbl.cols[column].dataName);
                         if (!referenced || *referenced) selectCols.insert(tbl.cols[column].dataName);
                     }
-                } else if (hasNullSafeComparison(item)) {
+                } else if (parenthesizedPredicate || hasNullSafeComparison(item)) {
                     string error, state;
                     if (!validateFromlessColumnBindings(
                             item, error, state, &sourceRange,

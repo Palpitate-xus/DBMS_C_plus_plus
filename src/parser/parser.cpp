@@ -2697,22 +2697,24 @@ static ExprPtr parseRangeExpr(const std::vector<std::string>& tokens, size_t& po
                 return any;
             } else {
                 auto list = std::make_unique<RowExpr>();
-                while (pos < tokens.size() && tokens[pos] != ")") {
+                for (;;) {
+                    if (pos == tokens.size() || tokens[pos] == ")" || tokens[pos] == ",")
+                        throw DbError("42601", "expected expression in IN list");
                     const size_t elementStart = pos;
                     auto element = parseExpr(tokens, pos);
-                    if (!element || pos == elementStart) break;
+                    if (!element || pos == elementStart)
+                        throw DbError("42601", "invalid expression in IN list");
                     list->elements.push_back(std::move(element));
-                    if (pos < tokens.size() && tokens[pos] == ",") {
-                        ++pos;
-                        continue;
-                    }
-                    break;
+                    if (pos == tokens.size() || tokens[pos] != ",") break;
+                    ++pos;
                 }
-                if (pos < tokens.size() && tokens[pos] == ")") ++pos;
+                if (pos == tokens.size() || tokens[pos] != ")")
+                    throw DbError("42601", "expected closing parenthesis in IN list");
+                ++pos;
                 bin->right = std::move(list);
             }
         } else {
-            bin->right = parseConcatExpr(tokens, pos);
+            throw DbError("42601", "expected opening parenthesis after IN");
         }
         return bin;
     }
