@@ -3254,6 +3254,20 @@ static int compareValuesImpl(const ExprValue& a, const ExprValue& b, bool equali
         }
     }
 
+    // The spelling of a floating datum can include an exponent, infinity
+    // or NaN. Compare the actual float4/float8 values, including the
+    // float4 rounding step, even when the general decimal lexer rejects it.
+    const auto floatingType = [](const std::string& type) {
+        return type == "real" || type == "double precision";
+    };
+    if (floatingType(ta) && floatingType(tb)) {
+        const auto number = [](const ExprValue& value, const std::string& type) {
+            return type == "real" ? static_cast<double>(parseRealCastValue(value))
+                                  : parseDoubleCastValue(value);
+        };
+        return compareOrderedFloats(number(a, ta), number(b, tb));
+    }
+
     // Exact numeric comparison for explicit numeric/decimal types.
     if (isNumericTypeName(a.typeName) || isNumericTypeName(b.typeName)) {
         auto na = tryParseNumeric(a.value);
@@ -4470,12 +4484,20 @@ static ExprValue subscriptSource(ExprValue input) {
     return result;
 }
 
+static ExprValue castToTimestamp(const ExprValue& value, const std::string& targetType);
+
 // Coerce direct UNKNOWN literals on already evaluated values, preserving
 // explicit TEXT operands, collation and the evaluation order of each predicate.
 static void coerceComparisonLiterals(const Expr* lhs, ExprValue& left, const Expr* rhs, ExprValue& right) {
     const auto input = [](const std::string& type, const Expr* expression, ExprValue& value) {
+        if ((type == "timestamp" || type == "timestamptz") && !value.isNull &&
+            (value.typeName == "unknown" || pg_name::unknownString(expression))) {
+            value = castToTimestamp(value, type);
+            return;
+        }
         if (type != "jsonb" && type != "inet" && type != "cidr" && type != "macaddr" &&
-            type != "macaddr8" && type != "interval" && !common_type_detail::array(type)) return;
+            type != "macaddr8" && type != "interval" && type != "time" && type != "real" &&
+            type != "double precision" && !common_type_detail::array(type)) return;
         if (value.typeName == "unknown" || pg_name::unknownString(expression))
             value.typeName = type == "cidr" ? "inet" : type;
     };
@@ -6270,96 +6292,25 @@ static ExprValue castToTimestamp(const ExprValue& value,
     std::string timeAndZone = separator == std::string::npos
         ? "00:00:00" : trimStr(text.substr(separator + 1));
     const Date parsedDate(dateText.c_str());
-    if (parsedDate.year == 0 || timeAndZone.empty() ||
-        timeAndZone.find_first_of(" \t\r\n") != std::string::npos) {
-        throwTemporalCastError(targetType, text);
-    }
+    if (parsedDate.year == 0 || timeAndZone.empty()) throwTemporalCastError(targetType, text);
 
-    size_t zonePosition = std::string::npos;
-    for (size_t i = 1; i < timeAndZone.size(); ++i) {
-        if (timeAndZone[i] == '+' || timeAndZone[i] == '-') {
-            zonePosition = i;
-            break;
-        }
-    }
-    std::string zone;
-    if (zonePosition != std::string::npos) {
-        zone = timeAndZone.substr(zonePosition);
-        timeAndZone.resize(zonePosition);
-    } else if (!timeAndZone.empty() &&
-               (timeAndZone.back() == 'Z' || timeAndZone.back() == 'z')) {
-        zone = timeAndZone.substr(timeAndZone.size() - 1);
-        timeAndZone.pop_back();
-    }
-
-    const size_t firstColon = timeAndZone.find(':');
-    const size_t secondColon = firstColon == std::string::npos
-        ? std::string::npos : timeAndZone.find(':', firstColon + 1);
-    if (firstColon == std::string::npos || secondColon == std::string::npos ||
-        timeAndZone.find(':', secondColon + 1) != std::string::npos) {
-        throwTemporalCastError(targetType, text);
-    }
-    const auto parseUnsignedField = [](const std::string& field,
-                                       long long& output) {
-        if (field.empty()) return false;
-        output = 0;
-        for (const unsigned char c : field) {
-            if (!std::isdigit(c)) return false;
-            output = output * 10 + (c - '0');
-        }
-        return true;
-    };
-    long long hours = 0;
-    long long minutes = 0;
-    if (!parseUnsignedField(timeAndZone.substr(0, firstColon), hours) ||
-        !parseUnsignedField(
-            timeAndZone.substr(firstColon + 1,
-                               secondColon - firstColon - 1), minutes)) {
-        throwTemporalCastError(targetType, text);
-    }
-
-    int dayCarry = 0;
-    const std::string formattedTime = formatTimeFields(
-        hours, minutes, timeAndZone.substr(secondColon + 1), &dayCarry);
-    if (formattedTime.empty()) throwTemporalCastError(targetType, text);
-    Date normalizedDate = parsedDate;
-    if (dayCarry != 0) normalizedDate = parsedDate + dayCarry;
-    if (normalizedDate.year == 0) throwTemporalCastError(targetType, text);
-
-    const size_t fractionPosition = formattedTime.find('.');
-    const std::string wholeTime = fractionPosition == std::string::npos
-        ? formattedTime : formattedTime.substr(0, fractionPosition);
-    const std::string fraction = fractionPosition == std::string::npos
-        ? "" : formattedTime.substr(fractionPosition);
-    const std::string localTimestamp = str(normalizedDate) + " " + wholeTime;
-
-    const bool sourceHasTimeZone =
-        sourceType == "timestamptz" ||
-        sourceType == "timestamp with time zone";
-    // Validate an explicit displacement even when a timestamp-without-zone
-    // target will ignore it, matching PostgreSQL's input rules.  An unzoned
-    // value cast to timestamptz is local wall time in the current session.
-    int64_t zonedTimestamp = parseTimestampToSeconds(localTimestamp + zone);
-    if (zonedTimestamp == 0) throwTemporalCastError(targetType, text);
-    if (targetType == "timestamptz" && zone.empty() && !sourceHasTimeZone) {
-        const Session* session = currentSession();
-        if (session) {
-            int inputOffset = session->timezoneOffsetMinutes;
-            if (const auto namedOffset = dbms::ianaTimezoneOffsetMinutes(
-                    session->timeZone, zonedTimestamp, true))
-                inputOffset = *namedOffset;
-            zonedTimestamp -= static_cast<int64_t>(inputOffset) * 60;
-        }
-    }
-    const bool convertToUtc = targetType == "timestamptz" ||
-                              sourceHasTimeZone;
-    std::string formatted = localTimestamp;
-    if (convertToUtc) {
-        formatted = formatTimestampSeconds(zonedTimestamp);
-        if (formatted.empty()) throwTemporalCastError(targetType, text);
-    }
-    formatted += fraction;
-    if (targetType == "timestamptz") formatted += "+00";
+    // Reuse the clock input rules for HH:MM, fractional seconds, zone
+    // displacements and abbreviations. Pass the date for DST transitions.
+    // A stored timestamptz already represents a resolved UTC instant.
+    using namespace temporal_storage_detail;
+    const bool withZone = targetType == "timestamptz";
+    const bool sourceZoned = isZonedTimestampType(sourceType);
+    const char* state = "22007";
+    const auto clock = parseZonedClockInput(str(parsedDate) + " " + timeAndZone,
+        withZone && !sourceZoned ? currentSession() : nullptr, &state);
+    if (!clock)
+        throw DbError(state, "invalid input syntax for type " + targetType + ": '" + text + "'");
+    const int64_t seconds = parsedDate.convert() * 86400 + clock->localMicros / MicrosPerSecond +
+        (withZone || sourceZoned ? clock->secondsWest : 0);
+    std::string formatted = formatTimestampSeconds(seconds);
+    if (formatted.empty()) throwTemporalCastError(targetType, text);
+    formatted += fractionText(clock->localMicros % MicrosPerSecond);
+    if (withZone) formatted += "+00";
     return ExprValue(targetType, formatted, false);
 }
 

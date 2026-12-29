@@ -38086,9 +38086,10 @@ static bool executeInternal(const string& rawSql, Session& s,
             else if (inputType == "int8" || inputType == "bigserial")
                 inputType = "bigint";
             else if (inputType == "decimal") inputType = "numeric";
-            else if (inputType == "float" || inputType == "float4" ||
-                     inputType == "float8" || inputType == "real" ||
-                     inputType == "double")
+            else if (inputType == "float4" || inputType == "real" ||
+                     (inputType == "float" && castAt == string::npos))
+                inputType = "real";
+            else if (inputType == "float" || inputType == "float8" || inputType == "double")
                 inputType = "double precision";
             else if (inputType == "bool") inputType = "boolean";
 
@@ -38100,13 +38101,13 @@ static bool executeInternal(const string& rawSql, Session& s,
                     return string("bigint");
                 if (inputType == "bigint" || inputType == "numeric")
                     return string("numeric");
-                if (inputType == "double precision")
-                    return string("double precision");
+                if (inputType == "real" || inputType == "double precision")
+                    return inputType;
             }
             if (func == "avg" || func == "stddev" || func == "stddev_samp" ||
                 func == "stddev_pop" || func == "variance" ||
                 func == "var_samp" || func == "var_pop") {
-                if (inputType == "double precision")
+                if (inputType == "real" || inputType == "double precision")
                     return string("double precision");
                 if (inputType == "smallint" || inputType == "integer" ||
                     inputType == "bigint" || inputType == "numeric")
