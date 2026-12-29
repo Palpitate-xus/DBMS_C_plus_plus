@@ -14,6 +14,7 @@
 namespace dbms {
 
 namespace grouping_syntax { struct Clause; }
+struct ExprValue;
 
 // ============================================================================
 // SQL 命令类型枚举
@@ -319,6 +320,9 @@ struct LiteralExpr : public Expr {
     // type declaration. Its already-resolved codec must not acquire catalog
     // ownership again merely to decode the planner's quoted payload.
     bool analyzedPrimitiveConstant = false;
+    // A folded expression already has a typed datum. The printable SQL
+    // spelling cannot reproduce OIDs, nested records or array bounds.
+    std::shared_ptr<const ExprValue> analyzedConstant;
     bool arraySubquery = false;
     QueryHead queryHead = QueryHead::None;
     bool parenthesizedQuery() const { return queryHead != QueryHead::None; }

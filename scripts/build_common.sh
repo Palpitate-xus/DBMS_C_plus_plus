@@ -293,6 +293,7 @@ dbms_init_build_config() {
     DBMS_E2E_TESTS+=(tests/wide_table_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/inherited_nested_source_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/regtype_materialization_protocol_e2e_test.py)
+    DBMS_E2E_TESTS+=(tests/planned_constant_cells_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/regtype_identifier_output_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/declared_modifier_owner_protocol_e2e_test.py)
     DBMS_E2E_TESTS+=(tests/named_array_modifier_protocol_e2e_test.py)

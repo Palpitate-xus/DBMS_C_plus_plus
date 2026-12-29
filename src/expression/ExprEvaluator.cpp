@@ -385,6 +385,11 @@ static ExpressionCollation resolvedExplicitResultCollation(const Expr* expressio
             return result;
         }
         case ExprType::Literal: {
+            if (!expression->preparedSubquery) {
+                const auto& datum = static_cast<const LiteralExpr*>(expression)->analyzedConstant;
+                if (!datum || datum->collation.empty()) return {};
+                return {datum->collation, datum->collation, datum->collationUsesSystemLocale};
+            }
             // A SQL sublink carries its actual prepared child, not a scalar
             // datum or a token whose spelling can supply a collation.
             const auto* select=dynamic_cast<const SelectStmt*>(expression->preparedSubquery.get());
@@ -2213,10 +2218,7 @@ ExprValue ExprEvaluator::evalLiteral(const LiteralExpr* e) const {
     if (!e) return ExprValue{};
     if (e->preparedSubquery || e->arraySubquery)
         throw DbError("0A000", "prepared subqueries require a query execution context");
-    if (e->value.empty()) {
-        if (const auto* planned = dynamic_cast<const PlannedArrayConstant*>(e))
-            return planned->datum;
-    }
+    if (e->analyzedConstant) return *e->analyzedConstant;
     const std::string& raw = e->value;
     std::string low = toLower(raw);
 
@@ -10707,6 +10709,18 @@ ExprValue ExprEvaluator::evalArrayExpr(const ArrayExpr* array,const RowContext& 
         dimensions.push_back({static_cast<int32_t>(array->elements.size()),1});
         if(nested)dimensions.insert(dimensions.end(),childDimensions.begin(),childDimensions.end());
     }
+    // The qualified declaration selects the element codec above. Keep
+    // the resulting value's physical type canonical so the outer CAST
+    // recognizes an already converted reference array, including ARRAY[].
+    if (array->typeMetadata && array->typeMetadata->arrayElement) {
+        const auto& declaration = *array->typeMetadata->arrayElement;
+        if (declaration.actualOid == declaration.codecOid) {
+            const auto* builtin = type_display::builtinRow(declaration.codecOid);
+            if (builtin && (builtin->typname == "oid" || regtype_cast_detail::reference(builtin->typname)))
+                elementType = builtin->typname;
+        }
+    }
+
     ExprValue result(elementType+"[]",compound_value_detail::render(items,dimensions),false);
     result.collation=explicitResultCollation(array);
     compound_value_detail::attach(result,std::move(items),std::move(dimensions),array->typeMetadata);

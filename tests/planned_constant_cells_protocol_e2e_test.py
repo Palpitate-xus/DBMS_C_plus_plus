@@ -1,22 +1,9 @@
 #!/usr/bin/env python3
-"""R156 physical constant cells: a pass/fail fixture, not a fact collector.
+"""Verify planned constants using PostgreSQL 18.6 results and wire type OIDs.
 
-The separate external r156-regtype-builtin-discovery-v3.py collector retains
-all 34 original observations: both search_path orders, twelve builtin display
-outputs, the json/time name-input observations, and three physical identity
-comparisons per order. Run that unchanged collector separately. Its builtin
-formatter/JSON differences remain OPEN; this fixture does not close all R156.
-
-Only ordinary scalar enum DDL creates the eight private shadow names below.
-No user enum array is declared or inspected, and no catalog row is fabricated.
-The builtin OID list is frozen from HEAD 6f9cd7d7, independently of query output.
-OID 1028 identity is also retained, although this DBMS's missing oid[] catalog
-declaration is a separate OPEN finding. Array receivers here are the existing
-integer[]/regtype[] types; that is not an oid[] support claim or an error allowlist.
-
-Expectations are physical OIDs, integers, booleans, and SQL NULL bits. Composite
-and REGTYPE display spelling cannot substitute for those assertions. PostgreSQL
-18.6 must validate the complete fixture before it is acceptance evidence.
+User-defined types hide built-in names on the search path. Verify object
+identity, SQL NULLs, arrays and records across repeated executions, even
+when the same displayed value can refer to different types.
 """
 
 from compat.numeric_type_review import Review
@@ -181,7 +168,8 @@ class Wire:
         tags = [body for kind, body in messages if kind == b"C"]
         good = (not self.errors(messages) and tags == [tag.encode() + b"\0"] and
                 messages[-1:] == [(b"Z", b"I")] and
-                not any(kind in (b"T", b"D", b"N") for kind, _ in messages))
+                not any(kind in (b"T", b"D") for kind, _ in messages) and
+                (tag == "DROP SCHEMA" or not any(kind == b"N" for kind, _ in messages)))
         self.review.record(sql, good, messages, tag)
 
     def error(self, sql, state):

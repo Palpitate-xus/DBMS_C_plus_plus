@@ -202,7 +202,9 @@ ExprPtr constantExpression(const ExprValue& value, const Expr* source,
         "numeric","real","double precision","text","character varying","character","bit","bit varying","pg_lsn"};
     literal->analyzedPrimitiveConstant=(canonicalTemporal || primitiveTypes.count(ExprHelper::canonicalResultTypeName(value.typeName))) &&
         !value.objectOid && value.elementOids.empty() && !value.recordFields;
-    const bool analyzedPrimitive=literal->analyzedPrimitiveConstant;
+    // Keep the original datum for subsequent evaluation. In particular a
+    // REGTYPE's display name may resolve to another OID in the same session.
+    literal->analyzedConstant = std::make_shared<const ExprValue>(value);
     if (value.isNull) literal->value = "NULL";
     else {
         literal->value = "'";
@@ -210,13 +212,6 @@ ExprPtr constantExpression(const ExprValue& value, const Expr* source,
         literal->value += '\'';
     }
     ExprPtr result = std::move(literal);
-    // Literal NULL itself has unknown type; retain a typed NULL datum without
-    // changing the shared query's output descriptor or original expression.
-    if (!analyzedPrimitive && value.isNull && value.typeName != "unknown" && !value.typeName.empty()) {
-        auto cast = std::make_unique<CastExpr>();
-        cast->typeName = value.typeName; cast->operand = std::move(result);
-        result = std::move(cast);
-    }
     // A folded datum carries its original collation identity and comparator.
     auto collation = ExprEvaluator::explicitCollationOf(source);
     if (collation.identity.empty()) {
@@ -1683,7 +1678,9 @@ void PreparedQueryExecution::prepareExpression(Expr* expression) {
             if ((!binary || !binary->arrayConcat) && !dynamic_cast<const ArrayExpr*>(operand)) return;
             if (!constantArrayInput(root.get())) return;
         }
-        auto result = std::make_unique<PlannedArrayConstant>(evaluator_.eval(root.get(), RowContext{}));
+        auto result = std::make_unique<LiteralExpr>();
+        result->analyzedConstant = std::make_shared<const ExprValue>(evaluator_.eval(root.get(), RowContext{}));
+        result->typeName = result->analyzedConstant->typeName;
         result->sourceBegin = root->sourceBegin;
         result->sourceEnd = root->sourceEnd;
         root = std::move(result);

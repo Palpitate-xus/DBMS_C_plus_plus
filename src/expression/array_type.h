@@ -34,7 +34,8 @@ inline void checkExplicitElementCast(const std::string& sourceRaw,const std::str
         CatalogManager::QualifiedName name;
         if(CatalogManager::parseQualifiedName(type,name,true) &&
            (name.schema.empty() || name.schema=="pg_catalog")) {
-            if (name.schema == "pg_catalog" && name.name == "text") return std::string("text");
+            if (name.schema == "pg_catalog" && (name.name == "text" || name.name == "regtype" ||
+                    name.name == "regclass" || name.name == "oid")) return name.name;
             // Only these exact builtin catalog identities own the BIT cast
             // edges below. Quoted case/custom schemas must not inherit them.
             if(name.name=="bit")return std::string("bit");

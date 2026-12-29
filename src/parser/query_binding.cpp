@@ -722,6 +722,17 @@ public:
         coerceCaseInput(input, spelling, type);
     }
 
+    // Common type selection has already resolved catalog inputs. Looking
+    // up a canonical builtin result (e.g. text) through search_path again
+    // can silently substitute an unrelated user type with that name.
+    std::string commonResultType(const std::string& type, const Expr* node) {
+        if (const auto oid = mapBuiltinTypeNameToOid(type)) {
+            valueTypeOids[node] = oid;
+            return ExprHelper::canonicalResultTypeName(type);
+        }
+        return declaredType(type, node);
+    }
+
     std::string declaredType(const std::string& spelling,const Expr* node) {
         const auto type=[&] {
             if(metadata.declaredType)return metadata.declaredType(spelling);
@@ -2313,7 +2324,8 @@ public:
                     bindComparison(2, upperType);
                 }
                 call->resolvedResultType = "boolean";
-                return "boolean";
+                valueTypeOids[call] = mapBuiltinTypeNameToOid("boolean");
+                return call->resolvedResultType;
             }
             const std::string escapeSuffix=" ESCAPE";
             if(call->schema.empty() && call->funcName.size()>escapeSuffix.size() &&
@@ -2465,7 +2477,8 @@ public:
             // A callee's static result declaration owns a real catalog type,
             // just like CAST and CASE. Returning only its spelling loses the
             // OID at query-output/child boundaries; never run it to infer one.
-            call->resolvedResultType=declaredType(type.empty() ? first : type,call);
+            call->resolvedResultType = coalesce && scalar.empty() && !type.empty()
+                ? commonResultType(type, call) : declaredType(type.empty() ? first : type, call);
             if (transitionLock) {
                 if (call->hasOver) throw DbError("0A000", "row locking is not allowed with window functions");
                 if (metadata.aggregateFunction && metadata.aggregateFunction(call))
@@ -2626,7 +2639,7 @@ public:
             coerceCaseInput(conditional->elseExpr,elseType,type,{},domains && domains->isDomain[0]);
             for (size_t i=0;i<thenTypes.size();++i)
                 coerceCaseInput(conditional->whenClauses[i].second,thenTypes[i],type,{},domains && domains->isDomain[i+1]);
-            const auto resultType = declaredType(type, conditional);
+            const auto resultType = commonResultType(type, conditional);
             valueTypeModifiers[conditional]=modifier;
             return resultType;
         }

@@ -18,7 +18,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -26,16 +25,6 @@ extern dbms::StorageEngine g_engine;
 
 namespace {
 using namespace dbms;
-
-// Keep this exact fixture compilable with the frozen pre-fix headers. The
-// fallback is the old ordinary typed SQL literal, with no test-side datum
-// cache or alternate evaluator. Its lost-identity failures must remain visible.
-template<class T,class = void> struct HasAnalyzedConstant : std::false_type {};
-template<class T> struct HasAnalyzedConstant<T,std::void_t<
-    decltype(std::declval<T&>().analyzedConstant)>> : std::true_type {};
-template<class T> void attach(T& literal,std::shared_ptr<const ExprValue> value) {
-    if constexpr(HasAnalyzedConstant<T>::value) literal.analyzedConstant=std::move(value);
-}
 
 std::string sqlLiteral(const ExprValue& cell) {
     if(cell.isNull)return "NULL";
@@ -49,7 +38,7 @@ std::unique_ptr<LiteralExpr> literal(const ExprValue& cell,
     result->typeName=cell.typeName;result->value=sqlLiteral(cell);
     auto owned=std::make_shared<const ExprValue>(cell);
     if(lifetime)*lifetime=owned;
-    attach(*result,std::move(owned));
+    result->analyzedConstant=std::move(owned);
     return result;
 }
 
@@ -308,8 +297,35 @@ int main() {
         demand(identity(left.get())==identity(right.get()),"raw mirror overrode actual datum identity");
     });
 
-    // Only ordinary scalar enum DDL is used. No enum-array DDL, synthetic
-    // catalog row, private array factory or R151 acceptance is involved.
+    const auto arrayDatum = [&](int lower, std::optional<bool> bitmap, uint32_t domain,
+                                uint32_t child, uint32_t elementType) {
+        auto type = std::make_shared<DatumType>();
+        type->kind = DatumKind::Array;
+        type->actualOid = type->codecOid = 2211;
+        auto element = std::make_shared<DatumType>();
+        element->actualOid = elementType;
+        element->codecOid = 2206;
+        type->arrayElement = std::move(element);
+        auto payload = std::make_shared<CompoundDatum>();
+        payload->type = std::move(type);
+        payload->dimensions.push_back({1, lower});
+        payload->arrayElements = std::vector<ExprValue>{reference("regtype", child, "same")};
+        payload->arrayNullBitmap = bitmap;
+        payload->validatedArrayDomainOid = domain;
+        ExprValue cell("regtype[]", "{same}");
+        cell.compound = std::move(payload);
+        return cell;
+    };
+    const auto array = arrayDatum(1, false, 0, 25, 2206);
+    compareIdentity("identity independent allocations", array, arrayDatum(1, false, 0, 25, 2206), true);
+    compareIdentity("identity missing compound", array, ExprValue("regtype[]", "{same}"), false);
+    compareIdentity("identity different lower bounds", array, arrayDatum(0, false, 0, 25, 2206), false);
+    compareIdentity("identity present bitmap", array, arrayDatum(1, true, 0, 25, 2206), false);
+    compareIdentity("identity unknown bitmap", array, arrayDatum(1, std::nullopt, 0, 25, 2206), false);
+    compareIdentity("identity validated domain", array, arrayDatum(1, false, 40001, 25, 2206), false);
+    compareIdentity("identity child OID", array, arrayDatum(1, false, 0, 18, 2206), false);
+    compareIdentity("identity element declaration", array, arrayDatum(1, false, 0, 25, 40002), false);
+
     DdlExecutor ddl;
     checks.test("create private database",[&]{cleanupTestDb(fixture);demand(g_engine.createDatabase(database)==DBStatus::OK,"createDatabase failed");});
     checks.test("create private schema",[&]{demand(!ddl.executeSql("CREATE SCHEMA pcc_shadow",session),"CREATE SCHEMA failed");});
@@ -479,11 +495,11 @@ int main() {
         });
     }
     checks.test("drop only private fixture database",[&]{demand(g_engine.dropDatabase(database)==DBStatus::OK,"dropDatabase failed");});
-    // 32 payloads * 6 + 14 identities + 6 setup + 32 SQL * 3 modes * 2
+    // 32 payloads * 6 + 22 identities + 6 setup + 32 SQL * 3 modes * 2
     // executions + 3 parameter origins * 3 modes * 3 cells + 2 opaque
-    // volatilities * 4 + 4 declared calls * 3 modes * 2 + 1 cleanup = 464.
-    constexpr size_t expectedControls=464;
+    // volatilities * 4 + 4 declared calls * 3 modes * 2 + 1 cleanup = 472.
+    constexpr size_t expectedControls=472;
     std::cout<<"PLANNED_CONSTANT_CELLS_NATIVE_COMPLETE "<<checks.controls<<" EXPECTED "<<expectedControls
-             <<" FAILURES "<<checks.failures<<" PAYLOAD_API "<<HasAnalyzedConstant<LiteralExpr>::value<<'\n';
+             <<" FAILURES "<<checks.failures<<'\n';
     return checks.controls==expectedControls && checks.failures==0?0:1;
 }

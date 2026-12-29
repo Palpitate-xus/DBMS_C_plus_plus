@@ -291,6 +291,7 @@ std::string inferAstResultType(
     if (const auto* parameter = dynamic_cast<const ParameterExpr*>(expression))
         return protocolTypeName(parameter->declaredType);
     if (const auto* literal = dynamic_cast<const LiteralExpr*>(expression)) {
+        if (literal->analyzedConstant) return protocolTypeName(literal->analyzedConstant->typeName);
         if(literal->analyzedPrimitiveConstant)return protocolTypeName(literal->typeName);
         if (legacyNullLiteral(literal)) return "unknown";
         if (!literal->typeName.empty())
@@ -844,7 +845,8 @@ RoutineResultTypes collectRoutineResultTypes(
     std::function<void(const Expr*)> inspect = [&](const Expr* node) {
         if (!node) return;
         if(const auto* literal=dynamic_cast<const LiteralExpr*>(node)) {
-            if(literal->analyzedPrimitiveConstant)routineTypes.declarations[node]=literal->typeName;
+            if (literal->analyzedConstant) routineTypes.declarations[node] = literal->analyzedConstant->typeName;
+            else if(literal->analyzedPrimitiveConstant)routineTypes.declarations[node]=literal->typeName;
             else if(!literal->typeName.empty() && !legacyNullLiteral(literal))
                 routineTypes.declarations[node]=ExprHelper::declaredTypeInput(literal->typeName,currentDB,functionEngine,datumMetadata);
         } else if (const auto* call = dynamic_cast<const FunctionCallExpr*>(node)) {
@@ -1319,6 +1321,63 @@ std::string ExprHelper::analyzeExplicitResultCollation(
         select->selectList[0].expr.get());
 }
 
+namespace {
+
+// Length-prefixed text, delimited integers and presence bits keep SQL NULL,
+// an absent OID, an empty record and an empty array distinct. The key is
+// statement-local and independent of allocation addresses and rendered SQL.
+class ConstantIdentity {
+    std::string key_ = "typed-constant";
+    void number(int64_t n) { key_ += std::to_string(n); key_ += ':'; }
+    void text(const std::string& value) { number(value.size()); key_ += value; }
+    void oid(const std::optional<uint32_t>& value) { number(value ? int64_t(*value) : -1); }
+    void type(const DatumType& t) {
+        number(t.actualOid); number(t.codecOid); number(t.codecSize); number(t.effectiveTypeMod);
+        number(static_cast<int>(t.kind)); number(t.enumType); number(t.hasBinaryOutput);
+        text(t.qualifiedScalarName);
+        number(bool(t.arrayElement));
+        if (t.arrayElement) type(*t.arrayElement);
+        number(t.recordFields.size());
+        for (const auto& field : t.recordFields) type(field);
+        number(t.recordAttributes.size());
+        for (const auto& attribute : t.recordAttributes) {
+            text(attribute.name); number(attribute.typeMod);
+        }
+    }
+    void cells(const std::optional<std::vector<ExprValue>>& values) {
+        if (!values) { number(-1); return; }
+        number(values->size());
+        for (const auto& value : *values) datum(value);
+    }
+    void datum(const ExprValue& value) {
+        text(value.typeName); number(value.isNull); text(value.value);
+        text(value.collation); number(value.collationUsesSystemLocale);
+        oid(value.objectOid);
+        number(value.elementOids.size());
+        for (const auto& element : value.elementOids) oid(element);
+        cells(value.recordFields);
+        number(bool(value.compound));
+        if (!value.compound) return;
+        const auto& compound = *value.compound;
+        number(bool(compound.type));
+        if (compound.type) type(*compound.type);
+        cells(compound.arrayElements);
+        number(compound.dimensions.size());
+        for (const auto& dim : compound.dimensions) { number(dim.length); number(dim.lower); }
+        number(compound.storedRecordArrayText);
+        number(compound.arrayNullBitmap ? int(*compound.arrayNullBitmap) : -1);
+        number(compound.validatedArrayDomainOid);
+    }
+public:
+    static std::string of(const ExprValue& value) {
+        ConstantIdentity result;
+        result.datum(value);
+        return std::move(result.key_);
+    }
+};
+
+} // namespace
+
 std::string ExprHelper::scalarExpressionIdentity(
     const std::string& exprSql,
     const std::function<std::string(const ColumnRefExpr&)>& columnIdentity,
@@ -1346,6 +1405,9 @@ std::string ExprHelper::scalarExpressionIdentity(
     };
     std::function<std::string(const Expr*)> key = [&](const Expr* node) -> std::string {
         if (!node) return "absent";
+        if (const auto* literal = dynamic_cast<const LiteralExpr*>(node);
+            literal && literal->analyzedConstant && !literal->preparedSubquery)
+            return ConstantIdentity::of(*literal->analyzedConstant);
         if (preparedIdentity) {
             if (const auto prepared = preparedIdentity(node)) return *prepared;
         }
@@ -2107,7 +2169,7 @@ std::string ExprHelper::inferParsedInputType(
     // untyped literals also carry everything needed for this lookup.
     const auto* literal = dynamic_cast<const LiteralExpr*>(expression);
     if (dynamic_cast<const ColumnRefExpr*>(expression) || dynamic_cast<const ParameterExpr*>(expression) ||
-        (literal && literal->typeName.empty())) {
+        (literal && (literal->analyzedConstant || literal->typeName.empty()))) {
         const std::string type = protocolTypeName(inferAstResultType(expression, typeHints));
         return type.empty() ? "unknown" : type;
     }
