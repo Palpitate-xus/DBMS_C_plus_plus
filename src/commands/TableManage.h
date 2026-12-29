@@ -3100,7 +3100,7 @@ private:
     void backgroundWorkerLoop();
     void backgroundWalFlush();
     void backgroundBufferFlush();
-    void backgroundCheckpoint();
+    void backgroundCheckpoint(uint32_t intervalMs);
     void backgroundAutoVacuum();
     void backgroundArchiveWAL();
 

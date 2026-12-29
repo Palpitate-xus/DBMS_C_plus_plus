@@ -2,6 +2,7 @@
 
 #include "TableManage.h"
 #include "Config.h"
+#include <atomic>
 #include <filesystem>
 #include <iostream>
 #include <fstream>
@@ -58,12 +59,23 @@ int main() {
         // checkpointer's timing is load-sensitive (under heavy CPU contention the
         // worker thread can be starved), so poll with a generous ~20s backstop,
         // re-waking each iteration. Normally completes in well under a second.
+        // Change the interval while the worker checks it, including the
+        // part of each cycle where it no longer holds its wait mutex.
+        std::atomic<bool> stop{false};
+        std::thread settings([&] {
+            for (unsigned n = 0; !stop.load(); ++n) {
+                engine.setBackgroundIntervals(25, 150 + n % 50);
+                std::this_thread::yield();
+            }
+        });
         uint64_t lsn = 0;
         for (int attempt = 0; attempt < 200 && lsn == 0; ++attempt) {
             engine.wakeBackgroundWorker();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             lsn = readCheckpointLsn(cpPath);
         }
+        stop.store(true);
+        settings.join();
         std::cout << "[BACKGROUND] checkpoint LSN after wait=" << lsn << "\n";
         assert(lsn > 0);
 

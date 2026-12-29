@@ -4172,11 +4172,14 @@ void StorageEngine::backgroundWorkerLoop() {
         auto delay = std::chrono::milliseconds(backgroundLoopDelayMs_);
         backgroundCv_.wait_for(lock, delay, [this] { return backgroundStop_.load(); });
         if (backgroundStop_.load()) break;
+        // setBackgroundIntervals updates both values under this mutex.
+        // Use one snapshot for the cycle and release it before doing I/O.
+        const auto checkpointIntervalMs = backgroundCheckpointIntervalMs_;
         lock.unlock();
 
         backgroundWalFlush();
         backgroundBufferFlush();
-        backgroundCheckpoint();
+        backgroundCheckpoint(checkpointIntervalMs);
         backgroundAutoVacuum();
         backgroundArchiveWAL();
     }
@@ -4348,14 +4351,14 @@ void StorageEngine::backgroundBufferFlush() {
     }
 }
 
-void StorageEngine::backgroundCheckpoint() {
+void StorageEngine::backgroundCheckpoint(uint32_t intervalMs) {
     std::vector<std::string> dbs;
     {
         std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
         const auto now = std::chrono::steady_clock::now();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             now - lastBackgroundCheckpoint_).count();
-        if (elapsed < static_cast<int64_t>(backgroundCheckpointIntervalMs_)) return;
+        if (elapsed < static_cast<int64_t>(intervalMs)) return;
         lastBackgroundCheckpoint_ = now;
         dbs = getDatabaseNames();
     }
