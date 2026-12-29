@@ -1,7 +1,9 @@
 #include "commands/TableManage.h"
 #include "catalog/type_registry.h"
 #include "test_utils.h"
+#include "common/DbError.h"
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <vector>
 using namespace dbms;
@@ -20,9 +22,16 @@ static std::vector<Cell> cells(StorageEngine& owner,const std::string& db,const 
 int main() {
     TypeRegistry::instance().bootstrap();const auto database=testDbPath("array_column_input");
     struct Case {std::string type;size_t width;std::string input,state,expected;};
-    // ActualPG18.6 assignment results/errors frozen before the producer;
-    // primitive native API deliberately has coarser INVALID_VALUE for syntax
-    // and fixed BIT-length errors. SQL checks retain exact SQLSTATE separately.
+    // The storage API can report a DBStatus or a typed SQL error. Check
+    // SQLSTATE before mapping a thrown error back to its storage category.
+    auto apply = [](const std::string& expected, auto&& operation) {
+        try { return operation(); }
+        catch(const DbError& error) {
+            check(!expected.empty() && error.sqlState()==expected,
+                  "array assignment SQLSTATE "+error.sqlState()+" expected "+expected);
+            return error.sqlState()=="22001" ? DBStatus::STRING_DATA_RIGHT_TRUNCATION : DBStatus::INVALID_VALUE;
+        }
+    };
     const Case cases[]={
         {"character",4,"{\"abc \"}","","{\"abc \"}"},
         {"character",4,"{abc,x,NULL,\"\"}","","{\"abc \",\"x   \",NULL,\"    \"}"},
@@ -73,7 +82,7 @@ int main() {
     std::vector<std::pair<std::string,std::vector<Cell>>> cold;
     {
         StorageEngine owner;check(owner.createDatabase(database)==DBStatus::OK,"database create");
-        for(size_t i=0;i<45;++i)for(size_t operation=0;operation<3;++operation) {
+        for(size_t i=0;i<std::size(cases);++i)for(size_t operation=0;operation<3;++operation) {
             const auto& item=cases[i];const auto table="a_"+std::to_string(i)+"_"+std::to_string(operation);
             Column column;
             if(item.type=="character")column=makeStringColumn("v",true,item.width);
@@ -81,17 +90,17 @@ int main() {
             else if(item.type=="bit")column=makeBitColumn("v",true,item.width);
             else column=makeVarBitColumn("v",true,item.width);
             column.isArray=true;column.isVariableLength=true;
-            TableSchema schema;schema.len=1;schema.cols[0]=column;
+            TableSchema schema;schema.append(column);
             check(owner.createTable(database,table,schema)==DBStatus::OK,"create "+table);
             const auto persisted=owner.getTableSchema(database,table);
             check(persisted.cols[0].isArray && persisted.cols[0].dsize==item.width,"declared width "+table);
             StorageEngine::SqlRow input{{"v",item.input}};const auto before=input;
             DBStatus status;
-            if(operation==0)status=owner.insertRow(database,table,input);
+            if(operation==0)status=apply(item.state,[&]{return owner.insertRow(database,table,input);});
             else {
                 check(owner.insertRow(database,table,StorageEngine::SqlRow{{"v",std::nullopt}})==DBStatus::OK,"NULL seed "+table);
-                if(operation==1)status=owner.updateRows(database,table,input,{});
-                else status=owner.updateRows(database,table,{}, {},nullptr,[&](const auto&){return input;});
+                if(operation==1)status=apply(item.state,[&]{return owner.updateRows(database,table,input,{});});
+                else status=apply(item.state,[&]{return owner.updateRows(database,table,{}, {},nullptr,[&](const auto&,auto& output){output=input;return true;});});
             }
             const auto expectedStatus=item.state.empty()?DBStatus::OK:item.state=="22001"?DBStatus::STRING_DATA_RIGHT_TRUNCATION:DBStatus::INVALID_VALUE;
             check(status==expectedStatus,table+" status="+std::to_string(int(status))+" expected="+std::to_string(int(expectedStatus)));
@@ -104,10 +113,10 @@ int main() {
             cold.emplace_back(table,expected);
         }
         // A parent transaction retains ownership of an ordinary failed input.
-        TableSchema schema;schema.len=1;schema.cols[0]=makeStringColumn("v",true,4);schema.cols[0].isArray=true;schema.cols[0].isVariableLength=true;
+        TableSchema schema;schema.append(makeStringColumn("v",true,4));schema.cols[0].isArray=true;schema.cols[0].isVariableLength=true;
         check(owner.createTable(database,"parent",schema)==DBStatus::OK,"parent table");
         check(owner.beginTransaction(database)==DBStatus::OK,"parent begin");
-        check(owner.insertRow(database,"parent",StorageEngine::SqlRow{{"v","{abcde}"}})==DBStatus::STRING_DATA_RIGHT_TRUNCATION,"parent invalid width");
+        check(apply("22001",[&]{return owner.insertRow(database,"parent",StorageEngine::SqlRow{{"v","{abcde}"}});})==DBStatus::STRING_DATA_RIGHT_TRUNCATION,"parent invalid width");
         check(owner.inTransaction(),"failed input leaves parent active");
         check(cells(owner,database,"parent").empty(),"parent invalid input no row");
         check(owner.insertRow(database,"parent",StorageEngine::SqlRow{{"v","{abc}"}})==DBStatus::OK,"parent valid input");

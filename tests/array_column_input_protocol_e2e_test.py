@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Declared ARRAY-column input widths; original304 exact PG18.6 prefix retained."""
+"""Verify array column widths against PostgreSQL 18.6 wire responses."""
 from compat.numeric_type_review import Review
 from pathlib import Path
 import json

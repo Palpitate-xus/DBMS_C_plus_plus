@@ -62,10 +62,10 @@ int main(int argc, char** argv) {
         c.check("cold recovery",[]{return g_engine.recoverAllDatabases();});
         for (const auto& name : {std::string("legacy"), actualParent, child}) {
             c.check("cold existence "+name,[&]{return g_engine.tableExists(database,name);});
-            c.check("cold schema "+name,[&]{const auto s=g_engine.getTableSchema(database,name);return s.tablename==name && s.len==1;});
+            c.check("cold schema "+name,[&]{const auto s=g_engine.getTableSchema(database,name);return s.tablename==name && s.len()==1;});
             c.check("cold row "+name,[&]{return rows(name)==1;});
         }
-        c.check("cold FK identity",[&]{const auto s=g_engine.getTableSchema(database,child);return s.fkLen==1 && s.fks[0].refTable==actualParent;});
+        c.check("cold FK identity",[&]{const auto s=g_engine.getTableSchema(database,child);return s.fkLen()==1 && s.fks[0].refTable==actualParent;});
         c.check("cold list",[&]{const auto n=g_engine.getTableNames(database);return n.size()==3 && std::find(n.begin(),n.end(),actualParent)!=n.end();});
         return c.complete("QUALIFIED_RELATION_DATABASE_COLD_COMPLETE");
     }
@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
     c.check("rollback forks",[&]{return !g_engine.tableExists(database,transient) && !fs::exists(fs::path(database)/(transient+".dt"));});
     c.check("rename parent",[]{return g_engine.alterTableRenameTable(database,parent,renamed)==DBStatus::OK;});
     c.check("old name absent",[]{return !g_engine.tableExists(database,parent);});
-    c.check("renamed FK",[]{const auto s=g_engine.getTableSchema(database,child);return s.fkLen==1 && s.fks[0].refTable==renamed;});
+    c.check("renamed FK",[]{const auto s=g_engine.getTableSchema(database,child);return s.fkLen()==1 && s.fks[0].refTable==renamed;});
     c.check("renamed child violation",[]{return g_engine.insert(database,child,{{"n","42"}})==DBStatus::FOREIGN_KEY_VIOLATION;});
     c.check("backup",[]{return g_engine.physicalBackup(database,"r218_backup");});
     c.check("post-backup mutation",[]{return g_engine.insert(database,"legacy",{{"n","2"}})==DBStatus::OK;});
