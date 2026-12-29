@@ -7645,6 +7645,13 @@ bool QueryPlanner::mayUseIntegerPrimaryRangeAlternatives(StorageEngine& engine, 
     return hasDisjunction(hasDisjunction, select.whereClause.get());
 }
 
+struct SecondaryExtremum {
+    StoredIntegerField field;
+    bool descending;
+    std::vector<IntegerInterval> ranges;
+    StoredPredicates predicates;
+};
+
 struct SecondaryKeyPageSpec {
     size_t column, demand;
     bool descending;
@@ -7672,6 +7679,7 @@ class IntegerKeyReadOp final : public Operator {
     std::vector<int64_t> secondaryKeys_;
     std::vector<IntegerInterval> secondaryRanges_;
     std::optional<SecondaryKeyPageSpec> secondaryPage_;
+    std::vector<SecondaryExtremum> secondaryExtrema_;
     bool numericSecondary_ = false;
     size_t lookupKeys_ = 0;
     std::optional<OrderedPrimaryKeyReadPage> page_;
@@ -7680,7 +7688,55 @@ class IntegerKeyReadOp final : public Operator {
     bool attempted_ = false, fallbackOpen_ = false, usedPage_ = false, orderedIndex_ = false;
     int64_t lastRid_ = 0;
     std::vector<bool> lastNulls_;
-    bool readsSecondaryKeys() const { return !secondaryKeys_.empty() || !secondaryRanges_.empty(); }
+    bool readsSecondaryKeys() const {
+        return !secondaryKeys_.empty() || !secondaryRanges_.empty() || !secondaryExtrema_.empty();
+    }
+
+    // Each direction can have its own FILTER. Only publish the endpoints
+    // together if both probes observed the same snapshot. The reader checks
+    // visibility, key equality and the entire peer group before returning.
+    void readSecondaryExtrema() {
+        const auto fence = engine_->indexReadSnapshotFence(database_);
+        if (!fence) return;
+        OrderedPrimaryKeyReadPage result;
+        const auto budget = sortWorkMemBytes() / secondaryExtrema_.size();
+        size_t probes = 0;
+        for (const auto& endpoint : secondaryExtrema_) {
+            // Do not seek through half the table when a residual predicate
+            // rejects every group. Budget distinct keys, not rows: even a
+            // large first group may have its only match at the end.
+            constexpr size_t maxGroups = 8;
+            size_t visited = 0, groups = 0;
+            std::optional<int64_t> previous;
+            std::optional<size_t> first;
+            StorageEngine::IntegerSecondaryScan request{endpoint.ranges, 1, endpoint.descending, false,
+                [&](const HeapScanRow& row) -> std::optional<bool> {
+                    const auto key = endpoint.field.read(row.data);
+                    if (!key || (previous != key && ++groups > maxGroups)) return std::nullopt;
+                    previous = key;
+                    auto match = storedPredicatesMatch(endpoint.predicates, *engine_, database_, schema_,
+                                                       row.data, row.nulls);
+                    if (match && *match && !first) first = visited;
+                    ++visited;
+                    return match;
+                }};
+            // No decimal point probes: only signed trees can seek directly
+            // to both ends of an arbitrary interval.
+            auto rows = engine_->tryReadIntegerSecondaryKeys(database_, schema_.tablename, schema_,
+                keyColumn_, {}, budget, projectedColumns_, &request);
+            if (!rows || !request.numeric || visited != rows->size()) return;
+            if (first && (result.rows.empty() || result.rows.front().rid != (*rows)[*first].rid))
+                result.rows.push_back(std::move((*rows)[*first]));
+            result.indexEntries += rows->size();
+            result.heapRowsFetched += rows->size();
+            result.indexNodesVisited += request.nodesVisited;
+            probes += request.keysRead;
+        }
+        if (engine_->indexReadSnapshotFence(database_) != fence) return;
+        lookupKeys_ = probes;
+        numericSecondary_ = true;
+        page_ = std::move(result);
+    }
 public:
     IntegerKeyReadOp(StorageEngine* engine, std::string database, const TableSchema& schema,
             size_t keyColumn, size_t count, bool descending, IntegerPageBounds bounds, OpPtr fallback,
@@ -7698,6 +7754,13 @@ public:
         secondaryKeys_ = std::move(keys);
         secondaryRanges_ = std::move(ranges);
         secondaryPage_ = std::move(page);
+    }
+    IntegerKeyReadOp(StorageEngine* engine, std::string database, const TableSchema& schema,
+            size_t keyColumn, std::vector<SecondaryExtremum> extrema, OpPtr fallback,
+            const std::vector<bool>& projectedColumns)
+        : IntegerKeyReadOp(engine, std::move(database), schema, keyColumn, 0, false, {},
+                           std::move(fallback), projectedColumns) {
+        secondaryExtrema_ = std::move(extrema);
     }
     Operator* heapFallback() const { return fallback_.get(); }
     void setEstimate(std::optional<CostEstimate> estimate) { estimate_ = estimate; }
@@ -7725,7 +7788,9 @@ public:
                 bounds_.lower, bounds_.upper, bounds_.nullTests, completeRange_, bounds_.disjointRanges(), projectedColumns_);
         };
         const auto fence = bothExtrema_ ? engine_->indexReadSnapshotFence(database_) : std::nullopt;
-        if (readsSecondaryKeys()) {
+        if (!secondaryExtrema_.empty()) {
+            readSecondaryExtrema();
+        } else if (readsSecondaryKeys()) {
             StorageEngine::IntegerSecondaryScan request{secondaryRanges_,
                 secondaryPage_ ? secondaryPage_->demand : 0,
                 secondaryPage_ && secondaryPage_->descending, secondaryPage_ && secondaryPage_->truncated,
@@ -7837,6 +7902,8 @@ public:
         if (readsSecondaryKeys()) {
             attributes.emplace("lookupKeys", std::to_string(lookupKeys_));
             if (numericSecondary_) attributes.emplace("signedIndexRange", "true");
+            if (!secondaryExtrema_.empty())
+                attributes.emplace("extremaProbes", std::to_string(secondaryExtrema_.size()));
             if (secondaryPage_) {
                 attributes.emplace("orderedPrefixKeys", "1");
                 attributes.emplace("pageDemand", std::to_string(secondaryPage_->demand));
@@ -10375,6 +10442,42 @@ static std::optional<AggregatePrimaryRead> aggregatePrimaryRead(
     return read;
 }
 
+static std::unique_ptr<IntegerKeyReadOp> secondaryExtremaRead(StorageEngine& engine,
+        const std::string& database, const TableSchema& schema, const StoredPredicates& where,
+        const std::vector<StoredHeapAggregate>& aggregates, OpPtr& source) {
+    using Kind = StoredHeapAggregateKind;
+    if (aggregates.empty() || aggregates.size() > 2 || !storedIntegerOrNullTests(where)) return {};
+    std::vector<SecondaryExtremum> endpoints;
+    size_t key = 0;
+    for (const auto& target : aggregates) {
+        if ((target.kind != Kind::Minimum && target.kind != Kind::Maximum) || !target.input ||
+            !storedIntegerOrNullTests(target.filter)) return {};
+        const auto* field = std::get_if<StoredIntegerField>(&target.input->read);
+        if (!field || (!endpoints.empty() && key != target.input->ordinal)) return {};
+        key = target.input->ordinal;
+        if (storedPredicatesContradict(schema, where, target.filter)) return {};
+        // The bound aggregate includes its implicit IS NOT NULL. Intersect
+        // only constraints on the sorted column and recheck all predicates.
+        SecondaryExtremum endpoint{*field, target.kind == Kind::Maximum, {}, where};
+        endpoint.predicates.insert(endpoint.predicates.end(), target.filter.begin(), target.filter.end());
+        StorageEngine::IntegerPartitionFilter range{{storedIntegerLimits(field->width)}, false};
+        for (const auto& test : endpoint.predicates)
+            if (test.column == key && test.integer) range.intersect(storedNumericRange(test));
+        if (range.intervals.empty()) return {};
+        endpoint.ranges = std::move(range.intervals);
+        endpoints.push_back(std::move(endpoint));
+    }
+    if (primary_key_index::singleKeyColumn(schema) == key || schema.cols[key].generatedKind) return {};
+    const auto indexes = engine.getIndexMetadata(database, schema.tablename);
+    if (std::none_of(indexes.begin(), indexes.end(), [&](const auto& index) {
+            return index.name == schema.cols[key].dataName && !index.isExpression && index.whereCondition.empty();
+        })) return {};
+    std::vector<bool> projected(schema.len(), false);
+    projected[key] = true;
+    return std::make_unique<IntegerKeyReadOp>(&engine, database, schema, key, std::move(endpoints),
+                                              std::move(source), projected);
+}
+
 static std::unique_ptr<IntegerKeyReadOp> aggregateKeyRead(StorageEngine& engine,
         const std::string& database, const TableSchema& schema, const StoredPredicates& where,
         const std::vector<StoredHeapAggregate>& aggregates, OpPtr& source) {
@@ -11639,7 +11742,7 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
     }
     IntegerKeyReadOp* aggregateIndex = nullptr;
     if (aggregateScan && !sampled && !state->sourceContexts && !state->executionProvider &&
-        !sourceSchema.isTemporary && (select->whereClause || state->aggregates.front().call->filter)) {
+        !sourceSchema.isTemporary) {
         if (auto* existing = dynamic_cast<IntegerKeyReadOp*>(source.get())) {
             // A complete range is safe for direct reductions. A LIMIT page
             // or an extrema probe may intentionally omit qualifying rows.
@@ -11649,10 +11752,14 @@ OpPtr QueryPlanner::buildPreparedSelectPlan(StorageEngine* engine,
                         std::holds_alternative<StoredIntegerField>(aggregate.input->read));
                 }))
                 aggregateIndex = existing;
-        } else if (auto lookup = aggregateKeyRead(*engine, dbname, sourceSchema, aggregateWhere,
-                                                   storedAggregates, source)) {
-            aggregateIndex = lookup.get();
-            source = std::move(lookup);
+        } else {
+            auto lookup = secondaryExtremaRead(*engine, dbname, sourceSchema, aggregateWhere, storedAggregates, source);
+            if (!lookup && (select->whereClause || state->aggregates.front().call->filter))
+                lookup = aggregateKeyRead(*engine, dbname, sourceSchema, aggregateWhere, storedAggregates, source);
+            if (lookup) {
+                aggregateIndex = lookup.get();
+                source = std::move(lookup);
+            }
         }
     }
     OpPtr root = std::move(source);

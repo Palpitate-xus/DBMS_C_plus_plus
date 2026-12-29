@@ -47,6 +47,55 @@ def counts(wire):
     return [int(value) for value in entry[1:5]]
 
 
+EXTREMA = "SELECT min(batch) AS low,max(batch) AS high FROM batch_rows"
+ENDS = [("low", 23), ("high", 23)]
+
+
+def check_extrema(wire, reference):
+    for sql, result, fields, probes, fetched in (
+        (EXTREMA, ("-12", "19"), ENDS, 2, 16),
+        (EXTREMA + " WHERE batch IN (-8,1,10,12) AND qty=7", ("-8", "12"), ENDS, 2, 16),
+        (EXTREMA + " WHERE batch=10", ("10", "10"), ENDS, 2, 16),
+        (EXTREMA + " WHERE batch>99", (None, None), ENDS, 2, 0),
+        ("SELECT min(batch) FILTER (WHERE batch>=8) AS low, "
+         "max(batch) FILTER (WHERE batch<=-7) AS high FROM batch_rows", ("8", "-7"), ENDS, 2, 16),
+        ("SELECT min(batch) FILTER (WHERE batch>99) AS low, "
+         "max(batch) FILTER (WHERE batch<0) AS high FROM batch_rows", (None, "-1"), ENDS, 2, 8),
+        ("SELECT min(batch) AS low FROM batch_rows", ("-12",), [ENDS[0]], 1, 8),
+        ("SELECT max(batch) AS high FROM batch_rows WHERE batch<10", ("9",), [ENDS[1]], 1, 8),
+    ):
+        if not reference:
+            before = counts(wire)
+        wire.query(sql, rows=[result], fields=fields, tag="SELECT 1")
+        if not reference:
+            delta = [b-a for a, b in zip(before, counts(wire))]
+            assert delta == [0, 0, probes, fetched], (sql, delta)
+            plan = explain(wire, sql)
+            assert f"extremaProbes={probes}," in plan and f"heapRowsFetched={fetched}," in plan, plan
+            assert "usedSecondaryKeys=true" in plan and "signedIndexRange=true" in plan, plan
+
+    if wire.extended:
+        sql = EXTREMA + " WHERE batch BETWEEN $1 AND $2"
+        name = b"bounded_extrema"
+        wire.check(sql, wire.exchange(wire.parse(sql, name, (23, 23)) + wire.packet(b"S")), tag=None)
+        for low, high, expected in [(-50, 50, (-12, 19)), (2, 2, (2, 2)), (4, 3, (None, None)),
+                                    (None, 4, (None, None)), (-3, 11, (-3, 11))]:
+            def binary(n):
+                return None if n is None else struct.pack("!i", n)
+
+            frames = wire.exchange(wire.bind(name, [binary(low), binary(high)], input_formats=(1,), result_format=1)
+                                   + wire.describe_portal() + wire.execute() + wire.packet(b"S"))
+            assert wire.client.data_row_values(frames) == [[binary(n) for n in expected]], frames
+            assert frames[-2:] == [(b"C", b"SELECT 1\0"), (b"Z", b"I")], frames
+
+    # No endpoint can stand in for a complete input to COUNT.
+    mixed = "SELECT min(batch) AS low,count(batch) AS n FROM batch_rows"
+    wire.query(mixed, rows=[("-12", "256")], fields=[ENDS[0], ("n", 20)])
+    wire.query(EXTREMA + " WHERE batch IS NULL", rows=[(None, None)], fields=ENDS)
+    if not reference:
+        assert "extremaProbes=" not in explain(wire, mixed)
+
+
 def check(wire, peer, reference):
     wire.command("CREATE TABLE batch_rows(batch integer,qty integer,pad text,note text)", "CREATE TABLE")
     wire.command("INSERT INTO batch_rows SELECT (i-1)/8-12,1+(i-1)%8,repeat(md5(i::text),32),"
@@ -54,6 +103,8 @@ def check(wire, peer, reference):
     wire.command("INSERT INTO batch_rows VALUES(NULL,7,NULL,NULL),(NULL,8,NULL,NULL)", "INSERT 0 2")
     wire.command("CREATE INDEX batch_rows_key ON batch_rows(batch)", "CREATE INDEX")
     wire.check("CHECKPOINT", wire.client.simple_query(wire.sock, "CHECKPOINT"), tag="CHECKPOINT")
+
+    check_extrema(wire, reference)
 
     def rows(sql, expected, fetched, keys, fields=FIELDS, demand=None):
         if not reference:
@@ -142,6 +193,8 @@ def check(wire, peer, reference):
         assert "usedSecondaryKeys=false" in explain(wire, big)
         wire.command("RESET work_mem", "RESET")
         wire.command("BEGIN ISOLATION LEVEL SERIALIZABLE", "BEGIN", b"T")
+        wire.query(EXTREMA, rows=[("-12", "19")], fields=ENDS, ready=b"T")
+        assert "usedSecondaryKeys=false" in explain(wire, EXTREMA)
         wire.query(CHOSEN, rows=FIRST, fields=FIELDS, tag="SELECT 4", ready=b"T")
         assert "usedSecondaryKeys=false" in explain(wire, CHOSEN)
         wire.query(PAGE, rows=PAGE_FIRST, fields=FIELDS, tag="SELECT 2", ready=b"T")
@@ -172,6 +225,9 @@ def check(wire, peer, reference):
     wire.query(PAGE, rows=PAGE_FIRST, fields=FIELDS, tag="SELECT 2")
     if not reference:
         assert "IntegerSecondaryIndexKeys" not in explain(wire, PAGE)
+    wire.query(EXTREMA + " WHERE qty=8", rows=[("-12", "19")], fields=ENDS)
+    if not reference:
+        assert "extremaProbes=" not in explain(wire, EXTREMA + " WHERE qty=8")
     wire.command("DROP INDEX batch_rows_some", "DROP INDEX")
     wire.command("CREATE INDEX batch_rows_key ON batch_rows(batch)", "CREATE INDEX")
     rows(CHOSEN, FIRST, 16, 2)
@@ -179,18 +235,24 @@ def check(wire, peer, reference):
     update = "UPDATE batch_rows SET batch=99 WHERE batch=10 AND qty=8"
     wire.command("BEGIN", "BEGIN", b"T")
     wire.command(update, "UPDATE 1", b"T")
+    wire.query(EXTREMA, rows=[("-12", "99")], fields=ENDS, ready=b"T")
     wire.query(CHOSEN, rows=MOVED, fields=FIELDS, tag="SELECT 4", ready=b"T")
     wire.query(PAGE, rows=PAGE_MOVED, fields=FIELDS, tag="SELECT 2", ready=b"T")
     wire.command("ROLLBACK", "ROLLBACK")
     wire.command("BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN", b"T")
     wire.query(CHOSEN, rows=FIRST, fields=FIELDS, tag="SELECT 4", ready=b"T")
+    wire.query(EXTREMA, rows=[("-12", "19")], fields=ENDS, ready=b"T")
     peer.command(update, "UPDATE 1")
+    wire.query(EXTREMA, rows=[("-12", "19")], fields=ENDS, ready=b"T")
+    if not reference:
+        assert "usedSecondaryKeys=false" in explain(wire, EXTREMA)
     wire.query(CHOSEN, rows=FIRST, fields=FIELDS, tag="SELECT 4", ready=b"T")
     wire.query(PAGE, rows=PAGE_FIRST, fields=FIELDS, tag="SELECT 2", ready=b"T")
     if not reference:
         assert "usedSecondaryKeys=false" in explain(wire, CHOSEN)
         assert "usedSecondaryKeys=false" in explain(wire, PAGE)
     wire.command("COMMIT", "COMMIT")
+    wire.query(EXTREMA, rows=[("-12", "99")], fields=ENDS)
     rows(CHOSEN, MOVED, 15, 2)
     rows(PAGE, PAGE_MOVED, 23, 3, demand=4)
 
@@ -307,8 +369,12 @@ def changed_distribution(wire, reference):
 def recovery(wire, server):
     wire.command("BEGIN", "BEGIN", b"T")
     wire.command("UPDATE batch_rows SET batch=99 WHERE batch=3 AND qty=7", "UPDATE 1", b"T")
+    wire.command("UPDATE batch_rows SET batch=100 WHERE batch=4 AND qty=8", "UPDATE 1", b"T")
+    wire.query(EXTREMA, rows=[("-12", "100")], fields=ENDS, ready=b"T")
     runner.restart_ours_after_crash(server, wire.client)
     wire.sock = server["sock"]
+    wire.query(EXTREMA, rows=[("-12", "99")], fields=ENDS)
+    assert "extremaProbes=2," in explain(wire, EXTREMA)
     wire.query(CHOICE, rows=[("1",)], fields=[("n", 20)])
     wire.query(CHOSEN, rows=MOVED, fields=FIELDS, tag="SELECT 4")
     indexed(wire, CHOSEN, 15, 2)
@@ -342,6 +408,27 @@ def sparse_boundaries(wire, reference):
                  "(9223372036854775807,3,''),(-9223372036854775808,4,'')", "INSERT 0 4")
     wire.command("CREATE INDEX spaced_batches ON spaced(batch)", "CREATE INDEX")
     fields = [("batch", 20), ("qty", 23)]
+    sql = "SELECT min(batch) AS low,max(batch) AS high FROM spaced"
+    wide = [("low", 20), ("high", 20)]
+    wire.query(sql, rows=[("-9223372036854775808", "9223372036854775807")], fields=wide)
+    wire.query(sql + " WHERE qty<=2", rows=[("-2", "1300")], fields=wide)
+    if not reference:
+        assert "extremaProbes=2," in explain(wire, sql)
+    # The minimum is in the eighth or ninth distinct key group. Exceeding
+    # the probe budget must restart the complete scan, even if one endpoint
+    # of a pair was already found.
+    for qty in (1530, 1529):
+        low = f"SELECT min(batch) AS low FROM spaced WHERE qty={qty}"
+        pair = sql + f" WHERE qty={qty}"
+        wire.query(low, rows=[(str(-qty),)], fields=wide[:1])
+        wire.query(pair, rows=[(str(-qty), str(-qty))], fields=wide)
+        if not reference:
+            plan = explain(wire, low)
+            if qty == 1530:
+                assert "extremaProbes=1," in plan and "heapRowsFetched=8," in plan, plan
+            else:
+                assert "usedSecondaryKeys=false" in plan, plan
+            assert "usedSecondaryKeys=false" in explain(wire, pair)
     base = "SELECT batch,qty FROM spaced WHERE "
     for where, wanted, probes, demand in (
         ("batch>=1000 ORDER BY batch LIMIT 2", [("1000", "1"), ("1300", "2")], 2, 2),
@@ -370,6 +457,16 @@ def sparse_boundaries(wire, reference):
             plan = explain(wire, sql)
             assert "signedIndexRange=true" in plan and "heapRowsFetched=2," in plan, (sql, plan)
 
+    # Physical endpoints are hidden from this role. Both results must be
+    # computed from visible rows, even if the index is present.
+    wire.command("CREATE ROLE spaced_reader", "CREATE ROLE")
+    wire.command("GRANT SELECT ON spaced TO spaced_reader", "GRANT")
+    wire.command("ALTER TABLE spaced ENABLE ROW LEVEL SECURITY", "ALTER TABLE")
+    wire.command("CREATE POLICY visible_middle ON spaced FOR SELECT USING (qty=1)", "CREATE POLICY")
+    wire.command("SET ROLE spaced_reader", "SET")
+    wire.query("SELECT min(batch) AS low,max(batch) AS high FROM spaced", rows=[("-1", "1000")], fields=wide)
+    wire.command("RESET ROLE", "RESET")
+
 
 PEERS = ("SELECT batch,qty FROM peers WHERE batch BETWEEN -30000 AND 30000 AND qty>=245 "
          "ORDER BY batch DESC,qty DESC LIMIT 3")
@@ -387,11 +484,22 @@ def split_peer_group(wire, reference):
     wire.query(PEERS, rows=PEER_ROWS, fields=PEER_FIELDS, tag="SELECT 3")
     if not reference:
         indexed(wire, PEERS, 250, 1, 3)
+        # A peer group that exceeds work_mem cannot be accepted in part.
+        wire.command("SET work_mem='64kB'", "SET")
+        both = "SELECT min(batch) AS low,max(batch) AS high FROM peers"
+        wire.query(both, rows=[("-20000", "12345")], fields=[("low", 21), ("high", 21)])
+        assert "usedSecondaryKeys=false" in explain(wire, both)
+        wire.command("RESET work_mem", "RESET")
     wire.command("DELETE FROM peers WHERE batch=12345 AND qty BETWEEN 50 AND 149", "DELETE 100")
     wire.command("REINDEX INDEX peer_batches", "REINDEX")
     wire.query(PEERS, rows=PEER_ROWS, fields=PEER_FIELDS, tag="SELECT 3")
     if not reference:
         indexed(wire, PEERS, 150, 1, 3)
+    maximum = "SELECT max(batch) AS high FROM peers WHERE qty=248"
+    wire.query(maximum, rows=[("12345",)], fields=[("high", 21)])
+    if not reference:
+        plan = explain(wire, maximum)
+        assert "extremaProbes=1," in plan and "heapRowsFetched=150," in plan, plan
     ties = ("SELECT batch FROM peers WHERE batch>=0 ORDER BY batch "
             "FETCH FIRST 1 ROW WITH TIES")
     wire.query(ties, rows=[("12345",)] * 150, fields=[("batch", 21)], tag="SELECT 150")
