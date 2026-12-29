@@ -8,7 +8,6 @@
 #include <mutex>
 #include <optional>
 #include <set>
-#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -139,11 +138,9 @@ public:
     LockCheckpoint captureCheckpoint() const;
     void rollbackToCheckpoint(const LockCheckpoint& checkpoint);
 
-    // PREPARE TRANSACTION transfers the durable/advisory part of the lock
-    // ownership out of the backend thread. The local mutex token is released
-    // by the preparing thread, while the process lock remains held and is
-    // tagged with the prepared transaction ID. Completion may then release
-    // those locks from any backend thread without cross-thread mutex unlocks.
+    // PREPARE TRANSACTION transfers ownership from the backend thread
+    // to the prepared transaction ID. Keep the process lock until any
+    // backend completes that transaction.
     [[nodiscard]] bool suspendCurrentLocksForPrepared(uint64_t txnId);
     [[nodiscard]] bool restorePreparedLocks(
         uint64_t txnId, const std::string& dbname,
@@ -216,16 +213,15 @@ private:
     };
 
     struct LockState {
-        std::shared_mutex mtx;
-        int sharedCount = 0;
-        bool exclusive = false;
-        int intentSharedCount = 0;
-        int intentExclusiveCount = 0;
-        bool metadata = false;
+        // The registry mutex serializes conflict checks, grants, upgrades
+        // and releases. Keep ownership here while callers use the resource.
+        // Taking another blocking mutex here would require the same
+        // registry mutex in the reverse order on release.
+        bool exclusive = false;  // Row and page locks. Tables use holderModes.
         std::vector<std::thread::id> holders;  // threads currently holding this lock
         std::map<std::thread::id, LockMode> holderModes; // mode per holder
         // A thread may acquire the same logical table lock through nested
-        // executor paths. Keep one underlying mutex token per thread and
+        // executor paths. Keep one holder entry per thread and
         // balance nested calls with this count.
         struct TableDepth {
             size_t count = 0;

@@ -11,7 +11,6 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace dbms;
@@ -386,12 +385,12 @@ int main() {
     assert(upgradeDeadlockManager.getLockWaits().empty());
     std::cout << "[LOCK] shared row upgrade deadlock detection OK\n";
 
+    // Arm the watchdog in this standalone test process. A child of a
+    // multithreaded fork cannot safely create the worker threads below.
     // Both table and page SHARE owners must remain present while upgrading.
     // Their wait graph then has a real cycle: one victim releases its weak
     // lock and the other upgrades. Table recursion depth must remain intact.
-    const pid_t multiUpgradeChild = ::fork();
-    assert(multiUpgradeChild >= 0);
-    if (multiUpgradeChild == 0) {
+    {
         ::alarm(12);
         assert(std::filesystem::create_directory("multi_upgrade_db"));
         for (const bool page : {false, true}) {
@@ -461,19 +460,14 @@ int main() {
             assert(locks.getLockHolds().empty() && locks.getLockWaits().empty());
         }
         std::filesystem::remove_all("multi_upgrade_db");
-        ::_exit(0);
+        ::alarm(0);
     }
-    int multiUpgradeStatus = 0;
-    assert(::waitpid(multiUpgradeChild, &multiUpgradeStatus, 0) == multiUpgradeChild);
-    assert(WIFEXITED(multiUpgradeStatus) && WEXITSTATUS(multiUpgradeStatus) == 0);
     std::cout << "[LOCK] competing table and page upgrades OK\n";
 
     // Checkpoint restoration must not wait on a competing local SHARE while
-    // holding the row registry mutex. Use a child watchdog so a regression
+    // holding the row registry mutex. Use a watchdog so a regression
     // cannot hang the entire suite; no timing determines the expected result.
-    const pid_t checkpointChild = ::fork();
-    assert(checkpointChild >= 0);
-    if (checkpointChild == 0) {
+    {
         ::alarm(8);
         LockManager restoreManager;
         assert(restoreManager.rowLockExclusive("restore_exclusive_rows", 1));
@@ -517,11 +511,8 @@ int main() {
         assert(restored.rowLocks == exclusiveCheckpoint.rowLocks &&
                restored.rowModes == exclusiveCheckpoint.rowModes);
         restoreManager.rowUnlock("restore_exclusive_rows", 1);
-        ::_exit(0);
+        ::alarm(0);
     }
-    int checkpointStatus = 0;
-    assert(::waitpid(checkpointChild, &checkpointStatus, 0) == checkpointChild);
-    assert(WIFEXITED(checkpointStatus) && WEXITSTATUS(checkpointStatus) == 0);
     std::cout << "[LOCK] checkpoint promotion with competing SHARE OK\n";
 
     // Savepoint-style lock checkpoints retain pre-savepoint locks but release
@@ -607,6 +598,46 @@ int main() {
     assert(checkpointManager.pageLockExclusiveNoWait("checkpoint_db", "checkpoint_pages", 3));
     checkpointManager.pageUnlock("checkpoint_db", "checkpoint_pages", 3);
 
+    assert(checkpointManager.lockedTables().empty());
+    assert(checkpointManager.lockedRows("checkpoint_rows").empty());
+
+    // A shared holder releasing or suspending its locks cannot release a
+    // peer's ownership. A prepared transaction must still exclude writers
+    // after the last active reader leaves, until another backend finishes it.
+    {
+        LockManager locks;
+        const auto reader = [&] {
+            assert(locks.lockShared("shared_table"));
+            assert(locks.rowLockShared("shared_table", 42));
+            assert(locks.pageLockShared("checkpoint_db", "shared_table", 9));
+        };
+        const auto writerBlocked = [&] {
+            assert(!locks.lockTable("shared_table", LockManager::LockMode::Exclusive, true));
+            assert(!locks.rowLockExclusiveNoWait("shared_table", 42));
+            assert(!locks.pageLockExclusiveNoWait("checkpoint_db", "shared_table", 9));
+            assert(locks.getLockWaits().empty());
+        };
+        reader();
+        std::thread first([&] { reader(); locks.unlockAll(); writerBlocked(); });
+        first.join();
+        assert(locks.lockedTables().size() == 1);
+        assert(locks.lockedRows("shared_table") == std::vector<int64_t>{42});
+        std::thread second([&] {
+            reader();
+            assert(locks.suspendCurrentLocksForPrepared(1234));
+            locks.unlockAll();
+        });
+        second.join();
+        locks.unlockAll();
+        writerBlocked();
+        std::thread completion([&] { locks.releasePreparedLocks(1234); });
+        completion.join();
+        assert(locks.lockTable("shared_table", LockManager::LockMode::Exclusive, true));
+        assert(locks.rowLockExclusiveNoWait("shared_table", 42));
+        assert(locks.pageLockExclusiveNoWait("checkpoint_db", "shared_table", 9));
+        locks.unlockAll();
+        assert(locks.getLockHolds().empty());
+    }
     std::filesystem::remove_all("checkpoint_db");
     std::cout << "[LOCK] savepoint checkpoint releases post-savepoint tokens OK\n";
 

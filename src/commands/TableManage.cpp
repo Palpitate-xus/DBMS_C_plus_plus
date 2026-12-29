@@ -11185,8 +11185,9 @@ CommitLog* StorageEngine::getCommitLog(const std::string& dbname) const {
     const auto status = ensureDatabaseTransactionOwnership(dbname);
     if (status != DBStatus::OK)
         throw DbError(sqlstateForDBStatus(status), "could not acquire database transaction ownership");
-    // commitLogs_ is a mutable shared map; lock it (cacheMutex_ is recursive,
-    // so callers that already hold it are fine).
+    // Snapshot creation can start with cacheMutex_ held. Resolve this
+    // database-owned log before taking globalTxnMutex() in every reader.
+    // Only the active XIDs and visibility bounds require the latter lock.
     std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);
     auto it = commitLogs_.find(dbname);
     if (it != commitLogs_.end()) return it->second.get();
@@ -11317,6 +11318,7 @@ const StorageEngine::ReadView* StorageEngine::prepareRowScanView(
         // retains the dead tuple until VACUUM, so a sequential scan must not
         // expose a committed xmax merely because no explicit transaction is
         // active on this backend.
+        autocommitView.commitLog = getCommitLog(dbname);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         autocommitView.creatorTxnId = 0;
         autocommitView.lowLimitId = TxnIdGenerator::instance().maxCommittedTxId() + 1;
@@ -11324,7 +11326,6 @@ const StorageEngine::ReadView* StorageEngine::prepareRowScanView(
             ? autocommitView.lowLimitId : *activeTransactions().begin();
         autocommitView.activeTxnIds = activeTransactions();
         autocommitView.subTxnIds.clear();
-        autocommitView.commitLog = getCommitLog(dbname);
         rv = &autocommitView;
     }
     if (rv && rv->commandIdVisibility &&
@@ -12060,6 +12061,7 @@ bool StorageEngine::forEachRowPageRange(
         transactionContext().txnDB == dbname) {
         rv = &transactionContext().readView;
     } else if (!rv) {
+        autocommitView.commitLog = getCommitLog(dbname);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         autocommitView.creatorTxnId = 0;
         autocommitView.lowLimitId = TxnIdGenerator::instance().maxCommittedTxId() + 1;
@@ -12067,7 +12069,6 @@ bool StorageEngine::forEachRowPageRange(
             ? autocommitView.lowLimitId : *activeTransactions().begin();
         autocommitView.activeTxnIds = activeTransactions();
         autocommitView.subTxnIds.clear();
-        autocommitView.commitLog = getCommitLog(dbname);
         rv = &autocommitView;
     }
     const uint32_t pageCount = allocator->numPages();
@@ -12190,6 +12191,7 @@ bool StorageEngine::readVisibleRowByRid(const std::string& dbname, PageAllocator
         transactionContext().txnDB == dbname) {
         rv = &transactionContext().readView;
     } else if (!rv) {
+        autocommitView.commitLog = getCommitLog(dbname);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         autocommitView.creatorTxnId = 0;
         autocommitView.lowLimitId = TxnIdGenerator::instance().maxCommittedTxId() + 1;
@@ -12197,7 +12199,6 @@ bool StorageEngine::readVisibleRowByRid(const std::string& dbname, PageAllocator
             ? autocommitView.lowLimitId : *activeTransactions().begin();
         autocommitView.activeTxnIds = activeTransactions();
         autocommitView.subTxnIds.clear();
-        autocommitView.commitLog = getCommitLog(dbname);
         rv = &autocommitView;
     }
     if (visible && rv) {
@@ -12229,6 +12230,7 @@ bool StorageEngine::readCurrentRowByRid(
         transactionContext().txnDB == dbname) {
         view = &transactionContext().readView;
     } else {
+        autocommitView.commitLog = getCommitLog(dbname);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         autocommitView.creatorTxnId = 0;
         autocommitView.lowLimitId =
@@ -12236,7 +12238,6 @@ bool StorageEngine::readCurrentRowByRid(
         autocommitView.upLimitId = activeTransactions().empty()
             ? autocommitView.lowLimitId : *activeTransactions().begin();
         autocommitView.activeTxnIds = activeTransactions();
-        autocommitView.commitLog = getCommitLog(dbname);
         view = &autocommitView;
     }
 
@@ -22216,6 +22217,7 @@ DBStatus StorageEngine::writeBrinIndex(
         transactionContext().txnDB == dbname) {
         indexReadView = &transactionContext().readView;
     } else {
+        autocommitView.commitLog = getCommitLog(dbname);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         autocommitView.creatorTxnId = 0;
         autocommitView.lowLimitId =
@@ -22224,7 +22226,6 @@ DBStatus StorageEngine::writeBrinIndex(
             ? autocommitView.lowLimitId : *activeTransactions().begin();
         autocommitView.activeTxnIds = activeTransactions();
         autocommitView.subTxnIds.clear();
-        autocommitView.commitLog = getCommitLog(dbname);
         indexReadView = &autocommitView;
     }
 
@@ -49623,6 +49624,7 @@ std::vector<std::string> StorageEngine::query(
         transactionContext().txnDB == dbname) {
         queryView = &transactionContext().readView;
     } else {
+        autocommitView.commitLog = getCommitLog(dbname);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         autocommitView.creatorTxnId = 0;
         autocommitView.lowLimitId = TxnIdGenerator::instance().maxCommittedTxId() + 1;
@@ -49630,7 +49632,6 @@ std::vector<std::string> StorageEngine::query(
             ? autocommitView.lowLimitId : *activeTransactions().begin();
         autocommitView.activeTxnIds = activeTransactions();
         autocommitView.subTxnIds.clear();
-        autocommitView.commitLog = getCommitLog(dbname);
         queryView = &autocommitView;
     }
     // The final RID fetch must use the same visibility rule as the scan.
@@ -63937,6 +63938,7 @@ void StorageEngine::refreshReadView() const {
 
 void StorageEngine::fillCurrentReadView(ReadView& view) const {
     const auto& context = transactionContext();
+    view.commitLog = context.databaseOwnershipDeferred ? nullptr : getCommitLog(context.txnDB);
     std::lock_guard<std::mutex> lock(globalTxnMutex());
     view.creatorTxnId = context.currentTxnId;
     view.upLimitId = activeTransactions().empty() ? context.currentTxnId : *activeTransactions().begin();
@@ -63945,7 +63947,6 @@ void StorageEngine::fillCurrentReadView(ReadView& view) const {
     view.activeTxnIds.erase(context.currentTxnId);
     view.subTxnIds.clear();
     view.subTxnIds.insert(context.txnSubTxnIds.begin(), context.txnSubTxnIds.end());
-    view.commitLog = context.databaseOwnershipDeferred ? nullptr : getCommitLog(context.txnDB);
 }
 
 StorageEngine::ReadView StorageEngine::foreignKeyReadView() const {
@@ -67156,6 +67157,7 @@ size_t StorageEngine::vacuumFull(const std::string& dbname,
 
     ReadView readView;
     {
+        readView.commitLog = getCommitLog(dbname);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         readView.creatorTxnId = 0;
         readView.lowLimitId = TxnIdGenerator::instance().maxCommittedTxId() + 1;
@@ -67163,7 +67165,6 @@ size_t StorageEngine::vacuumFull(const std::string& dbname,
             ? readView.lowLimitId : *activeTransactions().begin();
         readView.activeTxnIds = activeTransactions();
         readView.subTxnIds.clear();
-        readView.commitLog = getCommitLog(dbname);
     }
     if (hasToast && !readView.commitLog) return 0;
     std::set<uint64_t> toastReferences;
@@ -69204,6 +69205,7 @@ DBStatus StorageEngine::beginTransaction(const std::string& dbname, bool ddlSnap
     // level therefore starts with a valid snapshot; the two read-committed
     // modes refresh it at subsequent SQL command boundaries.
     {
+        transactionContext().readView.commitLog = deferOwnership ? nullptr : getCommitLog(dbname);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         transactionContext().readView.creatorTxnId = transactionContext().currentTxnId;
         transactionContext().readView.upLimitId = activeTransactions().empty() ? transactionContext().currentTxnId : *activeTransactions().begin();
@@ -69212,7 +69214,6 @@ DBStatus StorageEngine::beginTransaction(const std::string& dbname, bool ddlSnap
         transactionContext().readView.activeTxnIds.erase(transactionContext().currentTxnId);
         transactionContext().readView.subTxnIds.clear();
         transactionContext().readView.subTxnIds.insert(transactionContext().txnSubTxnIds.begin(), transactionContext().txnSubTxnIds.end());
-        transactionContext().readView.commitLog = deferOwnership ? nullptr : getCommitLog(dbname);
     }
 
     // Capture catalog snapshot for consistent catalog view within transaction
@@ -69701,6 +69702,8 @@ DBStatus StorageEngine::commitTransaction() {
         const IsolationLevel savedIsolation =
             committingContext.txnIsolationLevel;
         {
+            committingContext.readView.commitLog =
+                getCommitLog(committingContext.txnDB);
             std::lock_guard<std::mutex> lock(globalTxnMutex());
             committingContext.readView.creatorTxnId =
                 committingContext.currentTxnId;
@@ -69714,8 +69717,6 @@ DBStatus StorageEngine::commitTransaction() {
             committingContext.readView.activeTxnIds.erase(
                 committingContext.currentTxnId);
             committingContext.readView.subTxnIds.clear();
-            committingContext.readView.commitLog =
-                getCommitLog(committingContext.txnDB);
         }
         // The maintenance scan is an implementation detail, not a new user
         // predicate read that participates in SSI conflict detection.
@@ -71191,6 +71192,7 @@ DBStatus StorageEngine::rollbackTransaction() {
     const IsolationLevel savedRollbackIsolation =
         rollbackContext.txnIsolationLevel;
     {
+        rollbackContext.readView.commitLog = getCommitLog(rollbackDb);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         rollbackContext.readView.creatorTxnId = 0;
         rollbackContext.readView.lowLimitId =
@@ -71200,7 +71202,6 @@ DBStatus StorageEngine::rollbackTransaction() {
             : *activeTransactions().begin();
         rollbackContext.readView.activeTxnIds = activeTransactions();
         rollbackContext.readView.subTxnIds.clear();
-        rollbackContext.readView.commitLog = getCommitLog(rollbackDb);
     }
     rollbackContext.txnIsolationLevel = IsolationLevel::READ_COMMITTED;
     bool specializedUndoOk = specializedLocksOk;
@@ -72317,6 +72318,7 @@ DBStatus StorageEngine::commitPreparedRecord(const std::filesystem::path& pfile,
     completionContext.inTransaction = true;
     completionContext.txnIsolationLevel = IsolationLevel::READ_COMMITTED;
     {
+        completionContext.readView.commitLog = getCommitLog(savedDB);
         std::lock_guard<std::mutex> lock(globalTxnMutex());
         completionContext.readView.creatorTxnId = savedTxnId;
         completionContext.readView.lowLimitId =
@@ -72327,7 +72329,6 @@ DBStatus StorageEngine::commitPreparedRecord(const std::filesystem::path& pfile,
         completionContext.readView.activeTxnIds = activeTransactions();
         completionContext.readView.activeTxnIds.erase(savedTxnId);
         completionContext.readView.subTxnIds.clear();
-        completionContext.readView.commitLog = getCommitLog(savedDB);
     }
     bool specializedIndexesOk = true;
     for (const auto& tableName : specializedTables) {
