@@ -407,7 +407,9 @@ public:
         if(common_type_detail::canonical(sourceType)=="unknown" && inferMetadataInput(input.get(),targetType))return;
         if (!forceBase && common_type_detail::canonical(sourceType) == targetType) return;
         auto cast = std::make_unique<CastExpr>();
-        cast->typeName = targetType;
+        // Reference comparisons resolve to the built-in OID operator. A
+        // user type named oid cannot change that already selected signature.
+        cast->typeName = targetType == "oid" ? "pg_catalog.oid" : targetType;
         cast->typeMods = typeMods;
         cast->implicit = true;
         cast->sourceBegin = input->sourceBegin; cast->sourceEnd = input->sourceEnd;

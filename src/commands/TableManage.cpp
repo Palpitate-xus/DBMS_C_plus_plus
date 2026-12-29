@@ -51700,6 +51700,12 @@ decltype(auto) StorageEngine::withQueryBindingMetadata(const std::string& dbname
             }
             // Result lookup already reports 42883 for an absent function.
             auto type = evaluator.scalarFunctionResultType(function, const_cast<StorageEngine*>(this));
+            // Keep the evaluator's canonical result name for protocol hints.
+            // Only the selected built-in returns the catalog regtype even
+            // when a user declaration named regtype precedes pg_catalog.
+            if (type == "regtype" && evaluator.scalarFunctionIdentity(
+                    function, const_cast<StorageEngine*>(this)).rfind("builtin", 0) == 0)
+                return std::string("pg_catalog.regtype");
             // Builtin metadata can depend on already-bound argument types.
             // Infer from the actual AST, never execute a routine or inspect
             // a row value to choose its return descriptor.

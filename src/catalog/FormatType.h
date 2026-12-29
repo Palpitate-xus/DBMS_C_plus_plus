@@ -88,6 +88,37 @@ inline std::string catalogName(const PgTypeRow& type, std::optional<int32_t> typ
     return result;
 }
 
+// Both regtype and format_type use the raw catalog name to test visibility.
+// Grammar aliases have already been handled by sqlBuiltinName.
+inline std::string visibleName(const PgTypeRow& type, std::optional<int32_t> typmod,
+                               const std::vector<PgNamespaceRow>& spaces,
+                               const std::vector<PgTypeRow>& types,
+                               const std::vector<std::string>& path, const Session* session) {
+    const auto space = std::find_if(spaces.begin(), spaces.end(),
+        [&](const auto& row) { return row.oid == type.typnamespace; });
+    if (space == spaces.end()) throw DbError("XX001", "type has no catalog namespace");
+    bool visible = false;
+    for (const auto& schema : path) {
+        const auto entry = std::find_if(spaces.begin(), spaces.end(),
+            [&](const auto& row) { return row.nspname == schema; });
+        if (entry == spaces.end()) continue;
+        if (entry->oid == space->oid) {
+            visible = true;
+            break;
+        }
+        if (std::any_of(types.begin(), types.end(), [&](const auto& row) {
+                return row.typnamespace == entry->oid && row.typname == type.typname;
+            })) break;
+    }
+    std::string result;
+    if (!visible) {
+        const auto schema = session && space->nspname == sessionTempSchemaName(*session)
+            ? std::string("pg_temp") : space->nspname;
+        result = SQLParser::quoteIdentifier(schema) + ".";
+    }
+    return result + catalogName(type, typmod);
+}
+
 inline std::string format(StorageEngine& engine, const std::string& database,
                           Oid oid, std::optional<int32_t> typmod, const Session* session) {
     if (!oid) return "-";
@@ -136,29 +167,7 @@ inline std::string format(StorageEngine& engine, const std::string& database,
             return *builtin + (array ? "[]" : "");
     }
 
-    const auto space = std::find_if(spaces.begin(), spaces.end(),
-        [&](const auto& row) { return row.oid == type->typnamespace; });
-    if (space == spaces.end()) throw DbError("XX001", "type has no catalog namespace");
-    bool visible = false;
-    for (const auto& schema : path) {
-        const auto entry = std::find_if(spaces.begin(), spaces.end(),
-            [&](const auto& row) { return row.nspname == schema; });
-        if (entry == spaces.end()) continue;
-        if (entry->oid == space->oid) {
-            visible = true;
-            break;
-        }
-        if (std::any_of(types.begin(), types.end(), [&](const auto& row) {
-                return row.typnamespace == entry->oid && row.typname == type->typname;
-            })) break;
-    }
-    std::string result;
-    if (!visible) {
-        const auto schema = session && space->nspname == sessionTempSchemaName(*session)
-            ? std::string("pg_temp") : space->nspname;
-        result = SQLParser::quoteIdentifier(schema) + ".";
-    }
-    result += catalogName(*type, typmod);
+    auto result = visibleName(*type, typmod, spaces, types, path, session);
     if (array) result += "[]";
     return result;
 }

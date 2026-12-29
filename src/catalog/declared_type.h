@@ -49,7 +49,7 @@ inline const char* declaredTypeKeyword(const std::string& spelling) {
         {"character","bpchar"},{"char","bpchar"},{"character varying","varchar"},
         {"varchar","varchar"},{"bit","bit"},{"bit varying","varbit"},
         {"numeric","numeric"},{"decimal","numeric"},{"dec","numeric"},
-        {"time","time"},{"timestamp","timestamp"},{"interval","interval"}
+        {"time","time"},{"timestamp","timestamp"},{"interval","interval"},{"json","json"}
     };
     const auto lower = SQLParser::toLower(spelling);
     for (const auto& alias : syntaxAliases)

@@ -10038,8 +10038,10 @@ ExprValue ExprEvaluator::evalFunctionCall(const FunctionCallExpr* e, const RowCo
             oid = call->commonResultMetadata->actualOid;
         if (!oid) {
             const auto type = arrayExpressionType(argument,ctx,currentDB_,this,true,owner);
-            oid = resolveDeclaredTypeName(type == "pg_lsn" ? "pg_catalog.pg_lsn" : type,
-                                          &catalog,currentSession()).typeOid;
+            // The analyzer has already qualified user declarations and
+            // canonicalized built-ins. Do not re-resolve the latter by name.
+            oid = mapBuiltinTypeNameToOid(type);
+            if (!oid) oid = resolveDeclaredTypeName(type, &catalog, currentSession()).typeOid;
         }
         // Non-strict does not mean unevaluated: preserve argument effects and
         // errors, including for a NULL result or an otherwise unused datum.

@@ -1,6 +1,7 @@
 #pragma once
 #include "catalog/CatalogService.h"
 #include "catalog/declared_type.h"
+#include "catalog/FormatType.h"
 #include "commands/TableManage.h"
 #include "expression/common_type.h"
 #include "expression/regtype_cast.h"
@@ -56,23 +57,11 @@ inline std::string outputImpl(Oid oid,const CatalogManager::MetadataSnapshot& ca
         const auto element=std::find_if(catalog.types.begin(),catalog.types.end(),[&](const auto& row){return row.oid==found->typelem;});
         if(element!=catalog.types.end() && element->typarray==oid)return outputImpl(element->oid,catalog,session,visiting)+"[]";
     }
-    if(found->typnamespace==11) {
-        static const std::map<std::string,std::string> aliases={
-            {"bool","boolean"},{"int2","smallint"},{"int4","integer"},{"int8","bigint"},
-            {"float4","real"},{"float8","double precision"},{"bpchar","character"},
-            {"varchar","character varying"},{"varbit","bit varying"},
-            {"timestamptz","timestamp with time zone"},{"timetz","time with time zone"},{"char","\"char\""}
-        };
-        if(const auto alias=aliases.find(found->typname);alias!=aliases.end())return alias->second;
-        return found->typname;
+    if (found->typnamespace == 11) {
+        if (auto sqlName = type_display::sqlBuiltinName(oid, std::nullopt)) return *sqlName;
     }
-    // Lookup always quotes the exact catalog spelling; display only quotes
-    // when SQL requires it. Never feed the rendered alias back into visibility.
-    const auto lookup=quoted(found->typname);
-    const auto name=SQLParser::quoteIdentifier(found->typname);
-    try {if(resolveDeclaredTypeName(lookup,&catalog,session).typeOid==oid)return name;}catch(const DbError&) {}
-    for(const auto& space:catalog.namespaces)if(space.oid==found->typnamespace)return SQLParser::quoteIdentifier(space.nspname)+"."+name;
-    throw DbError("XX001","type reference has no namespace metadata");
+    return type_display::visibleName(*found, std::nullopt, catalog.namespaces, catalog.types,
+                                     effectiveRelationSearchPath(session), session);
 }
 inline std::string output(Oid oid,const CatalogManager::MetadataSnapshot& catalog,const Session* session) {
     std::set<Oid> visiting;return outputImpl(oid,catalog,session,visiting);
