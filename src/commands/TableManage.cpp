@@ -24776,6 +24776,7 @@ bool StorageEngine::writeToast(const std::string& dbname, const std::string& tab
     uint8_t flags = 0;
     const std::string storedData = compressToastPayload(data, flags);
     const uint64_t originalSize = static_cast<uint64_t>(data.size());
+    const auto toastTable = tablename + ".toast";
     size_t offset = 0;
     uint32_t seq = 0;
     const size_t chunkSize = TOAST_CHUNK_SIZE;
@@ -24801,56 +24802,40 @@ bool StorageEngine::writeToast(const std::string& dbname, const std::string& tab
             searchHint >= firstPage && searchHint < numPages ? searchHint : firstPage;
         uint32_t insertedPage = firstPage;
         bool retryEarlierPages = false;
-        uint16_t slotId = 0;
+        const auto insertChunk = [&](PageWrapper& page, uint32_t pid) {
+            uint16_t slotId = 0;
+            if (!pa->editPinnedPage(pid, [&] {
+                    return page.insert(row.data(), row.size(), slotId);
+                })) return false;
+            if (idx->insert(toastIndexKey(toastId, seq), encodeRid(pid, slotId)))
+                return true;
+            // An unindexed chunk must not survive a retry on another page.
+            pa->editPinnedPage(pid, [&] { return page.remove(slotId); });
+            return false;
+        };
         for (uint32_t pid = searchStart; pid < numPages && !inserted; ++pid) {
-            if (!lockManager_.pageLockExclusive(dbname, tablename + ".toast", pid)) return false;
+            if (!lockManager_.pageLockExclusive(dbname, toastTable, pid)) return false;
+            HeapPageGuard guard{lockManager_, *pa, dbname, toastTable, pid};
             char* buf = pa->fetchPage(pid);
-            if (!buf) {
-                lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
-                return false;
-            }
+            if (!buf) return false;
+            guard.pinned = true;
             PageWrapper page(buf, pa->pageSize(), DATA_FILE_FORMAT_VERSION);
             if (page.canFit(row.size())) {
-                if (page.insert(row.data(), row.size(), slotId)) {
-                    pa->markDirty(pid);
-                    int64_t rid = encodeRid(pid, slotId);
-                    inserted = idx->insert(toastIndexKey(toastId, seq), rid);
-                    if (!inserted) {
-                        // The chunk is unreachable without its index entry.
-                        // Remove it before trying another page so a failed
-                        // index write cannot leak an orphan tuple.
-                        page.remove(slotId);
-                        pa->markDirty(pid);
-                    }
-                }
+                inserted = insertChunk(page, pid);
                 if (inserted) insertedPage = pid;
                 else retryEarlierPages = true;
             }
-            pa->unpinPage(pid);
-            lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
         }
         if (!inserted) {
-            uint32_t pid = pa->allocPage();
-            if (pid == 0) return false;
-            if (!lockManager_.pageLockExclusive(dbname, tablename + ".toast", pid)) return false;
+            const uint32_t pid = pa->allocPage();
+            if (!pid || !lockManager_.pageLockExclusive(dbname, toastTable, pid)) return false;
+            HeapPageGuard guard{lockManager_, *pa, dbname, toastTable, pid};
             char* buf = pa->fetchPage(pid);
-            if (!buf) {
-                lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
-                return false;
-            }
+            if (!buf) return false;
+            guard.pinned = true;
             PageWrapper page(buf, pa->pageSize(), DATA_FILE_FORMAT_VERSION);
-            if (page.insert(row.data(), row.size(), slotId)) {
-                pa->markDirty(pid);
-                int64_t rid = encodeRid(pid, slotId);
-                inserted = idx->insert(toastIndexKey(toastId, seq), rid);
-                if (inserted) insertedPage = pid;
-                if (!inserted) {
-                    page.remove(slotId);
-                    pa->markDirty(pid);
-                }
-            }
-            pa->unpinPage(pid);
-            lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
+            inserted = insertChunk(page, pid);
+            if (inserted) insertedPage = pid;
         }
 
         if (!inserted) return false;
@@ -25008,6 +24993,7 @@ void StorageEngine::deleteToast(const std::string& dbname, const std::string& ta
     BPTree* idx = getToastIndex(dbname, tablename);
     if (!pa || !idx) return;
 
+    const auto toastTable = tablename + ".toast";
     for (uint32_t seq = 0;; ++seq) {
         std::string key = toastIndexKey(toastId, seq);
         int64_t rid = -1;
@@ -25016,15 +25002,14 @@ void StorageEngine::deleteToast(const std::string& dbname, const std::string& ta
         uint32_t pid = 0;
         uint16_t slotId = 0;
         decodeRid(rid, pid, slotId);
-        if (!lockManager_.pageLockExclusive(dbname, tablename + ".toast", pid)) return;
+        if (!lockManager_.pageLockExclusive(dbname, toastTable, pid)) return;
+        HeapPageGuard guard{lockManager_, *pa, dbname, toastTable, pid};
         char* buf = pa->fetchPage(pid);
         if (buf) {
+            guard.pinned = true;
             PageWrapper page(buf, pa->pageSize(), DATA_FILE_FORMAT_VERSION);
-            page.remove(slotId);
-            pa->markDirty(pid);
+            pa->editPinnedPage(pid, [&] { return page.remove(slotId); });
         }
-        pa->unpinPage(pid);
-        lockManager_.pageUnlock(dbname, tablename + ".toast", pid);
     }
 }
 
@@ -66771,17 +66756,15 @@ size_t StorageEngine::vacuumToastLocked(const std::string& dbname,
             }
             if (!sameChunk || storedId != chunk.toastId ||
                 storedSequence != chunk.sequence ||
-                !page.remove(chunk.slotId)) {
+                !toastPages->editPinnedPage(chunk.pageId, [&] { return page.remove(chunk.slotId); })) {
                 toastPages->unpinPage(chunk.pageId);
                 lockManager_.pageUnlock(
                     dbname, tablename + ".toast", chunk.pageId);
                 removedObject = false;
                 break;
             }
-            toastPages->markDirty(chunk.pageId);
             if (!toastIndex->removeMulti(chunk.key, chunk.rid)) {
-                page.restore(chunk.slotId);
-                toastPages->markDirty(chunk.pageId);
+                toastPages->editPinnedPage(chunk.pageId, [&] { return page.restore(chunk.slotId); });
                 toastPages->unpinPage(chunk.pageId);
                 lockManager_.pageUnlock(
                     dbname, tablename + ".toast", chunk.pageId);
@@ -69741,10 +69724,9 @@ DBStatus StorageEngine::commitTransaction() {
     // Main heap pages have WAL full-page images and can be written after the
     // COMMIT record. TOAST heap pages do not: once the main tuple containing
     // __TOAST__<id> becomes visible, every referenced chunk must already be
-    // durable. The table IX tokens acquired above prevent a writer from
-    // changing these buffers while PageAllocator copies them. Flush only the
-    // relations touched by this transaction instead of publishing unrelated
-    // databases-wide heap state.
+    // durable. Concurrent IX holders may still write other chunks in the
+    // same frame. PageAllocator::editPinnedPage excludes those edits while
+    // flush copies the touched relation, including any pinned frames.
     bool toastHeapWritebackOk = true;
     {
         std::lock_guard<std::recursive_mutex> cacheLock(cacheMutex_);

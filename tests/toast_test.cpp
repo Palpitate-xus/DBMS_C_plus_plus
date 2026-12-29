@@ -9,6 +9,7 @@
 #include "PageAllocator.h"
 #include "PageWrapper.h"
 #include "ExecutionPlan.h"
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <csignal>
@@ -111,6 +112,17 @@ int main(int argc, char** argv) {
     std::filesystem::remove_all(crashDb + ".txn_backup");
     std::cout << "[TOAST] committed value survives kill -9 OK\n";
 
+    constexpr int workerCount = 12;
+    std::vector<std::string> committedRows;
+    for (int worker = 0; worker < workerCount; ++worker)
+        committedRows.push_back(makeIncompressiblePayload(10000, 0x45ab1300u + worker) + " ");
+    const auto checkConcurrentRows = [&](StorageEngine& engine) {
+        auto rows = engine.query(dbname, "tc", {}, {"payload"});
+        auto expected = committedRows;
+        std::sort(rows.begin(), rows.end());
+        std::sort(expected.begin(), expected.end());
+        assert(rows == expected);
+    };
     {
         StorageEngine engine;
         assert(engine.createDatabase(dbname) == DBStatus::OK);
@@ -229,16 +241,13 @@ int main(int argc, char** argv) {
         concurrent.append(makeVarCharColumn("payload", false, 12000, false));
         assert(engine.createTable(dbname, concurrent) == DBStatus::OK);
 
-        constexpr int workerCount = 12;
         std::atomic<int> ready{0};
         std::atomic<bool> start{false};
         std::atomic<bool> failed{false};
         std::vector<std::thread> workers;
         for (int worker = 0; worker < workerCount; ++worker) {
             workers.emplace_back([&, worker] {
-                std::string payload(10000, '\0');
-                for (size_t i = 0; i < payload.size(); ++i)
-                    payload[i] = static_cast<char>('!' + ((i * 17 + worker * 29) % 90));
+                const auto payload = committedRows[worker].substr(0, 10000);
                 ready.fetch_add(1, std::memory_order_release);
                 while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
                 const DBStatus insertStatus =
@@ -261,7 +270,7 @@ int main(int argc, char** argv) {
             }
         }
         assert(!failed.load(std::memory_order_acquire));
-        assert(engine.query(dbname, "tc", {}, {"payload"}).size() == workerCount);
+        checkConcurrentRows(engine);
         std::cout << "[TOAST] concurrent ID allocation unique OK\n";
 
         // De-TOASTing is an executor-only operation.  Two values can exceed
@@ -607,6 +616,7 @@ int main(int argc, char** argv) {
 
     {
         StorageEngine engine;
+        checkConcurrentRows(engine);
         assert(engine.query(dbname, "corrupt_gap", {}, {"payload"}).empty());
         assert(engine.query(dbname, "corrupt_size", {}, {"payload"}).empty());
         // The streaming scan opens a cursor before fetching external data.

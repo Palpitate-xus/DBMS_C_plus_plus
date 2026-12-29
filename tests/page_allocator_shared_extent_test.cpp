@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <thread>
 
 static void testFailedOwner() {
     using namespace dbms;
@@ -39,7 +40,42 @@ static void testFailedOwner() {
     assert(!std::filesystem::exists(path.string() + ".extent_pending"));
 }
 
+// A cached page is still accessible while another backend grows the
+// relation. fetchPage checks the extent without taking the allocation lock.
+static void testReaderDuringGrowth() {
+    using namespace dbms;
+    const std::filesystem::path path = "allocator_concurrent_growth.dt";
+    {
+        PageAllocator pages(path.string(), 32);
+        assert(pages.open() && pages.allocPage() == 1);
+        std::atomic<bool> started{false}, done{false};
+        std::thread reader([&] {
+            started = true;
+            do {
+                assert(pages.fetchPage(1));
+                pages.unpinPage(1);
+                std::this_thread::yield();
+            } while (!done);
+        });
+        while (!started) std::this_thread::yield();
+        for (uint32_t page = 2; page <= 64; ++page)
+            assert(pages.allocPage() == page);
+        done = true;
+        reader.join();
+        assert(!pages.fetchPage(65));
+        assert(pages.flush());
+    }
+    {
+        PageAllocator reopened(path.string(), 32);
+        assert(reopened.open() && reopened.numPages() == 65);
+        assert(reopened.fetchPage(64));
+        reopened.unpinPage(64);
+    }
+    std::filesystem::remove(path);
+}
+
 int main() {
+    testReaderDuringGrowth();
     using namespace dbms;
     using namespace std::chrono_literals;
     const std::filesystem::path path = "allocator_shared_extent.dt";

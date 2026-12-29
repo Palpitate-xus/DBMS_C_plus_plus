@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -101,6 +102,19 @@ public:
     void unpinPage(uint32_t pageId);
     void markDirty(uint32_t pageId);
 
+    // A pin prevents eviction, but a full foreground flush also copies
+    // pinned dirty frames. Keep the page edit and its dirty bit together
+    // for heaps (notably TOAST) that commit by flushing the whole file.
+    // The caller must already own the page lock and a pin. Never wait
+    // for another page, the index or the catalog inside edit().
+    template<class Edit>
+    bool editPinnedPage(uint32_t pageId, Edit edit) {
+        std::lock_guard<std::mutex> lock(flushMutex_);
+        if (!edit()) return false;
+        markDirty(pageId);
+        return true;
+    }
+
     // Flush all dirty pages and propagate write/fsync failures.
     bool flush();
 
@@ -117,7 +131,9 @@ private:
     size_t rowSize_;
     size_t pageSize_;
     uint32_t formatVersion_;
-    uint32_t numPages_ = 0;
+    // Readers check bounds without allocMutex_. Publish a new number only
+    // after initializing the corresponding buffer frame.
+    std::atomic<uint32_t> numPages_{0};
     // Rebuilt from the persisted free chain at open, then kept under
     // allocMutex_. A page must occur only once in that chain.
     std::unordered_set<uint32_t> freePages_;

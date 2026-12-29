@@ -640,7 +640,7 @@ uint32_t PageAllocator::allocPage(bool reserveWrite, WriteReservation::Policy po
         PageWrapper newPage(newBuf, pageSize_, formatVersion_);
         newPage.init(pageId);
         bp_->markDirty(pageId);
-        numPages_ = ++fh->numPages;
+        numPages_.store(++fh->numPages, std::memory_order_release);
     }
 
     fh->headerChecksum = computeDataFileHeaderChecksum(*fh);
@@ -713,7 +713,7 @@ bool PageAllocator::hasDirtyAllocationState() const {
 
 char* PageAllocator::fetchPage(uint32_t pageId) {
     if (!isOpen()) return nullptr;
-    if (pageId >= numPages_) return nullptr;
+    if (pageId >= numPages_.load(std::memory_order_acquire)) return nullptr;
     // Page integrity (Fletcher-16 checksum + structural checks) is verified
     // once by the buffer pool when a page is loaded from disk; a cached page
     // cannot change underneath a pin, so re-validating on every access only
