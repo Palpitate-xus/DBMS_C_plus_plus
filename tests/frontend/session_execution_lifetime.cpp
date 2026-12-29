@@ -25,6 +25,8 @@ int main() {
         assert(outer.parse().isValid());
     }
     Session parent, caller;
+    const std::string initialPath = "\"$user\", public";
+    assert(parent.searchPath == initialPath && caller.searchPath == initialPath);
     parent.username = "parent";
     caller.username = "caller";
     caller.permission = 1;
@@ -64,7 +66,7 @@ int main() {
     run("SET SESSION \"CLIENT_ENCODING\" TO 'UTF8'");
     assert(caller.clientEncoding == "UTF8");
     run("SET \"SEARCH_PATH\" TO pg_catalog");
-    assert(caller.searchPath == "pg_catalog" && parent.searchPath == "public");
+    assert(caller.searchPath == "pg_catalog" && parent.searchPath == initialPath);
     run("SET \"LC_MONETARY\" TO 'C'");
     assert(caller.lcMonetary == "C");
     run("SET \"search_path\" TO public");
@@ -94,7 +96,7 @@ int main() {
     caller.compatibilityMode = compatibilityBeforeQuotedSetting;
     run("SET application_name='caller setting'");
     run("SET search_path TO 'public, pg_catalog'");
-    assert(caller.searchPath == "\"public, pg_catalog\"" && parent.searchPath == "public");
+    assert(caller.searchPath == "\"public, pg_catalog\"" && parent.searchPath == initialPath);
     run("SET search_path TO 'Upper'");
     assert(caller.searchPath == "\"Upper\"");
     run("SET search_path TO '\"two words\"'");
@@ -104,26 +106,26 @@ int main() {
     run("SET search_path TO public");
     run("BEGIN");
     run("SET LOCAL search_path TO 'Upper'");
-    assert(caller.searchPath == "\"Upper\"" && parent.searchPath == "public");
+    assert(caller.searchPath == "\"Upper\"" && parent.searchPath == initialPath);
     run("SAVEPOINT r145_native");
     run("SET search_path TO 'a''b'");
     assert(caller.searchPath == "\"a'b\"");
     run("ROLLBACK TO r145_native");
     assert(caller.searchPath == "\"Upper\"");
     run("COMMIT");
-    assert(caller.searchPath == "public" && parent.searchPath == "public");
+    assert(caller.searchPath == "public" && parent.searchPath == initialPath);
     run("SET search_path TO public");
     run("BEGIN");
     run("SET LOCAL search_path TO 'Upper'");
     run("SET search_path FROM CURRENT");
     run("COMMIT");
-    assert(caller.searchPath == "\"Upper\"" && parent.searchPath == "public");
+    assert(caller.searchPath == "\"Upper\"" && parent.searchPath == initialPath);
     run("SET search_path TO public");
     run("BEGIN");
     run("SET LOCAL search_path TO 'Upper'");
     run("SET LOCAL search_path FROM CURRENT");
     run("COMMIT");
-    assert(caller.searchPath == "public" && parent.searchPath == "public");
+    assert(caller.searchPath == "public" && parent.searchPath == initialPath);
     run("SET search_path TO public");
     const std::string parentTimeZone = parent.timeZone;
     run("SET SESSION TimeZone TO 'Asia/Shanghai'");
